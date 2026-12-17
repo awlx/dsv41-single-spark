@@ -1,0 +1,26 @@
+From 6460d764e555532e8b53858c7c447351bb75a2aa Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:35:20 +0100
+Subject: [PATCH 18/18] glm mul1: size Pfdense xh scratch for 4096-row solo
+ prefill chunks
+
+---
+ zig/src/families/glm/cuda_mul1.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/glm/cuda_mul1.zig b/zig/src/families/glm/cuda_mul1.zig
+index 1bbe35074..189c2f6de 100644
+--- a/zig/src/families/glm/cuda_mul1.zig
++++ b/zig/src/families/glm/cuda_mul1.zig
+@@ -34,7 +34,7 @@ pub const Runtime = struct {
+     /// Called during loading, before graph capture; every subsequent projection call fits without allocating.
+     pub fn reserve(r: *Runtime, stream: cuda.Stream, w: cuda.exl3.Weight) !void {
+         try r.dense.reserve(stream, w);
+-        try r.grow(&r.dense.xh, 2048 * @as(usize, w.k) * 2);
++        try r.grow(&r.dense.xh, 4096 * @as(usize, w.k) * 2);
+         try r.grow(&r.input, 128 * @as(usize, w.k) * 2);
+         try r.grow(&r.output, 128 * @as(usize, w.n) * 4);
+     }
+-- 
+2.56.1
+

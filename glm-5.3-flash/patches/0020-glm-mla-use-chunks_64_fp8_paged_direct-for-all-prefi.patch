@@ -1,0 +1,38 @@
+From 5d764796685640a7e5bb154257c4aae1c4946470 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:45:20 +0100
+Subject: [PATCH 20/20] glm mla: use chunks_64_fp8_paged_direct for all prefill
+ rows >= 64 (dense & sparse)
+
+---
+ zig/src/families/glm/cuda_latent.zig | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index e045132b..fc46ac68 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -151,7 +151,7 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
+ }
+ 
+ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+-    if (scales != 0 and lw == latent_width and heads == 64 and nch == 1) {
++    if (scales != 0 and lw == latent_width and heads == 64 and (rows >= 64 or nch == 1)) {
+         var a: cuda.Args = .{};
+         inline for (.{ qa, cache, scales, pos, @as(u64, 0), @as(u64, 0), out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, 0), scale, @as(c_int, 0), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
+         return cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+@@ -200,6 +200,11 @@ pub fn sparseAttention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64,
+ }
+ 
+ pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, tokens: u64, counts: u64, w: usize, p: Partials, out: u64, rows: usize, heads: usize, lw: usize, scale: f32) !void {
++    if (scales != 0 and lw == latent_width and heads == 64 and rows >= 64) {
++        var a: cuda.Args = .{};
++        inline for (.{ qa, cache, scales, @as(u64, 0), tokens, counts, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, 1), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
++        return cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
++    }
+     const nch = chunksFor(w);
+     try chunks(set, stream, qa, cache, scales, t, 0, tokens, counts, p, rows, heads, lw, nch, w, scale, headBlockFor(rows, lw), true);
+     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);
+-- 
+2.56.1
+

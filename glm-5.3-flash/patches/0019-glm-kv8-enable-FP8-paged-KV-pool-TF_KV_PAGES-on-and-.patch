@@ -1,0 +1,342 @@
+From 9a55819edaec2a9a07dd27baa602b0b2771e7de2 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:48:14 +0100
+Subject: [PATCH 19/20] glm kv8: enable FP8 paged KV pool (TF_KV_PAGES=on) and
+ TP=1 scratch trims
+
+---
+ zig/kernels/cuda/glm_glue_latent.cuh          | 13 +++++++
+ zig/src/families/glm/cuda_cache_shape.zig     |  5 +--
+ zig/src/families/glm/cuda_dsa_block.zig       |  4 +--
+ zig/src/families/glm/cuda_glue.zig            |  1 +
+ zig/src/families/glm/cuda_latent.zig          | 16 +++++----
+ zig/src/families/glm/cuda_pages.zig           | 12 +++----
+ zig/src/families/glm/cuda_snapshot_layout.zig |  4 +--
+ zig/src/families/glm/cuda_start.zig           |  3 +-
+ zig/src/families/glm/cuda_state.zig           | 36 +++++++++++++++----
+ 9 files changed, 68 insertions(+), 26 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index 14662ff6..788af172 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -101,6 +101,19 @@ extern "C" __global__ void __launch_bounds__(512)
+   tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + at * 512, scales + at, red);
+ }
+ 
++// One 512-wide latent row as E4M3 and its FP32 scale on KV pages: page = pt[at / 512] * ps, row = at % 512.
++extern "C" __global__ void __launch_bounds__(512)
++    tf_glm_lat_write_fp8_paged(const __nv_bfloat16* lat, int64_t stride, unsigned char* cache, float* scales,
++                               const int* pos, const int* pt, int64_t ps) {
++  glm_pdl::enter();
++  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
++  const int64_t page = (int64_t)pt[at / 512] * ps, row = at % 512;
++  const int d = threadIdx.x;
++  __shared__ float red[16];
++  float* s = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(scales) + page) + row;
++  tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + page + row * 512, s, red);
++}
++
+ // Vectorized decode variants of absorb_q and expand_v: identical FMA order, 8x fewer global load instructions (uint4).
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_glm_absorb_q_vec(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
+diff --git a/zig/src/families/glm/cuda_cache_shape.zig b/zig/src/families/glm/cuda_cache_shape.zig
+index d5fa92d3..f2d046d8 100644
+--- a/zig/src/families/glm/cuda_cache_shape.zig
++++ b/zig/src/families/glm/cuda_cache_shape.zig
+@@ -12,6 +12,7 @@ pub const Shape = struct {
+     pool: usize, // rows a pooled key sums: 4 on GLM-5.3-Flash
+     keys: usize, // index key and gate rows a cache holds: a ring of index_ring, or maxInt for a whole sequence's
+     shared: std.StaticBitSet(config.max_layers) = .empty, // caches whose layer keeps no index keys (full GLM-5.3's)
++    kv8: bool = false, // E4M3 latent codes (row bytes) + fp32 scales (4 bytes) per row
+ 
+     /// `caches` caches: the loaded layers' (full GLM-5.3: all DSA, cache j is layer j's), then the MTP layer's.
+     pub fn of(c: anytype, caches: usize) Shape {
+@@ -34,7 +35,7 @@ pub const Shape = struct {
+ 
+     /// One cache's latent rows on a page, and their pooled keys.
+     pub fn latentBytes(s: Shape) usize {
+-        return page_rows * s.row * 2;
++        return page_rows * (if (s.kv8) s.row + 4 else s.row * 2);
+     }
+ 
+     pub fn pkBytes(s: Shape) usize {
+@@ -53,7 +54,7 @@ pub const Shape = struct {
+ 
+     /// A page's bytes: every cache's part, padded to whole latent rows (page_rows a page) and whole token bytes.
+     pub fn pageBytes(s: Shape) u64 {
+-        const unit = s.row * 2 / std.math.gcd(s.row * 2, page_rows) * page_rows;
++        const unit = if (s.kv8) page_rows else s.row * 2 / std.math.gcd(s.row * 2, page_rows) * page_rows;
+         return (s.cacheAt(s.caches) + unit - 1) / unit * unit;
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index 507e7579..e07a9dbd 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -207,7 +207,7 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch,
+     }
+     if (sparseRows(l, host_pos, rows)) {
+         // a shared layer's rows attend the lists its indexed layer chose for these rows (left in v.tokens, v.counts)
+-        if (ix.own) try sparse.selectTokensProfile(set, k.ops, stream, v.qi, v.ikr + ix.d * 2, kw_rows, c.pk, tk, t, pos, host_pos, rows, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
++        if (ix.own) try sparse.selectTokensProfile(set, k.ops, stream, v.qi, v.ikr + ix.d * 2, kw_rows, c.pk, tk, if (c.ls != 0) .{} else t, pos, host_pos, rows, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
+         const stamp = prof.span(k.prof, stream, .mla);
+         defer stamp.end();
+         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: gather the picks into device slots, attend there
+@@ -266,7 +266,7 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
+     }
+     if (sparseRows(l, host_pos, rows)) {
+         // one row at host_pos + r0: the same pool bucket, score columns and token list its block computed for it
+-        try sparse.selectTokensProfile(k.set, k.ops, stream, v.qi, s.ikr + r0 * (ix.d + ix.heads) * 2 + ix.d * 2, ix.d + ix.heads, c.pk, tk, t, at, host_pos + r0, 1, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, null, k.prof);
++        try sparse.selectTokensProfile(k.set, k.ops, stream, v.qi, s.ikr + r0 * (ix.d + ix.heads) * 2 + ix.d * 2, ix.d + ix.heads, c.pk, tk, if (c.ls != 0) .{} else t, at, host_pos + r0, 1, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, null, k.prof);
+         var stamp = prof.span(k.prof, stream, .mla);
+         defer stamp.end();
+         try latent.sparseAttentionFormat(k.set, stream, v.qa, c.lc, c.ls, t, v.tokens, v.counts, ix.geom.width(), v.partials, v.ol, 1, l.heads, l.row(), scale);
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 6672e8b1..9d2db35a 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -72,6 +72,7 @@ pub const Kernels = struct {
+     latent_mma_nk: cuda.Function,
+     lat_write: cuda.Function,
+     lat_write_fp8: cuda.Function,
++    lat_write_fp8_paged: cuda.Function,
+     index_write: cuda.Function,
+     pool_keys: cuda.Function,
+     select_rows: cuda.Function,
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index cc823974..e045132b 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -121,13 +121,17 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
+ /// On pages: the stream's table (i32 page ids) and the step from page to page in bytes and latent rows; 0: in order.
+ pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0 };
+ 
+-/// BF16 rows through `t`, or E4M3 rows and their scales (scales nonzero), which take no pages.
++/// BF16 rows through `t`, or E4M3 rows and their scales (scales nonzero), on windows or KV pages.
+ pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, cache: u64, scales: u64, t: Table, pos: u64, rows: usize, lw: usize) !void {
+     if (scales == 0) return latentWrite(set, stream, lat, lat_stride, cache, t, pos, rows, lw);
+     if (lw != 512) return error.LatentShape;
+-    if (t.pt != 0) return error.Fp8OnPages;
+     var a: cuda.Args = .{};
+     inline for (.{ lat, @as(i64, @intCast(lat_stride)), cache, scales, pos }) |v| a.add(v);
++    if (t.pt != 0) {
++        a.add(t.pt);
++        a.add(@as(i64, @intCast(t.ps)));
++        return cuda_pdl.launch(set.glue.lat_write_fp8_paged, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
++    }
+     try cuda_pdl.launch(set.glue.lat_write_fp8, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
+ }
+ 
+@@ -147,9 +151,9 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
+ }
+ 
+ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+-    if (scales != 0 and t.pt == 0 and lw == latent_width and heads == 64 and nch == 1) {
++    if (scales != 0 and lw == latent_width and heads == 64 and nch == 1) {
+         var a: cuda.Args = .{};
+-        inline for (.{ qa, cache, scales, pos, @as(u64, 0), @as(u64, 0), out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, 0), scale, @as(c_int, 0), @as(u64, 0), @as(i64, 0) }) |v| a.add(v);
++        inline for (.{ qa, cache, scales, pos, @as(u64, 0), @as(u64, 0), out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, 0), scale, @as(c_int, 0), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
+         return cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+     }
+     try chunks(set, stream, qa, cache, scales, t, pos, 0, 0, p, rows, heads, lw, nch, 0, scale, hb, false);
+@@ -159,7 +163,6 @@ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64,
+ /// latent._dense_chunks (keys through pos + r) and _sparse_chunks (row r's `counts` of `tokens`); `lw` 512 or 576.
+ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, rows: usize, heads: usize, lw: usize, nch: usize, w: usize, scale: f32, hb: usize, sparse: bool) !void {
+     const rope_cols = try ropeOf(lw);
+-    if (scales != 0 and t.pt != 0) return error.Fp8OnPages;
+     if (rope_cols != 0) {
+         if (scales != 0) return error.LatentShape; // the E4M3 cache holds the latent alone
+         if (hb != heads_tile) return error.HeadBlock;
+@@ -168,9 +171,10 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+     }
+     if (scales != 0 and heads == 64) {
+         var a: cuda.Args = .{};
+-        inline for (.{ qa, cache, scales, pos, tokens, counts, p.po, p.pm, p.pl, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), @as(u64, 0), @as(i64, 0) }) |v| a.add(v);
++        inline for (.{ qa, cache, scales, pos, tokens, counts, p.po, p.pm, p.pl, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
+         return cuda_pdl.launch(set.glue.chunks_64_fp8_paged, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = @intCast(nch) }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+     }
++    if (scales != 0 and t.pt != 0) return error.Fp8OnPages;
+     const f = switch (hb) {
+         heads_tile => if (scales == 0) set.glue.chunks_16 else set.glue.chunks_16_fp8,
+         heads_tile_wide => if (scales == 0) set.glue.chunks_32 else set.glue.chunks_32_fp8,
+diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
+index fdd16415..e405c8cb 100644
+--- a/zig/src/families/glm/cuda_pages.zig
++++ b/zig/src/families/glm/cuda_pages.zig
+@@ -18,7 +18,7 @@ pub fn tableLen(capacity: usize) usize {
+ pub fn layout(gpa: std.mem.Allocator, e: *const Engine, extra: u64) !kv.Layout {
+     const fixed = try state.State.pagedBytes(gpa, &e.w, e.capacity, tableLen(e.capacity), e.settings.kv_split);
+     // TF_GLM_KV_HOST: a page costs the device only its pooled keys (the pages themselves are in host memory)
+-    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else state.pageBytes(&e.w);
++    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else state.pageBytesFormat(&e.w, e.settings.kv8);
+     const classes: u32 = if (e.settings.kv_split) @intCast(e.share.world) else 1; // TF_GLM_KV_SPLIT: an owner class a rank
+     return .{ .fixed_bytes = fixed + extra, .token_bytes = page / state.page_rows, .page_tokens = state.page_rows, .snap_bytes = 0, .classes = classes };
+ }
+@@ -47,7 +47,7 @@ pub fn ownSequence(e: *Engine) !void {
+     if (e.seqs.items[0] != null) return error.SlotTaken;
+     const q = try e.gpa.create(types.Seq);
+     errdefer e.gpa.destroy(q);
+-    q.* = .{ .st = try fw.State.initPaged(e.gpa, e.d, &e.w, e.capacity, on(e, 0, 0)) };
++    q.* = .{ .st = try fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, on(e, 0, 0), e.settings.kv8) };
+     e.seqs.items[0] = q;
+     e.cur = q;
+     e.slot = 0;
+@@ -55,7 +55,7 @@ pub fn ownSequence(e: *Engine) !void {
+ 
+ /// A sequence's place on `n` pages at `base` (TF_GLM_KV_SPLIT: every pooled key first, then every latent row).
+ fn on(e: *const Engine, base: u64, n: usize) state.Paged {
+-    const at: state.Paged = .{ .kv = base, .pages = tableLen(e.capacity), .page_bytes = state.pageBytes(&e.w) };
++    const at: state.Paged = .{ .kv = base, .pages = tableLen(e.capacity), .page_bytes = state.pageBytesFormat(&e.w, e.settings.kv8) };
+     if (!e.settings.kv_split) return at;
+     const pooled = state.pkPageBytes(&e.w);
+     return .{ .kv = base + n * pooled, .pages = at.pages, .page_bytes = state.latentPageBytes(&e.w), .pk = base, .pk_page = pooled, .split = true };
+@@ -88,7 +88,7 @@ pub const Pages = struct {
+         }
+         const p = try gpa.create(Pages);
+         errdefer gpa.destroy(p);
+-        const page = if (kv_host.onHost()) state.pageBytes(&e.w) else l.pageBytes();
++        const page = if (kv_host.onHost()) state.pageBytesFormat(&e.w, e.settings.kv8) else l.pageBytes();
+         p.* = .{ .gpa = gpa, .e = e, .layout = l, .page = page, .pool = try kv.Pool.initClasses(gpa, pages, page, l.classes), .arena = null, .leases = &.{}, .used = &.{}, .leader = leader, .poison = poisoned() };
+         errdefer p.pool.deinit();
+         const host = kv_host.onHost() and pages > 0;
+@@ -133,12 +133,12 @@ pub const Pages = struct {
+             if (q.* != null) return error.SlotTaken; // attach comes before any stream
+             const s = try e.gpa.create(types.Seq);
+             errdefer e.gpa.destroy(s);
+-            s.* = .{ .st = try fw.State.initPaged(e.gpa, e.d, &e.w, e.capacity, at) };
++            s.* = .{ .st = try fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8) };
+             q.* = s;
+             made += 1;
+         }
+         try e.stream.synchronize();
+-        own.?.st.place(&e.w, at); // last: a failure before it leaves the engine's own as it was
++        own.?.st.placeFormat(&e.w, at, e.settings.kv8); // last: a failure before it leaves the engine's own as it was
+         if (l.classes > 1 and !@import("builtin").is_test) std.log.info("kv split: {d} owner classes of {d} pages; a stream takes at most one class ({d} pages at the window); every rank still holds every latent row, so this saves no memory yet", .{ l.classes, pages / l.classes, tableLen(e.capacity) });
+         return p;
+     }
+diff --git a/zig/src/families/glm/cuda_snapshot_layout.zig b/zig/src/families/glm/cuda_snapshot_layout.zig
+index 384b54df..94308138 100644
+--- a/zig/src/families/glm/cuda_snapshot_layout.zig
++++ b/zig/src/families/glm/cuda_snapshot_layout.zig
+@@ -90,8 +90,8 @@ pub const Plan = struct {
+         const latent = try std.math.mul(usize, at, s.row * @as(usize, if (x.ls == 0) 2 else 1));
+         const ring = if (x.pk_rows == 0) 0 else try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row); // shared: none
+         const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.i_dim * 2);
+-        try p.addCache(st, x, x.lc, latent, s.latentBytes(), x.ps);
+-        if (x.ls != 0) try p.add(st, x.ls, try std.math.mul(usize, at, @sizeOf(f32)));
++        try p.addCache(st, x, x.lc, latent, page_rows * s.row * @as(usize, if (x.ls == 0) 2 else 1), x.ps);
++        if (x.ls != 0) try p.addCache(st, x, x.ls, try std.math.mul(usize, at, @sizeOf(f32)), page_rows * @sizeOf(f32), x.ps);
+         try p.add(st, st.rings[2 * j], ring);
+         try p.add(st, st.rings[2 * j + 1], ring);
+         try p.addCache(st, x, x.pk, pooled, s.pkBytes(), if (x.pks != 0) x.pks else x.ps);
+diff --git a/zig/src/families/glm/cuda_start.zig b/zig/src/families/glm/cuda_start.zig
+index a3403603..9631f4ed 100644
+--- a/zig/src/families/glm/cuda_start.zig
++++ b/zig/src/families/glm/cuda_start.zig
+@@ -63,12 +63,11 @@ pub fn sharing(split: bool, share: usize) !void {
+     if (split and share > 0) return error.KvSplitShare;
+ }
+ 
+-/// TF_KV_PAGES keeps FP8 on whole windows; explicit pages with FP8 are refused on every rank.
++/// TF_KV_PAGES: auto pages at 2+ ranks (bf16), explicit on/1 enables pages for both bf16 and fp8.
+ pub fn paging(text: ?[]const u8, world: usize, kv8: bool) !bool {
+     const v = text orelse "auto";
+     if (std.mem.eql(u8, v, "auto")) return world >= 2 and !kv8;
+     if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return false;
+-    if (kv8) return error.Fp8OnPages;
+     return true;
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 4c976762..173d7ea8 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -74,9 +74,20 @@ pub fn pageBytes(w: *const weights.Weights) u64 {
+     return shapeOf(w).pageBytes();
+ }
+ 
++pub fn shapeOfFormat(w: *const weights.Weights, kv8: bool) Shape {
++    var s = shapeOf(w);
++    s.kv8 = kv8;
++    return s;
++}
++
++pub fn pageBytesFormat(w: *const weights.Weights, kv8: bool) u64 {
++    return shapeOfFormat(w, kv8).pageBytes();
++}
++
+ /// Cache `j`'s rows on pages: page 0 holds its part at `p.kv`, the rest use `table` (latent rows use `ltable`, if any).
+ fn onPages(x: *dsa_block.Caches, s: Shape, p: Paged, table: u64, ltable: u64, j: usize) void {
+     x.lc = p.kv + if (p.split) j * s.latentBytes() else s.cacheAt(j);
++    x.ls = if (s.kv8) x.lc + page_rows * s.row else 0;
+     x.pk = if (!s.pooled(j)) 0 else if (p.pk != 0) p.pk + s.pooledBefore(j) * s.pkBytes() else x.lc + s.latentBytes();
+     x.pks = p.pk_page;
+     x.pt = if (ltable != 0) ltable else table;
+@@ -263,8 +274,13 @@ pub const Buffers = struct {
+         for (b16Shapes(w)) |sh_| mm = @max(mm, b16.partBytes(@min(rows, b16.rows_from - 1), sh_[0], sh_[1]));
+         // EXL3 experts: each layer's path (the prompt kernels', or the grouped one) sizes it
+         var x3: [4]usize = @splat(4);
+-        for (w.layers) |l| if (l.ffn == .moe) if (l.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
+-        if (w.mtp) |m| if (m.layer.ffn == .moe) if (m.layer.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
++        var all_exl3 = true;
++        for (w.layers) |l| if (l.ffn == .moe) {
++            if (l.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x) else all_exl3 = false;
++        };
++        if (w.mtp) |m| if (m.layer.ffn == .moe) {
++            if (m.layer.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x) else all_exl3 = false;
++        };
+         var split = false; // a KDA stack in two parts moves each part's rows through one more buffer
+         for (w.layers) |l| split = split or (l.mixer == .kda and (l.mixer.kda.proj == .exl3_split or l.mixer.kda.proj == .split or l.mixer.kda.proj == .tfq3_split or l.mixer.kda.proj == .tfq5_split));
+         const hist_len = if (plan_pairs > cuda.grouped.small) (plan_pairs + cuda.grouped.small - 1) / cuda.grouped.small * (count + 1) else 1;
+@@ -297,13 +313,13 @@ pub const Buffers = struct {
+             rows * count * 4, plan_pairs * 4, pairs * 4, plan_pairs * 4, // mlog, pick, wts, members
+             experts.maxItems(pairs, count + 1, experts.tile) * 3 * 4, // items (one chunk's decode bound covers the joint 128-pair plan)
+             8,              @max(1, plan_pairs) * 4, hist_len * 4, // counts, rank, hist
+-            pairs * ew * 2, pairs * D * 4,           rows * 2 * sh * 2,
++            if (all_exl3) 4 else pairs * ew * 2, pairs * D * 4, rows * 2 * sh * 2,
+             rows * sh * 2,
+             rows * (sh / 64) * 4, rows * D * 4, // sxs, sy
+             rows * D * 2,         rows * D * 2,
+             rows * (D / 64) * 4,  (if (prefill) prompt_heads else rows) * s.vocab.len() * 2,
+             rows * D * 2, rows * D * 2, rows * 2 * D * 2, rows * D * 2, // hin, me, mcat, mx
+-            rows * D * 4, // part: this rank's fp32 partial rows a split exchange sends from
++            if (s.world > 1) rows * D * 4 else 4, // part: this rank's fp32 partial rows a split exchange sends from
+             x3[0], x3[1], x3[2], x3[3], // EXL3 experts: prompt rotations and activations, or compact decode picks and partials
+             if (split) rows * @max(3 * n, kw - 3 * n) * 2 else 4, // a split KDA stack's part rows
+         };
+@@ -440,6 +456,10 @@ pub const State = struct {
+         return make(gpa, d, w, capacity, false, p);
+     }
+ 
++    pub fn initPagedFormat(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, p: Paged, kv8: bool) !State {
++        return make(gpa, d, w, capacity, kv8, p);
++    }
++
+     /// Bytes a sequence on pages allocates at any length (as `arena` rounds them), a table of `pages` (two: `split`).
+     pub fn pagedBytes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize, pages: usize, split: bool) !usize {
+         const sizes = try stateSizes(gpa, w, capacity, false, pages, split);
+@@ -478,14 +498,18 @@ pub const State = struct {
+             st.table = p[14 + 4 * nd];
+             if (q.split) st.ltable = p[15 + 4 * nd];
+             st.capacity = 0; // no rows until a stream's pages are mapped
+-            st.place(w, q);
++            st.placeFormat(w, q, kv8);
+         }
+         return st;
+     }
+ 
+     /// A paged sequence's caches on the pages of `p` (the engine's own, made before its pool, placed when it is made).
+     pub fn place(st: *State, w: *const weights.Weights, p: Paged) void {
+-        const s = shapeOf(w);
++        st.placeFormat(w, p, false);
++    }
++
++    pub fn placeFormat(st: *State, w: *const weights.Weights, p: Paged, kv8: bool) void {
++        const s = shapeOfFormat(w, kv8);
+         for (st.caches, 0..) |*x, j| onPages(x, s, p, st.table, st.ltable, j);
+         onPages(&st.mtp_caches, s, p, st.table, st.ltable, st.caches.len);
+     }
+-- 
+2.56.1
+

@@ -1,0 +1,534 @@
+From 27e92bffbd9cb80440ebe461326d5e441622e0cd Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:17:59 +0100
+Subject: [PATCH 11/18] 0011: TF_GLM_ABSORB_MMA=1 + Pfdense 5/6-bit mul1 prompt
+ GEMM (Mia 0057/0058)
+
+---
+ zig/build/cuda_kernels.zig                 |   2 +
+ zig/kernels/cuda/exl3_block/pfdense.cuh    |  24 +++-
+ zig/kernels/cuda/exl3_block/pfdense_args.h |   2 +-
+ zig/kernels/cuda/glm_glue.cu               |   1 +
+ zig/kernels/cuda/glm_glue_num.cuh          | 156 +++++++++++++++++++++
+ zig/src/cuda/exl3.zig                      |  85 +++++++++++
+ zig/src/cuda/kernels.zig                   |   2 +
+ zig/src/families/glm/cuda_glue.zig         |   6 +
+ zig/src/families/glm/cuda_latent.zig       |  27 ++++
+ zig/src/families/glm/cuda_mul1.zig         |  22 ++-
+ 10 files changed, 318 insertions(+), 9 deletions(-)
+ create mode 100644 zig/kernels/cuda/glm_glue_num.cuh
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 553689b9a..fed4fc7b0 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -236,6 +236,8 @@ pub const kernels = [_]Kernel{
+     .{ .name = "glm_quant", .flags = torch_ops }, // ours: GLM's draft-only weight quantizers, torch at load in the Python family
+     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5
+     .{ .name = "exl3_experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // exl3/experts.cu's device code, tensorfold_exl3_experts
++    .{ .name = "exl3_pfdense_k10", .src = "exl3_block/pfdense_k10", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 },
++    .{ .name = "exl3_pfdense_k12", .src = "exl3_block/pfdense_k12", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 },
+     .{ .name = "exl3_candidate", .flags = &.{ "-O3", "--fmad=false", "--ftz=false" }, .min_sm = 80 }, // #806's EXL3 tiles: Dense's candidate
+     // TFQ3 dense 3/4/5-bit 2D-AffineCoset + FWHT-128.
+     .{ .name = "tfq3", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index d97750a17..f01f01a2f 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -181,6 +181,11 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
+         *reinterpret_cast<float2*>(static_cast<float*>(a.out) + at) = make_float2(v0, v1);
+     } else if (a.out_type == OUT_BF16) {
+         *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(a.out) + at) = __floats2bfloat162_rn(v0, v1);
++    } else if (a.out_type == OUT_Q16_I32) {
++        int2 q;
++        q.x = __float2int_rn(fminf(fmaxf(v0 * 65536.0f, -2.0e8f), 2.0e8f));
++        q.y = __float2int_rn(fminf(fmaxf(v1 * 65536.0f, -2.0e8f), 2.0e8f));
++        *reinterpret_cast<int2*>(static_cast<int*>(a.out) + at) = q;
+     } else {
+         *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) = __floats2half2_rn(v0, v1);
+     }
+@@ -262,9 +267,13 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+             if (f + 1 < S) load_w(f + 1, f % NST);
+             cp_commit();
+         }
+-        if (s + 1 < S) decode_stage<K2, LANES, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
++        if constexpr (!(!LANES && L::TPW == KS)) {
++            if (s + 1 < S) decode_stage<K2, LANES, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
++        }
+         const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
+         const uint4* D = bbuf(s & 1);
++        const uint32_t* Wnext = words_of(s % NST);
++        uint4* Dnext = bbuf((s + 1) & 1);
+ #pragma unroll
+         for (int kk = 0; kk < KS; ++kk) {
+             uint32_t af[MT][4];
+@@ -273,6 +282,13 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+                 const int r = (wm * MT + mt) * 16 + (lane & 15);
+                 ldmatrix4(af[mt], A + r * LDA + swz<CPR>(r, 2 * kk + (lane >> 4)) * 8);
+             }
++            uint4 dec_f;
++            if constexpr (!LANES && L::TPW == KS) {
++                if (s + 1 < S) {
++                    const int ti = warp * L::TPW + kk;
++                    dec_f = frag_strips<K2>(Wnext + ti * TW, lane);
++                }
++            }
+ #pragma unroll
+             for (int nt = 0; nt < NT; ++nt) {
+                 const uint4 bb = D[(kk * 8 + wn * NT + nt) * 32 + lane];
+@@ -283,6 +299,12 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+                     mma16816(acc[mt][2 * nt + 1], af[mt], b1);
+                 }
+             }
++            if constexpr (!LANES && L::TPW == KS) {
++                if (s + 1 < S) {
++                    const int ti = warp * L::TPW + kk;
++                    Dnext[ti * 32 + lane] = dec_f;
++                }
++            }
+         }
+     }
+     cp_wait<0>();
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_args.h b/zig/kernels/cuda/exl3_block/pfdense_args.h
+index 7da47f257..e012f34dd 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_args.h
++++ b/zig/kernels/cuda/exl3_block/pfdense_args.h
+@@ -10,7 +10,7 @@
+ 
+ namespace dsv41_pfd {
+ 
+-enum OutType : int { OUT_F16 = 0, OUT_BF16 = 1, OUT_F32 = 2 };
++enum OutType : int { OUT_F16 = 0, OUT_BF16 = 1, OUT_F32 = 2, OUT_Q16_I32 = 3 };
+ 
+ struct Args {
+     const void* xh;            // [M, K] fp16, the rotated input (upstream rot_in), contiguous
+diff --git a/zig/kernels/cuda/glm_glue.cu b/zig/kernels/cuda/glm_glue.cu
+index 27ec32eb9..87ab4c4bb 100644
+--- a/zig/kernels/cuda/glm_glue.cu
++++ b/zig/kernels/cuda/glm_glue.cu
+@@ -9,3 +9,4 @@
+ #include "glm_glue_bmm.cuh"
+ #include "glm_glue_attn.cuh"
+ #include "glm_index_decode.cuh"
++#include "glm_glue_num.cuh"
+diff --git a/zig/kernels/cuda/glm_glue_num.cuh b/zig/kernels/cuda/glm_glue_num.cuh
+new file mode 100644
+index 000000000..557fb16d4
+--- /dev/null
++++ b/zig/kernels/cuda/glm_glue_num.cuh
+@@ -0,0 +1,156 @@
++// Opt-in prompt kernels that change rounding slightly (each behind a TF_GLM_* flag, off by default):
++//   tf_glm_latent_mma_kn / _nk: absorb_q / expand_v for prompt rows as a head-batched bf16 GEMM on tensor cores
++//     (TF_GLM_ABSORB_MMA=1); fp32 sums in mma order instead of the SIMT kernels' fma-and-shuffle order.
++#pragma once
++
++#include "glm_triton.cuh"
++
++namespace glm_num {
++
++__device__ __forceinline__ unsigned sm_addr(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
++__device__ __forceinline__ void cp16z(void* dst, const void* src, bool ok) {
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sm_addr(dst)), "l"(src), "r"(ok ? 16 : 0));
++}
++__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;\n" ::); }
++template <int N>
++__device__ __forceinline__ void wait() {
++  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
++}
++__device__ __forceinline__ void ldm4(uint32_t* r, const void* p) {
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++               : "r"(sm_addr(p)));
++}
++__device__ __forceinline__ void ldm4t(uint32_t* r, const void* p) {
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
++               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++               : "r"(sm_addr(p)));
++}
++__device__ __forceinline__ void mma_bf16(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
++      "{%0, %1, %2, %3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++
++// Head h's out[r][n] = sum_k x[r][k] B_h[k][n]: x rows `xr` apart (head h at + h * K), out rows `orow` apart (head h at
++// + h * N). B_KN: w [heads][K][N] (absorb's wk); else w [heads][N][K] (expand's wv). 128 x 128 a block of 8 warps
++// (2 x 4, 64 x 32 each), K 32 a stage in STAGES cp.async stages, padded rows (no ldmatrix bank conflicts).
++constexpr int LBM = 128, LBN = 128, LBK = 32, LAP = LBK + 8, LBP = LBN + 8;
++template <bool B_KN>
++struct LatTile {
++  static constexpr int A = LBM * LAP, B = B_KN ? LBK * LBP : LBN * LAP, STAGE = (A + B) * 2;
++};
++
++template <bool B_KN, int STAGES>
++__device__ __forceinline__ void latent_mma(const __nv_bfloat16* __restrict__ x, int64_t xr,
++                                           const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out,
++                                           int64_t orow, int64_t rows, int N, int K) {
++  using T = LatTile<B_KN>;
++  constexpr int MT = 4, NT = 4;
++  extern __shared__ __align__(16) unsigned char lat_smem[];
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3;
++  const int64_t n0 = (int64_t)blockIdx.x * LBN, m0 = (int64_t)blockIdx.y * LBM, h = blockIdx.z;
++  const __nv_bfloat16* xa = x + h * K;
++  const __nv_bfloat16* wb = w + h * (int64_t)K * N;
++  auto sa = [&](int st) { return reinterpret_cast<__nv_bfloat16*>(lat_smem + st * T::STAGE); };
++  auto sb = [&](int st) { return reinterpret_cast<__nv_bfloat16*>(lat_smem + st * T::STAGE) + T::A; };
++  auto load = [&](int st, int kt) {
++    const int k0 = kt * LBK;
++    __nv_bfloat16* a = sa(st);
++    __nv_bfloat16* b = sb(st);
++#pragma unroll
++    for (int c = tid; c < LBM * (LBK / 8); c += 256) {  // 2 a thread
++      const int r = c >> 2, ch = c & 3;
++      const int64_t row = m0 + r;
++      cp16z(a + r * LAP + ch * 8, xa + (row < rows ? row : 0) * xr + k0 + ch * 8, row < rows);
++    }
++    if constexpr (B_KN) {
++#pragma unroll
++      for (int c = tid; c < LBK * (LBN / 8); c += 256) {
++        const int k = c >> 4, ch = c & 15;
++        cp16z(b + k * LBP + ch * 8, wb + (int64_t)(k0 + k) * N + n0 + ch * 8, true);
++      }
++    } else {
++#pragma unroll
++      for (int c = tid; c < LBN * (LBK / 8); c += 256) {
++        const int n = c >> 2, ch = c & 3;
++        cp16z(b + n * LAP + ch * 8, wb + (n0 + n) * K + k0 + ch * 8, true);
++      }
++    }
++  };
++  float acc[MT][NT][4];
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < NT; ++j)
++#pragma unroll
++      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
++  const int steps = K / LBK;
++#pragma unroll
++  for (int s = 0; s < STAGES - 1; ++s) {
++    if (s < steps) load(s, s);
++    commit();
++  }
++  for (int kt = 0; kt < steps; ++kt) {
++    wait<STAGES - 2>();
++    __syncthreads();
++    if (kt + STAGES - 1 < steps) load((kt + STAGES - 1) % STAGES, kt + STAGES - 1);
++    commit();
++    const __nv_bfloat16* a = sa(kt % STAGES);
++    const __nv_bfloat16* b = sb(kt % STAGES);
++#pragma unroll
++    for (int ks = 0; ks < LBK / 16; ++ks) {
++      uint32_t af[MT][4], bfr[NT][2];
++#pragma unroll
++      for (int i = 0; i < MT; ++i) ldm4(af[i], a + (wm * 64 + i * 16 + (lane & 15)) * LAP + ks * 16 + (lane >> 4) * 8);
++#pragma unroll
++      for (int j = 0; j < NT; j += 2) {
++        uint32_t r[4];
++        if constexpr (B_KN)
++          ldm4t(r, b + (ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LBP + wn * 32 + j * 8 + (lane >> 4) * 8);
++        else
++          ldm4(r, b + (wn * 32 + j * 8 + (lane & 7) + (lane >> 4) * 8) * LAP + ks * 16 + ((lane >> 3) & 1) * 8);
++        bfr[j][0] = r[0], bfr[j][1] = r[1], bfr[j + 1][0] = r[2], bfr[j + 1][1] = r[3];
++      }
++#pragma unroll
++      for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < NT; ++j) mma_bf16(acc[i][j], af[i], bfr[j][0], bfr[j][1]);
++    }
++  }
++  wait<0>();
++  const int g = lane >> 2, t = lane & 3;
++  __nv_bfloat16* o = out + h * N;
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int hh = 0; hh < 2; ++hh) {
++      const int64_t row = m0 + wm * 64 + i * 16 + g + hh * 8;
++      if (row >= rows) continue;
++#pragma unroll
++      for (int j = 0; j < NT; ++j) {
++        const int64_t col = n0 + wn * 32 + j * 8 + t * 2;
++        *reinterpret_cast<__nv_bfloat162*>(o + row * orow + col) =
++            __floats2bfloat162_rn(acc[i][j][2 * hh], acc[i][j][2 * hh + 1]);
++      }
++    }
++}
++
++}  // namespace glm_num
++
++// absorb_q for prompt rows: qa [rows][heads][512] = q [rows][heads][256] . wk [heads][256][512] (B as [K][N]).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_latent_mma_kn(const __nv_bfloat16* x, int64_t xr, const __nv_bfloat16* w, __nv_bfloat16* out, int64_t orow,
++                         int64_t rows, int n, int k) {
++  glm_num::latent_mma<true, 3>(x, xr, w, out, orow, rows, n, k);
++}
++
++// expand_v for prompt rows: out [rows][heads][256] = o_lat [rows][heads][512] . wv [heads][256][512] (B as [N][K]).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_latent_mma_nk(const __nv_bfloat16* x, int64_t xr, const __nv_bfloat16* w, __nv_bfloat16* out, int64_t orow,
++                         int64_t rows, int n, int k) {
++  glm_num::latent_mma<false, 3>(x, xr, w, out, orow, rows, n, k);
++}
++
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 3def1bf9d..83b43aef6 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -323,6 +323,91 @@ pub const Linear = struct {
+     }
+ };
+ 
++/// Prefill dense EXL3 GEMM (pfdense cfg=5: BM=128, WM=2, WN=4, KS=2, NST=2) for 5-bit (k2=10) and 6-bit (k2=12) mul1.
++pub const Pfdense = struct {
++    mod_k10: Module,
++    mod_k12: Module,
++    fn_k10: Function,
++    fn_k12: Function,
++
++    const ArgsC = extern struct {
++        xh: u64,
++        t: u64,
++        stride_k: i64,
++        stride_nb: i64,
++        svh: u64,
++        bias: u64,
++        out: u64,
++        o_stride: i64,
++        m: c_int,
++        k: c_int,
++        n: c_int,
++        group: c_int,
++        out_type: c_int,
++    };
++
++    pub fn load(d: *const Driver) !Pfdense {
++        if (!kernels.available) return error.BuiltWithoutKernels;
++        var mod_k10 = try Module.load(d, kernels.exl3_pfdense_k10);
++        errdefer mod_k10.unload();
++        var mod_k12 = try Module.load(d, kernels.exl3_pfdense_k12);
++        errdefer mod_k12.unload();
++        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
++        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
++        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12 };
++    }
++
++    pub fn unload(p: *Pfdense) void {
++        p.mod_k10.unload();
++        p.mod_k12.unload();
++    }
++
++    pub fn supports(w: Weight) bool {
++        return w.codebook == .mul1 and (w.halves == 10 or w.halves == 12) and w.k % 128 == 0 and w.n % 128 == 0 and w.sk == 0;
++    }
++
++    pub fn matmul(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64) !void {
++        if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
++        var r: launch_.Args = .{};
++        r.add(x);
++        r.add(w.suh);
++        r.add(xh);
++        r.add(@as(i32, @backingInt(x_dtype)));
++        r.add(@as(i32, @intCast(m)));
++        r.add(@as(i32, @intCast(w.k)));
++        try launch_.launch(lin.rot_in, .{
++            .grid = .{ .x = @intCast((w.k / 128 + 3) / 4), .y = @intCast(m), .z = 1 },
++            .block = .{ .x = 128, .y = 1, .z = 1 },
++            .shared = 0,
++            .pdl = lin.pdl,
++        }, s, &r);
++
++        const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
++        const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,2,4,2,2>>::SMEM
++        var args: launch_.Args = .{};
++        args.add(ArgsC{
++            .xh = xh,
++            .t = w.trellis,
++            .stride_k = @intCast(w.stride_k),
++            .stride_nb = @intCast(w.stride_nb),
++            .svh = w.svh,
++            .bias = w.bias,
++            .out = y,
++            .o_stride = @intCast(o_stride),
++            .m = @intCast(m),
++            .k = @intCast(w.k),
++            .n = @intCast(w.n),
++            .group = 1,
++            .out_type = @backingInt(y_dtype),
++        });
++        try launch_.launch(fn_k, .{
++            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++            .shared = smem,
++        }, s, &args);
++    }
++};
++
+ /// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
+ pub fn groupable(ws: []const Weight, m: usize) bool {
+     if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 2bb4b6666..957dbf039 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -168,6 +168,8 @@ pub const glm_dflash: []const u8 = if (available) &Blob("fatbin_glm_dflash").byt
+ pub const glm_kda: []const u8 = if (available) &Blob("fatbin_glm_kda").bytes else &.{};
+ pub const exl3_linear: []const u8 = if (available) &Blob("fatbin_exl3_linear").bytes else &.{};
+ pub const exl3_experts: []const u8 = if (available) &Blob("fatbin_exl3_experts").bytes else &.{};
++pub const exl3_pfdense_k10: []const u8 = if (available) &Blob("fatbin_exl3_pfdense_k10").bytes else &.{};
++pub const exl3_pfdense_k12: []const u8 = if (available) &Blob("fatbin_exl3_pfdense_k12").bytes else &.{};
+ pub const exl3_candidate: []const u8 = if (available) &Blob("fatbin_exl3_candidate").bytes else &.{};
+ pub const tfq3: []const u8 = if (available) &Blob("fatbin_tfq3").bytes else &.{};
+ pub const tfq3_moe: []const u8 = if (available) &Blob("fatbin_tfq3_moe").bytes else &.{};
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 0f8b38428..95fccf8a7 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -66,6 +66,8 @@ pub const Kernels = struct {
+     hc_finish_f32w: cuda.Function,
+     absorb_q: cuda.Function,
+     expand_v: cuda.Function,
++    latent_mma_kn: cuda.Function,
++    latent_mma_nk: cuda.Function,
+     lat_write: cuda.Function,
+     lat_write_fp8: cuda.Function,
+     index_write: cuda.Function,
+@@ -98,10 +100,14 @@ pub const Kernels = struct {
+         try k.chunks_32.allowDynamicShared(chunksSmem(32));
+         try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
+         try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
++        try k.latent_mma_kn.allowDynamicShared(latent_mma_smem[0]);
++        try k.latent_mma_nk.allowDynamicShared(latent_mma_smem[1]);
+         return k;
+     }
+ };
+ 
++pub const latent_mma_smem = [2]u32{ 3 * (128 * 40 + 32 * 136) * 2, 3 * (128 * 40 + 128 * 40) * 2 };
++
+ /// An element-wise kernel's launch: a block of 256 columns, `rows` x the blocks to cover `d`.
+ fn rowsLaunch(f: cuda.Function, stream: cuda.Stream, a: *cuda.Args, rows: usize, d: usize) !void {
+     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(d, 256) }, .block = .{ .x = 256 } }, stream, a);
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index c79cc58f2..e3417dcea 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -58,9 +58,35 @@ pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, ro
+         return (try roped(set)).absorbQ(stream, q, d + rd, wk, out, lw + rd, rows, heads, d, lw);
+     }
+     if (d != 256 or lw != 512) return error.LatentShape;
++    if (mmaRows(set, rows, .{ q, wk, out })) return headsMma(set.glue.latent_mma_kn, glue.latent_mma_smem[0], stream, q, heads * d, wk, out, heads * lw, rows, heads, lw, d);
+     try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
+ }
+ 
++var absorb_mma_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
++fn absorbMmaOn() bool {
++    const v = absorb_mma_state.load(.monotonic);
++    if (v != 0) return v == 2;
++    const on = if ((@import("sys").environment.Process{}).get("TF_GLM_ABSORB_MMA")) |raw| std.mem.eql(u8, raw, "1") else false;
++    absorb_mma_state.store(if (on) 2 else 1, .monotonic);
++    return on;
++}
++
++/// TF_GLM_ABSORB_MMA=1 and a prompt's rows (aligned): the tensor-core GEMMs; else the SIMT kernels (always in windows).
++fn mmaRows(set: glue.Set, rows: usize, ptrs: [3]u64) bool {
++    if (!set.prompt or !absorbMmaOn() or rows < prompt_rows) return false;
++    for (ptrs) |p| if (p % 16 != 0) return false;
++    return true;
++}
++
++/// Head h's out [rows][n] (rows `orow` apart, at + h n) = x [rows][k] (rows `xr` apart, at + h k) by its weight:
++/// 128 x 128 blocks of 8 warps, one head a z.
++fn headsMma(f: cuda.Function, smem: u32, stream: cuda.Stream, x: u64, xr: usize, w: u64, out: u64, orow: usize, rows: usize, heads: usize, n: usize, k: usize) !void {
++    if (n % 128 != 0 or k % 32 != 0 or xr % 8 != 0 or orow % 8 != 0) return error.LatentShape;
++    var a: cuda.Args = .{};
++    inline for (.{ x, @as(i64, @intCast(xr)), w, out, @as(i64, @intCast(orow)), @as(i64, @intCast(rows)), @as(c_int, @intCast(n)), @as(c_int, @intCast(k)) }) |v| a.add(v);
++    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(n / 128), .y = cdiv(rows, 128), .z = @intCast(heads) }, .block = .{ .x = 256 }, .shared = smem }, stream, &a);
++}
++
+ /// Where rope turns a row's 64 columns: from x + r x_row + h x_head into out + r o_row + h o_head (bf16 elements).
+ pub const RopeRows = cuda.mla.RopeRows;
+ 
+@@ -81,6 +107,7 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
+ /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
+ pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
+     if (dv != 256 or lw != 512) return error.LatentShape;
++    if (mmaRows(set, rows, .{ ol, wv, out })) return headsMma(set.glue.latent_mma_nk, glue.latent_mma_smem[1], stream, ol, heads * lw, wv, out, heads * dv, rows, heads, dv, lw);
+     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_mul1.zig b/zig/src/families/glm/cuda_mul1.zig
+index 103634333..f6bad04ab 100644
+--- a/zig/src/families/glm/cuda_mul1.zig
++++ b/zig/src/families/glm/cuda_mul1.zig
+@@ -3,18 +3,22 @@ const cuda = @import("cuda");
+ 
+ pub const Runtime = struct {
+     dense: cuda.exl3.Dense,
++    pfd: ?cuda.exl3.Pfdense = null,
+     input: ?cuda.DeviceBuffer = null,
+     output: ?cuda.DeviceBuffer = null,
+     owns_module: bool = true,
+ 
+     pub fn init(d: *const cuda.Driver) !Runtime {
+-        return .{ .dense = try cuda.exl3.Dense.load(d) };
++        return .{ .dense = try cuda.exl3.Dense.load(d), .pfd = cuda.exl3.Pfdense.load(d) catch null };
+     }
+ 
+     pub fn deinit(r: *Runtime) void {
+         if (r.input) |*b| b.free();
+         if (r.output) |*b| b.free();
+-        if (r.owns_module) r.dense.unload() else {
++        if (r.owns_module) {
++            if (r.pfd) |*p| p.unload();
++            r.dense.unload();
++        } else {
+             inline for (.{ "xh", "z", "counters" }) |field| if (@field(r.dense, field)) |*b| b.free();
+         }
+         r.* = undefined;
+@@ -36,7 +40,7 @@ pub const Runtime = struct {
+ 
+     /// A shared-expert side stream borrows the kernels and owns every mutable buffer, including the counters.
+     pub fn clone(r: *const Runtime, stream: cuda.Stream) !Runtime {
+-        var other: Runtime = .{ .dense = .{ .d = r.dense.d, .lin = r.dense.lin }, .owns_module = false };
++        var other: Runtime = .{ .dense = .{ .d = r.dense.d, .lin = r.dense.lin }, .pfd = r.pfd, .owns_module = false };
+         errdefer other.deinit();
+         inline for (.{ "input", "output" }) |field| if (@field(r, field)) |b| {
+             @field(other, field) = try cuda.DeviceBuffer.alloc(r.dense.d, b.len);
+@@ -50,7 +54,6 @@ pub const Runtime = struct {
+ 
+     /// Strided bf16 inputs and bf16/fp32 outputs, with each row retaining the shared linear's shape-fixed plan.
+     pub fn run(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool) !void {
+-        _ = prompt; // Dense.prompt and Dense.decode both use the same 128-row linear calls.
+         if (r.dense.xh == null or r.dense.counters == null) return error.Exl3Scratch;
+         if (ldx < w.k or ldy < w.n) return error.RowStride;
+         const input = r.input orelse return error.Exl3Scratch;
+@@ -62,6 +65,7 @@ pub const Runtime = struct {
+             r.dense.counters.?.len < cuda.exl3.Linear.counterBytes(w) or
+             (zb > 0 and (r.dense.z == null or r.dense.z.?.len < zb))) return error.Exl3Scratch;
+         const elem: usize = if (wide) 4 else 2;
++        const use_pfd = prompt and rows >= 128 and r.pfd != null and cuda.exl3.Pfdense.supports(w);
+         var start: usize = 0;
+         while (start < rows) : (start += 128) {
+             const count = @min(rows - start, 128);
+@@ -69,9 +73,13 @@ pub const Runtime = struct {
+             const contiguous_in = if (ldx == w.k) src else input.ptr;
+             if (ldx != w.k) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
+             const dest = out + start * ldy * elem;
+-            const contiguous = if (ldy == w.n) dest else output.ptr;
+-            try r.dense.lin.matmul(stream, w, contiguous_in, .bf16, count, contiguous, if (wide) .f32 else .bf16, r.dense.xh.?.ptr, if (r.dense.z) |b| b.ptr else 0, r.dense.counters.?.ptr);
+-            if (ldy != w.n) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, w.n * elem, count);
++            if (use_pfd) {
++                try r.pfd.?.matmul(&r.dense.lin, stream, w, contiguous_in, .bf16, count, dest, if (wide) .f32 else .bf16, ldy, r.dense.xh.?.ptr);
++            } else {
++                const contiguous = if (ldy == w.n) dest else output.ptr;
++                try r.dense.lin.matmul(stream, w, contiguous_in, .bf16, count, contiguous, if (wide) .f32 else .bf16, r.dense.xh.?.ptr, if (r.dense.z) |b| b.ptr else 0, r.dense.counters.?.ptr);
++                if (ldy != w.n) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, w.n * elem, count);
++            }
+         }
+     }
+ };
+-- 
+2.56.1
+

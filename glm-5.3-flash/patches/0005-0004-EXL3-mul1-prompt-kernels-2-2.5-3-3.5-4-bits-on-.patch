@@ -1,0 +1,245 @@
+From e74ccd15220811f95bc301c795a8e8d0b8de3eab Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:20:22 +0100
+Subject: [PATCH 05/18] 0004: EXL3 mul1 prompt kernels (2/2.5/3/3.5/4 bits) on
+ native v1.4.1
+
+---
+ zig/kernels/cuda/exl3_experts.cu      | 36 ++++++++++++++++++----
+ zig/kernels/cuda/exl3_prompt.cuh      | 14 ++++-----
+ zig/src/cuda/exl3_prompt.zig          | 43 +++++++++++++++++++++++----
+ zig/src/families/glm/cuda_weights.zig |  2 +-
+ 4 files changed, 77 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index a2a440dbd..9cf7fb801 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -327,7 +327,7 @@ extern "C" __global__ void tf_exl3_prompt_rotate(const __nv_bfloat16* __restrict
+ }
+ 
+ // Gate and up of one width K2 (8: 4 bits, 6: 3 bits), the shared expert skipped before any payload read.
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+@@ -340,8 +340,8 @@ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const hal
+ 
+     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];   // one buffer for either instantiation
+     __shared__ int rows_sh[TPM];
+-    if (xdiv > 1) tgateup<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+-    else tgateup<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
++    if (xdiv > 1) tgateup<TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
++    else tgateup<2 * TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+@@ -360,7 +360,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const
+ }
+ 
+ // Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+         float* __restrict__ y, int K, int D, int skip) {
+@@ -376,7 +376,7 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<1, TPM, K2, CB>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+     float* Ed = reinterpret_cast<float*>(smem_raw);
+     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+         if (hf) __syncthreads();
+@@ -465,3 +465,29 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_m8(cons
+         float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) {
+     if (!other_width<8>(items, counts, k2, skip)) prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+ }
++
++#define TF_EXL3_PROMPT_MUL1_GU(NAME, K2) \
++extern "C" __global__ void __launch_bounds__(256, 2) NAME(const half* __restrict__ Xg, const half* __restrict__ Xu, \
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, \
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, \
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) { \
++    if (!other_width<K2>(items, counts, k2, skip)) prompt_gu<K2, CB_MUL1>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip); \
++}
++#define TF_EXL3_PROMPT_MUL1_DOWN(NAME, K2) \
++extern "C" __global__ void __launch_bounds__(256, 2) NAME(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, \
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d, \
++        float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) { \
++    if (!other_width<K2>(items, counts, k2, skip)) prompt_down<K2, CB_MUL1>(Xd, Td, items, counts, members, svh_d, y, K, D, skip); \
++}
++TF_EXL3_PROMPT_MUL1_GU(tf_exl3_prompt_gu_mul1_m4, 4)
++TF_EXL3_PROMPT_MUL1_GU(tf_exl3_prompt_gu_mul1_m5, 5)
++TF_EXL3_PROMPT_MUL1_GU(tf_exl3_prompt_gu_mul1_m6, 6)
++TF_EXL3_PROMPT_MUL1_GU(tf_exl3_prompt_gu_mul1_m7, 7)
++TF_EXL3_PROMPT_MUL1_GU(tf_exl3_prompt_gu_mul1_m8, 8)
++TF_EXL3_PROMPT_MUL1_DOWN(tf_exl3_prompt_down_mul1_m4, 4)
++TF_EXL3_PROMPT_MUL1_DOWN(tf_exl3_prompt_down_mul1_m5, 5)
++TF_EXL3_PROMPT_MUL1_DOWN(tf_exl3_prompt_down_mul1_m6, 6)
++TF_EXL3_PROMPT_MUL1_DOWN(tf_exl3_prompt_down_mul1_m7, 7)
++TF_EXL3_PROMPT_MUL1_DOWN(tf_exl3_prompt_down_mul1_m8, 8)
++#undef TF_EXL3_PROMPT_MUL1_GU
++#undef TF_EXL3_PROMPT_MUL1_DOWN
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index cbbf60d12..d122779aa 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -4,14 +4,14 @@
+ #include "common/qmm_frag.cuh"
+ namespace tf_exl3_prompt {
+ using namespace tf_exl3;
+-// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits) from shared memory into this lane's B fragments.
+-template <int K2>
++// One tile of K2 half-bits a value (8: 4 bits, 6: 3 bits, 5: 2.5 bits) from shared memory into this lane's B fragments.
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+     uint32_t w[lane_words<K2>()];
+     int word, offset;
+     lane_start<K2>(lane, word, offset);
+     for (int i = 0; i < lane_words<K2>(); ++i) w[i] = tile[(word + i) % tile_words<K2>()];
+-    decode_lane<K2, CB_MCG>(w, lane, b0, b1);
++    decode_lane<K2, CB>(w, lane, b0, b1);
+ }
+ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+     tf_common::cp16z(dst, src, valid);
+@@ -44,7 +44,7 @@ __device__ __forceinline__ void ttile(int q, int cb, int& mat, int& nt) {
+ }
+ 
+ // Main loop: acc[i][nb] = warp tile i x members nb * 8 .. + 7 over K; XR rows a stage (TPM if X0 == X1, else 2 TPM).
+-template <int MATS, int XR, int K2>
++template <int MATS, int XR, int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
+         const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
+         half* stage, float (&acc)[TMT][TNB][4]) {
+@@ -101,7 +101,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+ #pragma unroll
+             for (int i = 0; i < TMT; ++i) {
+                 uint32_t b0[2], b1[2];
+-                decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
++                decode_tile_p<K2, CB>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
+                 a[i][0] = b0[0]; a[i][1] = b1[0]; a[i][2] = b0[1]; a[i][3] = b1[1];
+             }
+ #pragma unroll
+@@ -140,7 +140,7 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
+         }
+ }
+ 
+-template <int XR, int K2>
++template <int XR, int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
+         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
+@@ -152,7 +152,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<2, XR, K2>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<2, XR, K2, CB>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+     float* Eg = reinterpret_cast<float*>(smem_raw);
+     int mat, nt;
+     ttile<2>(warp * TMT, cb, mat, nt);
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index a9733bf04..d864e8cf6 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -24,15 +24,26 @@ fn built(k2: u32) bool {
+ /// The mixed kernels' widths (Kernels.gateup_m and down_m): 2, 3 and 4 bits, a bit each in mixed_built.
+ const mixed_widths = [_]u5{ 4, 6, 8 };
+ const mixed_built: u32 = 1 << 4 | 1 << 6 | 1 << 8;
++const mul1_widths = [_]u5{ 4, 5, 6, 7, 8 };
++const mul1_built: u32 = 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8;
+ /// A projection's widths a launch each (mixed: Layer.mixed_gu or mixed_d) when not one verified width.
+ fn builtMixed(mask: u32) bool {
+     return mask != 0 and mask & ~mixed_built == 0;
+ }
++fn builtMixedMul1(mask: u32) bool {
++    return mask != 0 and mask & ~mul1_built == 0;
++}
++fn builtMul1(k2: u32) bool {
++    return k2 >= 4 and k2 <= 8;
++}
+ pub fn eligible(l: ex.Layer) bool {
+     const w = widths(l);
+-    const gu = built(w.gu) or builtMixed(l.mixed_gu);
+-    const d = built(w.d) or builtMixed(l.mixed_d);
+-    return l.codebook == .mcg and gu and d and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
++    const ok_cb = switch (l.codebook) {
++        .mcg => (built(w.gu) or builtMixed(l.mixed_gu)) and (built(w.d) or builtMixed(l.mixed_d)),
++        .mul1 => (builtMul1(w.gu) or builtMixedMul1(l.mixed_gu)) and (builtMul1(w.d) or builtMixedMul1(l.mixed_d)),
++        else => false,
++    };
++    return ok_cb and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
+ }
+ fn mul(a: usize, b: usize) !usize {
+     return std.math.mul(usize, a, b) catch error.Exl3Shape;
+@@ -78,6 +89,8 @@ pub const Kernels = struct {
+     down_k6: Function, // 3-bit down, down's arguments
+     gateup_m: [3]Function, // mixed widths at 2, 3 and 4 bits: gateup's arguments, then the per-expert widths
+     down_m: [3]Function,
++    gateup_mul1_m: [5]Function, // mul1 widths at 2, 2.5, 3, 3.5 and 4 bits
++    down_mul1_m: [5]Function,
+     pub fn resolve(mod: Module) !Kernels {
+         return .{
+             .rotate = try mod.function("tf_exl3_prompt_rotate"),
+@@ -87,6 +100,16 @@ pub const Kernels = struct {
+             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
+             .gateup_m = .{ try mod.function("tf_exl3_prompt_gu_m4"), try mod.function("tf_exl3_prompt_gu_m6"), try mod.function("tf_exl3_prompt_gu_m8") },
+             .down_m = .{ try mod.function("tf_exl3_prompt_down_m4"), try mod.function("tf_exl3_prompt_down_m6"), try mod.function("tf_exl3_prompt_down_m8") },
++            .gateup_mul1_m = .{
++                try mod.function("tf_exl3_prompt_gu_mul1_m4"), try mod.function("tf_exl3_prompt_gu_mul1_m5"),
++                try mod.function("tf_exl3_prompt_gu_mul1_m6"), try mod.function("tf_exl3_prompt_gu_mul1_m7"),
++                try mod.function("tf_exl3_prompt_gu_mul1_m8"),
++            },
++            .down_mul1_m = .{
++                try mod.function("tf_exl3_prompt_down_mul1_m4"), try mod.function("tf_exl3_prompt_down_mul1_m5"),
++                try mod.function("tf_exl3_prompt_down_mul1_m6"), try mod.function("tf_exl3_prompt_down_mul1_m7"),
++                try mod.function("tf_exl3_prompt_down_mul1_m8"),
++            },
+         };
+     }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+@@ -108,13 +131,23 @@ pub const Kernels = struct {
+         }
+         const items = grouped.maxItems(pairs, count, tile);
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
+-        if (built(w.gu)) {
++        if (l.codebook == .mul1) {
++            const gu_mask = if (builtMul1(w.gu)) @as(u32, 1) << @as(u5, @intCast(w.gu)) else l.mixed_gu;
++            for (k.gateup_mul1_m, mul1_widths) |f, k2| {
++                if (gu_mask & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.width / 128, items, 1 }, 256, gu ++ .{l.gate_k2});
++            }
++        } else if (built(w.gu)) {
+             try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu);
+         } else for (k.gateup_m, mixed_widths) |f, k2| { // a launch a width the layer has
+             if (l.mixed_gu & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.width / 128, items, 1 }, 256, gu ++ .{l.gate_k2});
+         }
+         const dn = .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id };
+-        if (built(w.d)) {
++        if (l.codebook == .mul1) {
++            const dn_mask = if (builtMul1(w.d)) @as(u32, 1) << @as(u5, @intCast(w.d)) else l.mixed_d;
++            for (k.down_mul1_m, mul1_widths) |f, k2| {
++                if (dn_mask & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, dn ++ .{l.down_k2});
++            }
++        } else if (built(w.d)) {
+             try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, dn);
+         } else for (k.down_m, mixed_widths) |f, k2| {
+             if (l.mixed_d & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, dn ++ .{l.down_k2});
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index ca7f068be..0e28641b5 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -371,7 +371,7 @@ const Loader = struct {
+         var routed: cuda.experts.Layer = .{ .format = .nvfp4, .up = 0, .down = 0, .width = ni, .dims = d, .experts = count, .limit = c.swiglu_limit };
+         var x3: ?exl3.Experts = null;
+         if (c.exl3) { // the MTP layer's experts too
+-            x3 = if (c.exl3_mul1) try exl3.loadAs(L, i, count, d, c.moe_inter, cut, c.dsa, .mul1) else try exl3.load(L, i, count, d, c.moe_inter, cut, c.dsa);
++            x3 = if (c.exl3_mul1) try exl3.loadAs(L, i, count, d, c.moe_inter, cut, true, .mul1) else try exl3.load(L, i, count, d, c.moe_inter, cut, c.dsa);
+         } else routed = try L.nvfp4Experts(i);
+         const sh = L.w.share.shared;
+         const sw: []const formats.Format = if (i == c.layers) &.{ .bf16, .fp8_pb, .mxfp8 } else &.{ .bf16, .fp8_pb }; // MTP's MXFP8
+-- 
+2.56.1
+

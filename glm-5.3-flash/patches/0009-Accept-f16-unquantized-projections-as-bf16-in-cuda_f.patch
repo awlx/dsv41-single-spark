@@ -1,0 +1,26 @@
+From 9ae2e342e25b2af66dc21d95aa76d317f83e8e27 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:45:24 +0100
+Subject: [PATCH 09/18] Accept f16 unquantized projections as bf16 in
+ cuda_formats.zig
+
+---
+ zig/src/families/glm/cuda_formats.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/glm/cuda_formats.zig b/zig/src/families/glm/cuda_formats.zig
+index 218ec4945..c08d6818a 100644
+--- a/zig/src/families/glm/cuda_formats.zig
++++ b/zig/src/families/glm/cuda_formats.zig
+@@ -60,7 +60,7 @@ fn fromTensors(s: Stored) Refusal!Format {
+     const k = if (w.dtype == .u8) try checked(std.math.mul(usize, 2, w.shape[1])) else w.shape[1]; // two FP4 codes a byte
+     _ = try checked(std.math.mul(usize, n, k));
+     switch (w.dtype) {
+-        .bf16 => return if (s.scale == null and !s.csf and s.csf0 == null) .bf16 else error.FormatMismatch,
++        .bf16, .f16 => return if (s.scale == null and !s.csf and s.csf0 == null) .bf16 else error.FormatMismatch,
+         .u8 => {
+             if (s.csf0) |c| {
+                 if (s.csf or s.scale != null or k % 64 != 0) return error.FormatMismatch;
+-- 
+2.56.1
+

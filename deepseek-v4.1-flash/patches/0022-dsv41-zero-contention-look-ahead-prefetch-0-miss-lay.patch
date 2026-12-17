@@ -1,0 +1,74 @@
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index 87c8a14b..ea3585eb 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -1522,12 +1522,8 @@ pub const Slab = struct {
+             }
+         }
+ 
+-        // 1a-3. Fire L+1 Look-Ahead Router GEMV on high-priority la_stream right now while x_L (w.out) is hot in L2!
+-        // (~15 us GPU time; completely independent of L's x3ld_epi which only reads xg/xu and writes L.moe)
+-        var la_router_launched = false;
+-        if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16 and !la_waiting_for_L) {
+-            la_router_launched = s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots);
+-        }
++        // 1a-3. Only launch L+1 Look-Ahead Router on zero-miss layers (where SSD is 100% idle -> zero NVMe contention!)
++        // Wait until we know n_miss == 0 below before launching so we never waste GPU/LPDDR5X bandwidth on miss layers.
+ 
+         // 1b. Optional Cache-Aware Cold-Expert Tail Pruning:
+         // Never drops RAM-resident experts, never drops shared expert, keeps >= 3 routed experts and >= cold_prune_cov weight,
+@@ -1789,8 +1785,13 @@ pub const Slab = struct {
+                 try o.x3ldEpi(g_hit_dn, down_kind, 1, epi_dn_use);
+             }
+             _ = r.d.api.cuStreamQuery(r.stream.handle);
+-            // While L's MoE runs on GPU, wake background la_thread to stream L+1's predicted cold experts!
+-            if (la_router_launched) s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
++            // Zero-contention look-ahead: SSD is 100% idle on this 0-miss layer, so launch L+1 router on la_stream
++            // and stream top-1 predicted cold expert (91% hit rate) during L's MoE + L+1's attention (~2.8 ms)!
++            if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16 and !la_waiting_for_L) {
++                if (s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots)) {
++                    s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
++                }
++            }
+             s.finishDecodeStats();
+             return;
+         }
+@@ -1855,7 +1856,6 @@ pub const Slab = struct {
+             memBarrier();
+             try o.x3ldEpi(g_gu_orig, .gu, 1, epi_gu_use);
+             try o.x3ldEpi(g_dn_orig, down_kind, 1, epi_dn_use);
+-            if (la_router_launched) s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
+             s.finishDecodeStats();
+             return;
+         }
+@@ -1958,10 +1958,6 @@ pub const Slab = struct {
+                     }
+                 }
+             }
+-            // Now that la_thread is free, kick L+1's look-ahead router on x_L before Pass 2 finishes!
+-            if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16) {
+-                la_router_launched = s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots);
+-            }
+         }
+ 
+         // Update DEVICEMAP tp_{g,u,d}[e] ONLY for misses (strictly disjoint from Pass 1's hits -> zero data race!)
+@@ -1996,9 +1992,6 @@ pub const Slab = struct {
+         try o.x3ldEpi(g_miss_dn, down_kind, 1, epi_dn_use);
+         _ = r.d.api.cuStreamQuery(r.stream.handle);
+ 
+-        // Step 6: Wake background la_thread for L+1 while Pass 2 + L+1 mHC + L+1 Attention execute on GPU!
+-        if (la_router_launched) s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
+-
+         s.dec_split_overlaps += 1;
+         s.finishDecodeStats();
+     }
+@@ -2241,7 +2234,7 @@ pub const Slab = struct {
+                     const key = L * s.num_experts + id;
+                     if (s.global_freq[key] > 0) s.global_freq[key] -= 1;
+                     const sl = s.resident[key];
+-                    if (sl != none and s.slots[sl].freq > 1) {
++                    if (sl != none and s.slots[sl].freq > 2) {
+                         s.slots[sl].freq -= 1;
+                         s.dec_heat_rollbacks += 1;
+                     }
+

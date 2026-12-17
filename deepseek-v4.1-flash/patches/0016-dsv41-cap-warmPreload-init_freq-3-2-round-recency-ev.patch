@@ -1,0 +1,48 @@
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index 0a28f72a..1b56db83 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -935,8 +935,9 @@ pub const Slab = struct {
+             for (order[0..want]) |e| {
+                 const key = L * s.num_experts + e;
+                 const ent = s.entries[key];
+-                // Cap boot LFU priority to 16 so hot experts stay protected while new topics still adapt rapidly.
+-                const init_freq: u16 = @max(@as(u16, 1), @min(@as(u16, 16), layer_freqs[e] >> 2));
++                // Cap boot LFU priority to 3 (matching fresh miss admission) so hot live experts climb immediately
++                // while unused boot experts yield on round 1 instead of locking Pool A for 400 rounds.
++                const init_freq: u16 = @max(@as(u16, 1), @min(@as(u16, 3), layer_freqs[e] >> 4));
+                 s.slots[slot] = .{ .key = key, .freq = init_freq, .pin_gen = 0 };
+                 s.resident[key] = slot;
+                 s.layer_resident[L] += 1;
+@@ -993,7 +994,9 @@ pub const Slab = struct {
+             const idx = s.clock_hand;
+             s.clock_hand = if (idx + 1 == n) 0 else idx + 1;
+             const meta = &s.slots[idx];
+-            if (meta.pin_gen == cur_gen) continue;
++            // Protect every expert hit or admitted within the last 2 full forward passes (80 layer calls)
++            // so layer L+1 never evicts an expert that layer L just streamed from NVMe.
++            if (meta.pin_gen != 0 and cur_gen -| meta.pin_gen < 80) continue;
+             if (meta.key == none) return idx;
+             const old_L = meta.key / s.num_experts;
+             if (s.layer_resident[old_L] <= s.min_per_layer) continue;
+@@ -1051,8 +1054,8 @@ pub const Slab = struct {
+ 
+         s.gen += 1;
+         const cur_gen = s.gen;
+-        if ((cur_gen & 4095) == 0) {
+-            // Periodic LFU aging every ~102 rounds (proven 97.3% steady-state hit rate!)
++        if ((cur_gen & 2047) == 0) {
++            // Periodic LFU aging every ~51 rounds so topic switches (code <-> prose) adapt rapidly
+             for (s.slots) |*m| m.freq >>= 1;
+         }
+ 
+@@ -1311,7 +1314,7 @@ pub const Slab = struct {
+ 
+         s.gen += 1;
+         const cur_gen = s.gen;
+-        if ((cur_gen & 4095) == 0) {
++        if ((cur_gen & 2047) == 0) {
+             for (s.slots) |*m| m.freq >>= 1;
+         }
+ 
+

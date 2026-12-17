@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="${ROOT:-$HOME/tf-dsv41}"
+MODEL_DIR="${MODEL_DIR:-$ROOT/models/dsv41-1214-mia-2.9bpw}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8000}"
+SERVED_NAME="${SERVED_NAME:-deepseek-v4.1-flash-1214}"
+
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${ROOT}/lib:${LD_LIBRARY_PATH:-}"
+export HF_HUB_OFFLINE=1
+export TENSORFOLD_NO_UPDATE_CHECK=1
+export TF_EXPERIMENTAL=deepseek
+
+# TP=1 on single 128 GB DGX Spark
+export TF_TP_WORLD=1
+export TF_TP_RANK=0
+export TF_TP_DEVICE=0
+
+# Assets & Engram-on-SSD (O_DIRECT Linux AIO / io_uring)
+export TF_DSV41_ASSETS="${TF_DSV41_ASSETS:-$ROOT/assets-tp1}"
+export TF_DSV41_ENGRAM_DIR="${TF_DSV41_ENGRAM_DIR:-$ROOT/engram-packed-1214}"
+export TF_DSV41_ENGRAM_AIO=1
+export TF_DSV41_ENGRAM_GATE=1
+export TF_DSV41_ENGRAM_PREFETCH=1
+export TF_DSV41_ENGRAM_WARM=1
+export TF_DSV41_ENGRAM_REAP_BATCH=1
+export TF_DSV41_ENGRAM_CACHE=524288
+export TF_DSV41_ENGRAM_KEEPALIVE_MS=25
+
+# Optional GB10 display carveout via spark-attic (+2,044 MiB CUDA memory for the 1.75 GiB KV pool)
+if [[ -S /run/spark-attic/attic.sock && -r /etc/spark-attic/key && "${TF_CUDA_CARVEOUT:-1}" != "0" ]]; then
+  export TF_CUDA_CARVEOUT=1
+  export TF_CUDA_CARVEOUT_SOURCE=daemon
+  export TF_CUDA_CARVEOUT_SOCKET=/run/spark-attic/attic.sock
+  export TF_CUDA_CARVEOUT_KEY_FILE=/etc/spark-attic/key
+  export TF_CUDA_CARVEOUT_MIB="${TF_CUDA_CARVEOUT_MIB:-2044}"
+  export TF_DSV41_EXPERT_CACHE_GIB="${TF_DSV41_EXPERT_CACHE_GIB:-88}"
+else
+  export TF_DSV41_EXPERT_CACHE_GIB="${TF_DSV41_EXPERT_CACHE_GIB:-86}"
+fi
+export TF_DSV41_EXPERT_PACK="${TF_DSV41_EXPERT_PACK:-$ROOT/experts-1214-2.9bpw}"
+
+# Cache-aware cold-expert tail pruning + optional look-ahead / accept_heat toggles
+export TF_DSV41_SLAB_PRUNE_MAX="${TF_DSV41_SLAB_PRUNE_MAX:-0.12}"
+export TF_DSV41_SLAB_PRUNE_COV="${TF_DSV41_SLAB_PRUNE_COV:-0.80}"
+export TF_DSV41_SLAB_LOOKAHEAD="${TF_DSV41_SLAB_LOOKAHEAD:-0}"
+export TF_DSV41_ACCEPT_HEAT="${TF_DSV41_ACCEPT_HEAT:-0}"
+
+# Context, paged KV pool & instant RAM prefix prompt cache (4 concurrent slots, 1M shared KV pool = 1.75 GiB)
+export TF_DSV41_CONTEXT="${TF_DSV41_CONTEXT:-262144}"
+export TF_DSV41_SLOTS="${TF_DSV41_SLOTS:-4}"
+export TF_DSV41_POOL_TOKENS="${TF_DSV41_POOL_TOKENS:-1048576}"
+export TF_DSV41_ROWS_CAP="${TF_DSV41_ROWS_CAP:-64}"
+export TF_DSV41_INDEX_BUDGET_MIB=64
+export TF_DSV41_SESSIONS=1
+export TF_DSV41_SESSION_SLOTS=1
+export TF_DSV41_SESSION_RAM_MIB=1024
+export TF_DSV41_SESSION_LCP_RESUME=1
+export TF_DSV41_SESSION_LCP_EVERY=32768
+export TF_DSV41_PF_LM_BATCH="${TF_DSV41_PF_LM_BATCH:-8}"
+
+# EXL3 sm_121 (R1 + ROT_FOLD=3 + IDX_IOTA + GM_V3 + LIN2 + dense3 GB10 + zero-spill x3ld_epi)
+export TF_DSV41_R1=1
+export TF_DSV41_X3LD_EPI="${TF_DSV41_X3LD_EPI:-1}"
+export TF_DSV41_DENSE_GB10="${TF_DSV41_DENSE_GB10:-1}"
+export TF_DSV41_DENSE_GB10_MTP="${TF_DSV41_DENSE_GB10_MTP:-1}"
+export TF_DSV41_DENSE_PDL="${TF_DSV41_DENSE_PDL:-1}"
+export TF_DSV41_ATTN_SPLIT_P2="${TF_DSV41_ATTN_SPLIT_P2:-1}"
+export TF_DSV41_ATTN_PO_DISCARD="${TF_DSV41_ATTN_PO_DISCARD:-1}"
+export TF_DSV41_ATTN_SWA_DIRECT="${TF_DSV41_ATTN_SWA_DIRECT:-1}"
+export TF_DSV41_MHC_DEFER="${TF_DSV41_MHC_DEFER:-1}"
+export TF_DSV41_MHC_PROJ_DEFER="${TF_DSV41_MHC_PROJ_DEFER:-15}"
+export TF_DSV41_MHC_PROJ_MIN_ROWS="${TF_DSV41_MHC_PROJ_MIN_ROWS:-4}"
+export TF_DSV41_ROT_FOLD=3
+export TF_DSV41_IDX_IOTA=1
+export TF_DSV41_LIN2=1
+export TF_DSV41_BRANCHES=1
+export TF_DSV41_BRANCHES_PRIO=side
+export TF_DSV41_L2PF="${TF_DSV41_L2PF:-0}"
+export TF_DSV41_FORMS_INPLACE=1
+export TF_DSV41_ROUTER_GROUP_ROT=1
+export TF_DSV41_MHC_PFDEC=17
+export TF_DSV41_INDEX_BOUND=1
+export TF_DSV41_SHORT_IDX_SKIP="${TF_DSV41_SHORT_IDX_SKIP:-1}"
+export TF_DSV41_EXPERT_TOPP="${TF_DSV41_EXPERT_TOPP:-0.85}"
+
+# GPU-graphed DSpark + native CUDA draft_chain + NVMe-overhead-aware depth pricing + Lookup/Prediction drafts
+export TF_DSV41_DRAFTS="${TF_DSV41_DRAFTS:-1}"
+export TF_DSV41_SLOT_DRAFTS="${TF_DSV41_SLOT_DRAFTS:-1}"
+export TF_DSV41_DRAFT_GRAPHS=1
+export TF_DSV41_SPEC_DRAFT=1
+export TF_DSV41_DRAFT_BATCH_PROJ=1
+export TF_DSV41_DRAFT_CHAIN=1
+export TF_DSV41_DRAFT_OVERLAP=1
+export TF_DSV41_DRAFT_CAPTURE=1
+export TF_DSV41_DRAFT_TIMED=1
+export TF_DSV41_DEPTH_OVERHEAD_MS="${TF_DSV41_DEPTH_OVERHEAD_MS:-35}"
+export TF_DSV41_CODE_ACCEPT="${TF_DSV41_CODE_ACCEPT:-1}"
+export TF_DSV41_FORESPARK="${TF_DSV41_FORESPARK:-0}"
+export TF_DSV41_JOIN_DRAFTS=1
+export TF_DSV41_TAIL_JOIN=1
+export TF_DSV41_LOOKUP=1
+export TF_DSV41_LOOKUP_PLAN=1
+export TF_DSV41_COPY_FIRST="${TF_DSV41_COPY_FIRST:-1}"
+export TF_DSV41_PREDICTION="${TF_DSV41_PREDICTION:-1}"
+export TF_DSV41_KV_NORM_STORE=1
+export TF_DSV41_KV_SKIP_CLEAN_SYNC=1
+export TF_DSV41_FLOAT_LINEAR=1
+export TF_DSV41_GREEDY_GPU=1
+export TF_DSV41_SAMP_BATCH="${TF_DSV41_SAMP_BATCH:-1}"
+export TF_DSV41_NUCLEUS="${TF_DSV41_NUCLEUS:-64}"
+export TF_DSV41_NUC_COMPACT="${TF_DSV41_NUC_COMPACT:-1}"
+export TF_DSV41_DRAFT_CHAIN_CUDA="${TF_DSV41_DRAFT_CHAIN_CUDA:-1}"
+export TF_DSV41_MARGIN_CAL="${TF_DSV41_MARGIN_CAL:-1}"
+export TF_DSV41_EMC="${TF_DSV41_EMC:-1}"
+export TF_DSV41_MARKOV_RESCUE="${TF_DSV41_MARKOV_RESCUE:-1}"
+
+# 4K CED Prefill + K4 scratch aliasing + workspace retain + v3 x3gm + FP8 pfdense
+export TF_DSV41_OWN_PREFILL=1
+export TF_DSV41_PREFILL=replay
+export TF_DSV41_PREFILL_PIECES=1
+export TF_DSV41_PIECE_RUNS=1
+export TF_DSV41_REPLAY_RUNS=1
+export TF_DSV41_PREFETCH_AHEAD=1
+export TF_DSV41_PF_4K=1
+export TF_DSV41_PF_4K_MEMORY_OK=1
+export TF_DSV41_PF_SCRATCH_ALIAS=1
+export TF_DSV41_PF_WS_SHARE=1
+export TF_DSV41_PF_WS_FLOOR_GIB=3.5
+export TF_DSV41_PF_WS_RETAIN_FLOOR_GIB=5.0
+export TF_DSV41_PREFILL_CHUNK=4096
+export TF_DSV41_PREFILL_ROWS=4096
+export TF_DSV41_PF_DENSE=fused
+export TF_DSV41_PF_DENSE_FP8=1
+export TF_DSV41_PF_DENSE_TABLE="${TF_DSV41_PF_DENSE_TABLE:-$TF_DSV41_ASSETS/pfdense-table.json}"
+export TF_DSV41_GM_V2=1
+export TF_DSV41_GM_V3=1
+
+# Native Vision tower + bias_vl + structured output / tool grammar + thinking
+export TF_DSV41_IMAGES="${TF_DSV41_IMAGES:-native}"
+export TF_DSV41_BIAS_VL="${TF_DSV41_BIAS_VL:-$MODEL_DIR}"
+export TF_DSV41_VISION_MAX_IMAGES=8
+export TF_DSV41_VISION_CACHE_MB=128
+export TF_DSV41_SAMPLING=1
+export TF_DSV41_GRAMMAR=1
+export TF_DSV41_THINKING=1
+export TF_DSV41_DEFAULT_EFFORT=high
+export TF_DSV41_GRAPHS="${TF_DSV41_GRAPHS:-0}"
+
+exec "${ROOT}/bin/tensorfold-dsv41" serve \
+  "${MODEL_DIR}" \
+  --name "${SERVED_NAME}" \
+  --host "${HOST}" \
+  --port "${PORT}" \
+  --context "${TF_DSV41_CONTEXT}" \
+  --max-tokens 65536 \
+  --metrics-open \
+  --no-update-check

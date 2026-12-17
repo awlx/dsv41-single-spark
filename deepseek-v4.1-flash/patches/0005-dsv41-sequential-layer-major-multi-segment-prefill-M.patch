@@ -1,0 +1,558 @@
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index e80b9a64..9f1f10f3 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -402,6 +402,7 @@ pub const planRuns = block_prefill_emit.planRuns;
+ pub const Part = enum { whole, encoder, decoder };
+ 
+ pub const emitReplay = block_prefill_emit.emitReplay;
++pub const emitReplayMarked = block_prefill_emit.emitReplayMarked;
+ pub const emitPrefill = block_prefill_emit.emitPrefill;
+ pub const tbo_min = block_prefill_emit.tbo_min;
+ pub const own_scratch = block_prefill_emit.own_scratch;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index b8d29d22..5b11618f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -75,6 +75,12 @@ pub fn emitReplay(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widt
+     return emitPart(a, cfg, w, o, layers, n, start, part == .whole, part);
+ }
+ 
++/// `emitReplay` recording layer/MoE phase boundaries into `marks` (for sequential layer-major prefill).
++pub fn emitReplayMarked(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, part: Part, marks: *std.ArrayList(usize)) ![]calls.Call {
++    if (layers.len == 0) return error.Unsupported;
++    return emitMarked(a, cfg, w, o, layers, n, start, part == .whole, part, marks);
++}
++
+ /// The calls of a prefill segment of `n` rows from `start` over `layers`, plus final norm + head when `head`.
+ pub fn emitPrefill(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool) ![]calls.Call {
+     return emitPart(a, cfg, w, o, layers, n, start, head, .whole);
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index 3c99a379..7c86c8ca 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -30,7 +30,7 @@ pub const page_size: usize = 4096;
+ pub const none: u32 = std.math.maxInt(u32);
+ const sub_io_bytes: usize = 512 << 10; // 512 KiB sub-IOCBs saturate NVMe queues even on 1-2 decode misses
+ const aio_depth: u32 = 512;
+-const sparse_prefill_max_rows: usize = 256; // prompts <= 256 rows fetch ONLY picked misses instead of all cold experts
++const sparse_prefill_max_rows: usize = 1024; // prompts <= 1024 rows fetch ONLY picked misses instead of all cold experts
+ const chunk_target_bytes: usize = 2 << 30; // 2 GiB mmap + cuMemHostRegister chunks
+ const cu_memhostregister_devicemap: c_uint = 0x02;
+ 
+@@ -332,6 +332,10 @@ pub const Slab = struct {
+     pf_busy: bool = false,
+     pf_stop: bool = false,
+     pf_thread: ?std.Thread = null,
++    /// Set during layer-major multi-segment prefill so all M segments reuse Pool B[L&1] with 0 extra NVMe reads.
++    pf_force_dense: bool = false,
++    pf_loaded_gm_layer: [2]u32 = .{ none, none },
++    pf_reuses: u64 = 0,
+ 
+     // Reusable host scratch buffers (zero per-step allocations)
+     pick_host: []i32, // max decode window picks (64 * 16)
+@@ -849,6 +853,7 @@ pub const Slab = struct {
+ 
+         // Allocate slots and issue one batched O_DIRECT AIO read for all misses
+         if (n_misses > 0) {
++            s.pf_loaded_gm_layer = .{ none, none };
+             const t0 = std.Io.Clock.awake.now(s.io).toNanoseconds();
+             for (misses[0..n_misses], 0..) |e, mi| {
+                 const key = L * s.num_experts + e;
+@@ -1007,6 +1012,7 @@ pub const Slab = struct {
+         _ = std.c.pthread_mutex_lock(&s.pf_mu);
+         s.pf[half].ready = false;
+         s.pf[half].failed = false;
++        s.pf_loaded_gm_layer[half] = none;
+         s.pf_req_layer = L;
+         s.pf_req_half = half;
+         _ = std.c.pthread_cond_signal(&s.pf_cv);
+@@ -1014,21 +1020,29 @@ pub const Slab = struct {
+     }
+ 
+     /// Prefill hook (called from gm_ticket):
+-    /// - For short/medium prompts (`pf_rows <= sparse_prefill_max_rows`), reads ONLY the picked cold experts from L.gm.pick (~15-30x faster TTFT!).
++    /// - In layer-major mode (`pf_force_dense`), segments 1..M-1 reuse Pool B[L&1] with zero NVMe/pointer-table work.
++    /// - For short/medium single segments (`pf_rows <= sparse_prefill_max_rows`), reads ONLY the picked cold experts.
+     /// - For long prompts (`pf_rows > sparse_prefill_max_rows`), uses the double-buffered Pool B L+1 background AIO ring.
+     pub fn ensurePrefillLayer(s: *Slab, r: *run.Runner, L: u32, next_L: ?u32, pf_pick_dev: u64, pf_pick_count: usize, pf_rows: usize) !void {
+         if (L >= s.num_layers) return;
+         const half: u1 = @intCast(L & 1);
+         const Et: usize = s.num_experts;
+ 
+-        // Fast sparse path for short/medium prompts (e.g. chat prompts, incremental agent turns <= 256 tokens)
+-        if (pf_rows <= sparse_prefill_max_rows and pf_pick_dev != 0 and pf_pick_count > 0 and pf_pick_count <= s.pf_pick_host.len) {
++        // Layer-major fast reuse: Pool B[half] and s.L{L}.gm.{tg,tu,td} already hold layer L for segments 1..M-1!
++        if (s.pf_force_dense and s.pf_loaded_gm_layer[half] == L and s.pf[half].layer == L and s.pf[half].ready and !s.pf[half].failed) {
++            s.pf_reuses += 1;
++            return;
++        }
++
++        // Fast sparse path for short/medium prompts (e.g. chat prompts, incremental agent turns <= 1024 tokens)
++        if (!s.pf_force_dense and pf_rows <= sparse_prefill_max_rows and pf_pick_dev != 0 and pf_pick_count > 0 and pf_pick_count <= s.pf_pick_host.len) {
+             const t0 = std.Io.Clock.awake.now(s.io).toNanoseconds();
+             // Ensure any previous background prefetcher using Pool B has finished and GPU finished reading Pool B[half]
+             _ = std.c.pthread_mutex_lock(&s.pf_mu);
+             while (s.pf_busy or s.pf_req_layer != none) _ = std.c.pthread_cond_wait(&s.pf_done_cv, &s.pf_mu);
+             s.pf[half].ready = false;
+             s.pf[half].layer = none;
++            s.pf_loaded_gm_layer[half] = none;
+             _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+ 
+             try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(s.pf_pick_host.ptr, pf_pick_dev, pf_pick_count * @sizeOf(i32), r.stream.handle), "slab.pf_pick_dtoh");
+@@ -1173,6 +1187,7 @@ pub const Slab = struct {
+             try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, tu.ptr, bytes, r.stream.handle), "slab.gm_tu");
+         if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.td", .{L}))) |dst|
+             try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, td.ptr, bytes, r.stream.handle), "slab.gm_td");
++        s.pf_loaded_gm_layer[half] = L;
+ 
+         // Immediately kick background prefetch for next_L into the OTHER Pool B half while GPU runs layer L!
+         if (next_L) |nl| {
+@@ -1182,11 +1197,12 @@ pub const Slab = struct {
+         }
+ 
+         s.pf_layers += 1;
+-        if (s.pf_layers % s.num_layers == 0) {
++        if (s.pf_layers % s.num_layers == 0 or (s.pf_force_dense and L == 19)) {
+             const tot = s.pf_hits + s.pf_misses;
+             const hit_pct = if (tot > 0) 100.0 * @as(f64, @floatFromInt(s.pf_hits)) / @as(f64, @floatFromInt(tot)) else 0.0;
+-            log.info("expert_slab prefill (dense {d} rows): {d} layers, hit={d:.1}%, wait={d:.2}s total", .{
++            log.info("expert_slab prefill (dense {d} rows, lm_reuses={d}): {d} layers, hit={d:.1}%, wait={d:.2}s total", .{
+                 pf_rows,
++                s.pf_reuses,
+                 s.pf_layers,
+                 hit_pct,
+                 @as(f64, @floatFromInt(s.pf_wait_ns)) / 1e9,
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index f89f7013..9ca16224 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -50,6 +50,8 @@ pub const State = struct {
+     /// TF_DSV41_PF_4K: 4,096-row segments in the prefill's own workspace (`K4`); the forward's plan stays 2,048 rows
+     k4: bool = false,
+     k4ws: K4 = .{},
++    /// Sequential layer-major multi-segment prefill carrier bank (forward_prefill_lm.zig)
++    lm: @import("forward_prefill_lm.zig").Bank = .{},
+     /// the prompt call may use the workspace (every rank's MemAvailable above the floor); false: 2,048-row segments
+     ws_ok: bool = true,
+     ws_fallbacks: u64 = 0,
+@@ -67,6 +69,7 @@ pub const State = struct {
+     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+         s.long.deinit(gpa);
+         s.long_b.deinit(gpa);
++        s.lm.deinit(gpa);
+         if (s.k4ws.buf) |*b| b.free();
+         if (s.k4ws.send) |*b| b.free();
+         if (s.k4ws.gathered) |*b| b.free();
+@@ -321,6 +324,10 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+                 continue;
+             }
+         }
++        if (try @import("forward_prefill_lm.zig").segmentBatch(f, ids[at..], seg)) |consumed| {
++            at += consumed;
++            continue;
++        }
+         const n = singleRows(ids.len - at, st.mode, f.opts.prefill_rows, seg);
+         if (st.ahead) ahead(f, ids, at, n, seg);
+         try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index a41d6718..150f91e8 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -294,6 +294,7 @@ pub fn keepAboveFloor(buf_live: bool, avail_gib: ?f64, floor_gib: f64, ag: graph
+ 
+ /// The workspace back (a prompt's CED finish: retain above retainFloorGiB when every rank agrees, else free).
+ pub fn k4Release(f: *Forward) !void {
++    pf.state(f).lm.releaseBuffers();
+     const st = pf.state(f);
+     if (st.k4ws.buf == null and !st.k4ws.evicted) return;
+     const ag: ?graphs.gc.Agree = if (st.agreement) |*a| a.agree() else null;
+@@ -313,6 +314,7 @@ pub fn k4ReleaseWith(f: *Forward, avail_gib: ?f64, floor_gib: f64, ag: ?graphs.g
+ 
+ /// Unconditionally synchronize, unbind, and free the 4K workspace and its exchange/engram staging buffers.
+ pub fn k4FreeNow(f: *Forward) !void {
++    pf.state(f).lm.releaseBuffers();
+     const ws = &pf.state(f).k4ws;
+     var b = ws.buf orelse return;
+     try f.runner.stream.synchronize();
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_lm.zig b/zig/src/families/deepseek_v41/forward_prefill_lm.zig
+new file mode 100644
+index 00000000..fe57698b
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/forward_prefill_lm.zig
+@@ -0,0 +1,349 @@
++//! Sequential Layer-Major Multi-Segment Prefill (`TF_DSV41_PF_LM_BATCH`, default 8 with NVMe expert slab).
++//!
++//! For prompts spanning M >= 2 CED encoder segments (e.g. 8K..64K+ tokens), standard segment-major prefill
++//! streams all ~180 cold experts of layers 0..19 from NVMe M separate times (56 GiB x M).
++//! Layer-major prefill flips the loop: at each layer L (0..D), Pool B loads L's cold experts ONCE and all
++//! M segments execute layer L sequentially (strictly causal KV writes + per-layer ratio-2 carry handoff),
++//! while layer L+1 streams into the other Pool B half in the background.
++//!
++//! All M segments share the single K4 workspace for intra-layer scratch; only the ~225 MiB per-segment
++//! cross-layer carrier roles (w.x0, L.recv.moe, w.c0/c1, w.pos*, w.lo, w.sel*/cnt*, w.cand) are swapped
++//! via zero-copy pointer updates in Runner.addrs before each segment's layer slice.
++
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const buffers = @import("buffers.zig");
++const block_prefill = @import("block_prefill.zig");
++const image_opts = @import("image_opts.zig");
++const longpf = @import("longpf.zig");
++const graphs = @import("graphs.zig");
++const fwd = @import("forward.zig");
++const pf = @import("forward_prefill.zig");
++const pf_k4 = @import("forward_prefill_k4.zig");
++const pf_glue = @import("forward_prefill_glue.zig");
++const pf_finish = @import("forward_prefill_finish.zig");
++const Forward = fwd.Forward;
++const K4 = pf_k4.K4;
++
++const log = std.log.scoped(.dsv41);
++
++pub const max_batch: usize = 16;
++const min_seg_rows: usize = 33; // > split_rows (32) so mhc_pf runs in-place on w.x0 (no w.x1)
++
++/// Configured layer-major macro-batch size (segments per NVMe sweep). 1 = off (standard segment-major).
++pub fn batchSize(f: *const Forward) u32 {
++    const def: u32 = if (f.expert_slab != null) 8 else 1;
++    const raw = @import("sys").environment.read(u32, "TF_DSV41_PF_LM_BATCH", def) catch def;
++    if (raw <= 1) return 1;
++    return @min(raw, @as(u32, max_batch));
++}
++
++const RoleSlot = struct {
++    name: []const u8, // bound role name in r.addrs (either bare or k4~)
++    offset: u64,
++    bytes: u64,
++};
++
++/// Lazily allocated per-segment carrier buffers for layer-major prefill.
++pub const Bank = struct {
++    roles: std.ArrayList(RoleSlot) = .empty,
++    per_seg_bytes: u64 = 0,
++    segs: [max_batch]?cuda.DeviceBuffer = @splat(null),
++    built: bool = false,
++    batches_run: u64 = 0,
++
++    pub fn deinit(b: *Bank, gpa: std.mem.Allocator) void {
++        b.releaseBuffers();
++        for (b.roles.items) |rs| gpa.free(rs.name);
++        b.roles.deinit(gpa);
++        b.built = false;
++        b.per_seg_bytes = 0;
++    }
++
++    pub fn releaseBuffers(b: *Bank) void {
++        for (&b.segs) |*slot| {
++            if (slot.*) |*buf| buf.free();
++            slot.* = null;
++        }
++    }
++
++    fn addRole(b: *Bank, gpa: std.mem.Allocator, r: *const @import("run.zig").Runner, keep: *const block_prefill.Keep, wp: *const buffers.Plan, bare: []const u8, fallback_bytes: u64) !void {
++        const use_bare = keep.contains(bare);
++        const owned_name = if (use_bare) try gpa.dupe(u8, bare) else try block_prefill.ownRole(gpa, bare, K4.tag);
++        errdefer gpa.free(owned_name);
++        if (r.addressOf(owned_name) == null) {
++            // Try the opposite form just in case
++            gpa.free(owned_name);
++            const alt = if (use_bare) try block_prefill.ownRole(gpa, bare, K4.tag) else try gpa.dupe(u8, bare);
++            if (r.addressOf(alt) == null) {
++                gpa.free(alt);
++                return;
++            }
++            const sz = @max(wp.sizes.get(alt) orelse 0, fallback_bytes);
++            const off = b.per_seg_bytes;
++            b.per_seg_bytes += std.mem.alignForward(u64, @max(sz, 256), 256);
++            try b.roles.append(gpa, .{ .name = alt, .offset = off, .bytes = sz });
++            return;
++        }
++        const sz = @max(wp.sizes.get(owned_name) orelse 0, fallback_bytes);
++        const off = b.per_seg_bytes;
++        b.per_seg_bytes += std.mem.alignForward(u64, @max(sz, 256), 256);
++        try b.roles.append(gpa, .{ .name = owned_name, .offset = off, .bytes = sz });
++    }
++
++    fn ensureLayout(b: *Bank, f: *Forward) !void {
++        if (b.built) return;
++        const st = pf.state(f);
++        const wp = &(st.k4ws.plan orelse return error.Unsupported);
++        const r = f.runner;
++        const keep = &st.k4ws.keep;
++        const gpa = f.gpa;
++        const n: u64 = K4.rows;
++        const D: u64 = f.cfg.hidden;
++        const W: u64 = f.comm.world();
++        const k: u64 = f.cfg.index_topk;
++        const cb: u64 = f.cfg.candidate_blocks;
++
++        try b.addRole(gpa, r, keep, wp, "w.x0", n * 4 * D * 2);
++        try b.addRole(gpa, r, keep, wp, "L.recv.moe", W * n * D * 2);
++        try b.addRole(gpa, r, keep, wp, "w.c0.pre", n * 4 * 4);
++        try b.addRole(gpa, r, keep, wp, "w.c0.post", n * 4 * 4);
++        try b.addRole(gpa, r, keep, wp, "w.c0.comb", n * 16 * 4);
++        try b.addRole(gpa, r, keep, wp, "w.c1.pre", n * 4 * 4);
++        try b.addRole(gpa, r, keep, wp, "w.c1.post", n * 4 * 4);
++        try b.addRole(gpa, r, keep, wp, "w.c1.comb", n * 16 * 4);
++        try b.addRole(gpa, r, keep, wp, "w.pos", 4);
++        try b.addRole(gpa, r, keep, wp, "w.pos64", n * 8);
++        try b.addRole(gpa, r, keep, wp, "w.lo", n * 4);
++        try b.addRole(gpa, r, keep, wp, "w.cand", n * cb * 4);
++
++        var nb: [32]u8 = undefined;
++        for (f.cfg.index_sources.items()) |src| {
++            const sel = try std.fmt.bufPrint(&nb, "w.sel{d}", .{src});
++            try b.addRole(gpa, r, keep, wp, sel, n * k * 4);
++            const cnt = try std.fmt.bufPrint(&nb, "w.cnt{d}", .{src});
++            try b.addRole(gpa, r, keep, wp, cnt, n * 4);
++        }
++        b.built = true;
++    }
++
++    fn ensureCapacity(b: *Bank, d: *const cuda.Driver, want_m: usize, floor_gib: f64) !usize {
++        var ready_m: usize = 0;
++        for (0..want_m) |j| {
++            if (b.segs[j] != null) {
++                ready_m = j + 1;
++                continue;
++            }
++            const need_gib = @as(f64, @floatFromInt(b.per_seg_bytes)) / (1 << 30);
++            if (graphs.memAvailableGiB()) |avail| {
++                if (avail - need_gib < floor_gib) break;
++            }
++            b.segs[j] = cuda.DeviceBuffer.alloc(d, b.per_seg_bytes) catch break;
++            ready_m = j + 1;
++        }
++        return ready_m;
++    }
++};
++
++const SegMeta = struct {
++    ids: []const u32,
++    start: u64,
++    n: u32,
++    tail: pf.Tail,
++    cs: []calls.Call,
++    marks: std.ArrayList(usize),
++};
++
++/// Try running M >= 2 consecutive CED encoder segments from `ids` in sequential layer-major order.
++/// Returns the number of tokens consumed, or null to fall back to standard single-segment prefill.
++pub fn segmentBatch(f: *Forward, ids: []const u32, seg: usize) !?usize {
++    const st = pf.state(f);
++    const slab = f.expert_slab orelse return null;
++    if (st.mode != .replay or !st.k4 or !st.ws_ok or f.front_stage or f.comm.world() != 1) return null;
++    const want_max: usize = batchSize(f);
++    if (want_max < 2) return null;
++    if (ids.len <= min_seg_rows) return null;
++
++    // Plan up to want_max consecutive segments (each > 32 rows so mhc_pf runs in-place on w.x0).
++    var lens: [max_batch]usize = undefined;
++    var total_n: usize = 0;
++    var m_plan: usize = 0;
++    while (m_plan < want_max and total_n < ids.len) {
++        const left = ids.len - total_n;
++        const n_j = pf.singleRows(left, st.mode, f.opts.prefill_rows, seg);
++        if (n_j < min_seg_rows) break;
++        if (image_opts.hasImage(ids[total_n .. total_n + n_j])) break;
++        lens[m_plan] = n_j;
++        total_n += n_j;
++        m_plan += 1;
++    }
++    if (m_plan < 2) return null;
++
++    // Acquire K4 workspace first so all k4~ roles are bound in r.addrs.
++    try pf_k4.k4Acquire(f);
++    try st.lm.ensureLayout(f);
++    const hard_floor = (try pf_k4.wsFloorGiB()) + 0.5;
++    const m = try st.lm.ensureCapacity(f.runner.d, m_plan, hard_floor);
++    if (m < 2) return null;
++
++    // Recompute exact total tokens for the actually available M segments.
++    total_n = 0;
++    for (lens[0..m]) |nj| total_n += nj;
++    const batch_ids = ids[0..total_n];
++
++    var sa = std.heap.ArenaAllocator.init(f.gpa);
++    defer sa.deinit();
++    const a = sa.allocator();
++    const layers = try pf.encoderLayers(f, try f.backbone(a));
++    if (layers.len < 2) return null;
++
++    const batch_start = f.slot.pos;
++    try pf.reserve(f, batch_start + total_n);
++
++    // Emit each segment's marked program into K4 namespace and compute its Engram lookback tail.
++    var segs: [max_batch]SegMeta = undefined;
++    var cur_off: usize = 0;
++    var sim_slot = f.slot;
++    for (0..m) |j| {
++        const nj = lens[j];
++        const seg_ids = batch_ids[cur_off .. cur_off + nj];
++        const seg_start = batch_start + cur_off;
++        var tail: pf.Tail = .{ .len = sim_slot.tail_len };
++        @memcpy(tail.ids[0..tail.len], sim_slot.tail[0..sim_slot.tail_len]);
++        if (f.engram) |h| pf_finish.tailOf(&sim_slot, seg_ids, h.max_ngram - 1);
++
++        const o = pf_k4.k4Options(image_opts.segmentOptions(f, seg_ids));
++        var marks: std.ArrayList(usize) = .empty;
++        const plain = block_prefill.emitReplayMarked(a, f.cfg, f.widths, o, layers, @intCast(nj), @intCast(seg_start), .encoder, &marks) catch |e| switch (e) {
++            error.Unsupported => return null,
++            else => return e,
++        };
++        // Expect 2*(layers.len - 1) marks: MoE of layer 0, then (attn, moe) of layers 1..layers.len-2, then attn of layer D.
++        if (marks.items.len != 2 * (layers.len - 1)) return null;
++        const cs = try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep);
++        if (st.k4ws.alias) try @import("prefill_scratch.zig").validate(cs);
++
++        segs[j] = .{
++            .ids = seg_ids,
++            .start = seg_start,
++            .n = @intCast(nj),
++            .tail = tail,
++            .cs = cs,
++            .marks = marks,
++        };
++        cur_off += nj;
++    }
++
++    // Save original r.addrs entries for all swapped carrier roles and restore unconditionally on exit.
++    const n_roles = st.lm.roles.items.len;
++    const saved_addrs = try a.alloc(u64, n_roles);
++    for (st.lm.roles.items, 0..) |rs, ri| {
++        saved_addrs[ri] = f.runner.addressOf(rs.name) orelse return error.Unbound;
++    }
++    defer {
++        for (st.lm.roles.items, 0..) |rs, ri| {
++            if (f.runner.addrs.getPtr(rs.name)) |ptr| ptr.* = saved_addrs[ri];
++        }
++    }
++
++    // Swap K4 workspace send / gathered buffers while the batch runs.
++    std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
++    std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
++    defer {
++        std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
++        std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
++    }
++
++    const orig_tail_len = f.slot.tail_len;
++    const orig_tail = f.slot.tail;
++    errdefer {
++        f.slot.pending = null;
++        f.slot.tail_len = orig_tail_len;
++        @memcpy(f.slot.tail[0..orig_tail_len], orig_tail[0..orig_tail_len]);
++    }
++
++    // Enable layer-major dense Pool B reuse across segments 0..M-1!
++    slab.pf_force_dense = true;
++    defer slab.pf_force_dense = false;
++
++    // Only layers[0 .. layers.len - 1] run MoE in .encoder (layers[layers.len - 1] is CED encoderEnd: site+compressor only).
++    st.layers = layers[0 .. layers.len - 1];
++    f.runner.glue = .{ .ctx = f, .run = pf_glue.glueFn };
++
++    const carry_row_bytes: usize = 4 * 2 * @as(usize, f.cfg.head_dim);
++    var nb: [64]u8 = undefined;
++
++    // Layer-major outer loop: read layer L's cold experts ONCE, run all M segments through layer L!
++    for (layers, 0..) |L, i| {
++        const is_r2_source = (i + 1 < layers.len) and f.cfg.isKvSource(L) and f.cfg.compressRatio(L) == 2;
++        const proj_addr: u64 = if (is_r2_source)
++            f.runner.addressOf(try std.fmt.bufPrint(&nb, "w." ++ K4.tag ++ "L{d}.proj", .{L})) orelse
++                f.runner.addressOf(try std.fmt.bufPrint(&nb, "w.L{d}.proj", .{L})) orelse return error.Unbound
++        else
++            0;
++        const carry_addr: u64 = if (is_r2_source)
++            f.runner.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.carry", .{L})) orelse return error.Unbound
++        else
++            0;
++
++        for (0..m) |j| {
++            // Bind segment j's carrier buffers into r.addrs (zero GPU copies, ~50ns CPU).
++            const base = st.lm.segs[j].?.ptr;
++            for (st.lm.roles.items) |rs| {
++                f.runner.addrs.getPtr(rs.name).?.* = base + rs.offset;
++            }
++
++            // Set segment j's host view (ids, pending positions, Engram lookback tail, layer index).
++            const sg = &segs[j];
++            f.ids = sg.ids;
++            f.slot.pending = .{ .start = sg.start, .n = sg.n };
++            f.slot.tail_len = sg.tail.len;
++            @memcpy(f.slot.tail[0..sg.tail.len], sg.tail.items());
++            st.moe = i;
++            st.layer = L;
++
++            // Slice segment j's calls for layer i.
++            const c0: usize = if (i == 0) 0 else sg.marks.items[2 * i - 1];
++            const c1: usize = if (i + 1 < layers.len) sg.marks.items[2 * i + 1] else sg.cs.len;
++            try longpf.window(&st.long, f.gpa, f.runner, f.kv, sg.start, sg.cs[c0..c1]);
++
++            // Propagate ratio-2 KV compressor carry from segment j's last row so segment j+1 (and commit) sees it!
++            if (is_r2_source) {
++                try pf_glue.copy(f.runner, carry_addr, proj_addr + (@as(u64, sg.n) - 1) * carry_row_bytes, carry_row_bytes);
++            }
++        }
++    }
++
++    if (f.runner.prof) |pr| pr.prefillRows(@intCast(total_n), false);
++
++    // Commit the entire M-segment batch identically to commitRoles (carries are already updated from seg M-1!).
++    f.ids = batch_ids;
++    f.slot.pending = .{ .start = batch_start, .n = @intCast(total_n) };
++    if (f.sess) |x| if (x.reserve) |reserve_fn| try reserve_fn(x.ptr, batch_ids);
++    if (f.engram) |h| {
++        f.slot.tail_len = orig_tail_len;
++        @memcpy(f.slot.tail[0..orig_tail_len], orig_tail[0..orig_tail_len]);
++        pf_finish.tailOf(&f.slot, batch_ids, h.max_ngram - 1);
++    }
++    f.slot.pos = batch_start + total_n;
++    f.slot.pending = null;
++    if (f.sess) |x| try x.commit(x.ptr, batch_ids);
++    f.slot.ced.extend(batch_start, batch_ids);
++    f.last_rows = 0;
++    st.taps_at = batch_start;
++    st.taps_rows = 0;
++
++    st.lm.batches_run += 1;
++    if (!quiet and (st.lm.batches_run <= 8 or st.lm.batches_run % 16 == 0)) {
++        log.info("prefill layer-major: batch #{d} ran {d} segments ({d} tokens, carrier {d} MiB x {d}) in 1 NVMe sweep", .{
++            st.lm.batches_run,
++            m,
++            total_n,
++            st.lm.per_seg_bytes >> 20,
++            m,
++        });
++    }
++    return total_n;
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 47bf8400..150ff93a 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -53,6 +53,8 @@ pub const SchedHost = struct {
+         s.rows = @intCast(@import("forward_prefill.zig").segmentRows(gt.f));
+         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
+         if (gt.f.opts.pf_tbo) s.rows *= 2;
++        const lm = @import("forward_prefill_lm.zig").batchSize(gt.f);
++        if (lm > 1) s.rows *= lm;
+         s.sessions = gt.sessions != null;
+         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
+         return s;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 25b4da4e..3d14246d 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -146,6 +146,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_WS_RETAIN_FLOOR_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+             .{ .name = "TF_DSV41_VISION_MAX_IMAGES", .scope = .dsv41, .kind = .positive, .trim = " \t\r\n", .forms = "a whole image count >= 1 (default 8)" },
+             .{ .name = "TF_DSV41_VISION_CACHE_MB", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole MiB count (default 64)" },
++            .{ .name = "TF_DSV41_PF_LM_BATCH", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .trim = " ", .forms = "1..16 (1 = off, default 8 with NVMe slab)" },
+ .{ .name = "TF_DSV41_EXPERT_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a positive GiB budget for the NVMe expert slab cache" },
+             .{ .name = "TF_DSV41_EXPERT_PACK", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a directory path for experts.nvme and experts.idx" },
+         };
+

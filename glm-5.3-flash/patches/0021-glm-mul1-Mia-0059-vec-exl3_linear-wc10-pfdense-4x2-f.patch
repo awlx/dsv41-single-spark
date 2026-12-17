@@ -1,0 +1,631 @@
+From 80a6a16c3f3f76f0e128e4fe24bcfde888eb9725 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:03:19 +0100
+Subject: [PATCH 21/35] glm mul1: Mia 0059 vec exl3_linear wc10, pfdense 4x2
+ fwht, sk=1 for mul1 rows>=2
+
+---
+ zig/kernels/cuda/exl3_block/pfdense.cuh    | 208 +++++++++++++++++++++
+ zig/kernels/cuda/exl3_block/pfdense_args.h |   5 +-
+ zig/kernels/cuda/exl3_linear.cu            | 167 +++++++++++++----
+ zig/kernels/cuda/exl3_linear_wc.cuh        |  18 +-
+ zig/src/cuda/exl3.zig                      |  15 +-
+ zig/src/cuda/exl3_experts.zig              |   4 +-
+ zig/src/cuda/exl3_midm.zig                 |   8 +-
+ 7 files changed, 370 insertions(+), 55 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index f01f01a2..0d61db32 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -60,6 +60,9 @@ struct Lay {
+ 
+ // -- small device helpers -----------------------------------------------------------------------------------------
+ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool ok) { tf_common::cp16z(smem, gmem, ok); }
++__device__ __forceinline__ void cp_async16_l2(void* smem, const void* gmem) {
++    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(tf_common::smem(smem)), "l"(gmem));
++}
+ using tf_common::cp_commit;
+ using tf_common::cp_wait;
+ __device__ __forceinline__ void bar_sync() { asm volatile("bar.sync 0;\n" ::: "memory"); }
+@@ -86,6 +89,22 @@ __device__ __forceinline__ uint4 frag_strips(const uint32_t* tile, int lane) {
+     return make_uint4(b0[0], b0[1], b1[0], b1[1]);
+ }
+ 
++template <int K2>
++__device__ __forceinline__ uint4 frag_strips_hoisted(const uint32_t* tile, int lword, int w1, int w2, int loff) {
++    const uint32_t a0 = tile[lword], a1 = tile[w1], a2 = tile[w2];
++    const uint32_t hi = __funnelshift_l(a1, a0, loff);
++    const uint32_t mid = __funnelshift_l(a2, a1, loff);
++    const uint32_t lo = a2 << loff;
++    uint32_t s[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, lo, stream_end<K2>(j) - stream_end<K2>(0));
++    return make_uint4(
++        decode2<CB_MUL1>(s[0], s[1]),
++        decode2<CB_MUL1>(s[2], s[3]),
++        decode2<CB_MUL1>(s[4], s[5]),
++        decode2<CB_MUL1>(s[6], s[7]));
++}
++
+ // lanes (dense3.cu): lane L's words at ((w / 4) * 32 + L) * 4 + w % 4; tiles j, j + 1 by 64-bit funnel shifts
+ template <int K2>
+ __device__ __forceinline__ void frag_lanes_pair(const uint32_t* grp, int gs, int j, int lane, uint4& f0, uint4& f1) {
+@@ -197,6 +216,7 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+     using L = Lay<K2, LANES, C>;
+     constexpr int BM = C::BM, KS = C::KS, NST = C::NST, CPR = C::CPR, LDA = C::LDA, MT = C::MT, NT = C::NT;
+     constexpr int TW = L::TW;
++    constexpr bool FAST_4X2 = (!LANES && (K2 == 10 || K2 == 12) && BM == 128 && C::WM == 4 && C::WN == 2 && KS == 2 && NST == 2);
+     extern __shared__ __align__(128) unsigned char smem[];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int wm = warp / C::WN, wn = warp % C::WN;
+@@ -213,6 +233,194 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+     const half* xh = static_cast<const half*>(a.xh);
+     unsigned char* bdec = smem + L::RING;
+ 
++    if constexpr (FAST_4X2) {
++        qmm_frag::grid_launch();
++        int lword, loff;
++        lane_start<K2>(lane, lword, loff);
++        const int w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
++        const int w2_idx = (lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2);
++
++        constexpr int A_ITERS = (BM * CPR) / C::THREADS;
++        const half* a_src[A_ITERS];
++        uint32_t a_dst[A_ITERS];
++        bool a_ok[A_ITERS];
++#pragma unroll
++        for (int u = 0; u < A_ITERS; ++u) {
++            const int i = threadIdx.x + u * C::THREADS;
++            const int r = i / CPR, c = i % CPR;
++            a_ok[u] = m0 + r < M;
++            a_src[u] = xh + (size_t)(a_ok[u] ? m0 + r : 0) * K + c * 8;
++            a_dst[u] = (uint32_t)(r * LDA + swz<CPR>(r, c) * 8);
++        }
++        constexpr int W_TOTAL = KS * 8 * K2; // 160 (K2=10) or 192 (K2=12) <= 256
++        const bool w_live = threadIdx.x < W_TOTAL;
++        const uint32_t* w_src = Tb;
++        uint32_t w_dst = 0;
++        if (w_live) {
++            const int kk = threadIdx.x / (8 * K2), q = threadIdx.x % (8 * K2);
++            w_src = Tb + (size_t)kk * a.stride_k + q * 4;
++            w_dst = (uint32_t)(kk * 8 * TW + q * 4);
++        }
++        const size_t w_stride = (size_t)KS * a.stride_k;
++        auto load_a_f = [&](int s) {
++            half* A = reinterpret_cast<half*>(smem + (s % NST) * L::STAGE);
++            const int k0 = s * KS * 16;
++#pragma unroll
++            for (int u = 0; u < A_ITERS; ++u) {
++                if (a_ok[u]) cp_async16_l2(A + a_dst[u], a_src[u] + k0);
++                else cp_async16(A + a_dst[u], a_src[u] + k0, false);
++            }
++        };
++        auto load_w_f = [&](int s, int slot) {
++            uint32_t* W = reinterpret_cast<uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
++            if (w_live) cp_async16_l2(W + w_dst, w_src + (size_t)s * w_stride);
++        };
++        auto words_of_f = [&](int slot) {
++            return reinterpret_cast<const uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
++        };
++        auto bbuf_f = [&](int b) { return reinterpret_cast<uint4*>(bdec + b * L::BBUF); };
++
++        float acc[MT][2 * NT][4];
++#pragma unroll
++        for (int i = 0; i < MT; ++i)
++#pragma unroll
++            for (int j = 0; j < 2 * NT; ++j)
++#pragma unroll
++                for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
++
++        load_w_f(0, NST - 1);
++        cp_commit();
++        qmm_frag::grid_wait(); // overlap W(0) cp.async with upstream rot_in
++#pragma unroll
++        for (int s = 0; s < NST - 1; ++s) {
++            if (s < S) load_a_f(s);
++            if (s + 1 < S) load_w_f(s + 1, s);
++            cp_commit();
++        }
++        cp_wait<NST - 1>();
++        bar_sync();
++        {
++            const uint32_t* W0 = words_of_f(NST - 1);
++            uint4* D0 = bbuf_f(0);
++#pragma unroll
++            for (int i = 0; i < L::TPW; ++i) {
++                const int ti = warp * L::TPW + i;
++                D0[ti * 32 + lane] = frag_strips_hoisted<K2>(W0 + ti * TW, lword, w1_idx, w2_idx, loff);
++            }
++        }
++#pragma unroll 1
++        for (int s = 0; s < S; ++s) {
++            cp_wait<NST - 2>();
++            bar_sync();
++            {
++                const int f = s + NST - 1;
++                if (f < S) load_a_f(f);
++                if (f + 1 < S) load_w_f(f + 1, f % NST);
++                cp_commit();
++            }
++            const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
++            const uint4* D = bbuf_f(s & 1);
++            const uint32_t* Wnext = words_of_f(s % NST);
++            uint4* Dnext = bbuf_f((s + 1) & 1);
++#pragma unroll
++            for (int kk = 0; kk < KS; ++kk) {
++                uint32_t af[MT][4];
++#pragma unroll
++                for (int mt = 0; mt < MT; ++mt) {
++                    const int r = (wm * MT + mt) * 16 + (lane & 15);
++                    ldmatrix4(af[mt], A + r * LDA + swz<CPR>(r, 2 * kk + (lane >> 4)) * 8);
++                }
++                uint4 dec_f;
++                if (s + 1 < S) {
++                    const int ti = warp * L::TPW + kk;
++                    dec_f = frag_strips_hoisted<K2>(Wnext + ti * TW, lword, w1_idx, w2_idx, loff);
++                }
++#pragma unroll
++                for (int nt = 0; nt < NT; ++nt) {
++                    const uint4 bb = D[(kk * 8 + wn * NT + nt) * 32 + lane];
++                    const uint32_t b0[2] = {bb.x, bb.y}, b1[2] = {bb.z, bb.w};
++#pragma unroll
++                    for (int mt = 0; mt < MT; ++mt) {
++                        mma16816(acc[mt][2 * nt], af[mt], b0);
++                        mma16816(acc[mt][2 * nt + 1], af[mt], b1);
++                    }
++                }
++                if (s + 1 < S) {
++                    const int ti = warp * L::TPW + kk;
++                    Dnext[ti * 32 + lane] = dec_f;
++                }
++            }
++        }
++        cp_wait<0>();
++        bar_sync();
++
++        // All-warp parallel FP32 FWHT128 epilogue (64 rows/round across 8 warps, 33,792 B <= 37,888 B SMEM).
++        constexpr int ES = 132;
++        float* E = reinterpret_cast<float*>(smem);
++        const int col_n = pn * 128 + 4 * lane;
++        const uint2 sv2 = *reinterpret_cast<const uint2*>(static_cast<const half*>(a.svh) + col_n);
++        const half* hsv = reinterpret_cast<const half*>(&sv2);
++        float fsv[4], fbb[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) fsv[j] = __half2float(hsv[j]) * HAD_SCALE;
++        const bool has_bias = a.bias != nullptr;
++        if (has_bias) {
++            const uint2 b2 = *reinterpret_cast<const uint2*>(static_cast<const half*>(a.bias) + col_n);
++            const half* hbb = reinterpret_cast<const half*>(&b2);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) fbb[j] = __half2float(hbb[j]);
++        }
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++            if (mt > 0) bar_sync();
++#pragma unroll
++            for (int j = 0; j < 2 * NT; ++j) {
++                const int col = 16 * (wn * NT + (j >> 1)) + 8 * (j & 1) + 2 * t;
++                const int r0 = wm * 16 + g, r1 = r0 + 8;
++                *reinterpret_cast<float2*>(E + r0 * ES + col) = make_float2(acc[mt][j][0], acc[mt][j][1]);
++                *reinterpret_cast<float2*>(E + r1 * ES + col) = make_float2(acc[mt][j][2], acc[mt][j][3]);
++            }
++            bar_sync();
++            for (int rr = warp; rr < C::WM * 16; rr += C::NW) {
++                const int r_wm = rr >> 4, r_in = rr & 15;
++                const long long grow = m0 + (r_wm * MT + mt) * 16 + r_in;
++                if (grow < M) {
++                    const float4 e4 = *reinterpret_cast<const float4*>(E + rr * ES + 4 * lane);
++                    float v[4] = {e4.x, e4.y, e4.z, e4.w};
++                    fwht128(v, lane);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) v[j] = has_bias ? __fmaf_rn(v[j], fsv[j], fbb[j]) : __fmul_rn(v[j], fsv[j]);
++                    const long long at = grow * a.o_stride + col_n;
++                    if (a.out_type == OUT_BF16) {
++                        __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0], v[1]);
++                        __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2], v[3]);
++                        uint2 u;
++                        u.x = *reinterpret_cast<uint32_t*>(&b0);
++                        u.y = *reinterpret_cast<uint32_t*>(&b1);
++                        *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at) = u;
++                    } else if (a.out_type == OUT_F32) {
++                        *reinterpret_cast<float4*>(static_cast<float*>(a.out) + at) = make_float4(v[0], v[1], v[2], v[3]);
++                    } else if (a.out_type == OUT_Q16_I32) {
++                        int4 q;
++                        q.x = __float2int_rn(fminf(fmaxf(v[0] * 65536.0f, -2.0e8f), 2.0e8f));
++                        q.y = __float2int_rn(fminf(fmaxf(v[1] * 65536.0f, -2.0e8f), 2.0e8f));
++                        q.z = __float2int_rn(fminf(fmaxf(v[2] * 65536.0f, -2.0e8f), 2.0e8f));
++                        q.w = __float2int_rn(fminf(fmaxf(v[3] * 65536.0f, -2.0e8f), 2.0e8f));
++                        *reinterpret_cast<int4*>(static_cast<int*>(a.out) + at) = q;
++                    } else {
++                        half2 h0 = __floats2half2_rn(v[0], v[1]);
++                        half2 h1 = __floats2half2_rn(v[2], v[3]);
++                        uint2 u;
++                        u.x = *reinterpret_cast<uint32_t*>(&h0);
++                        u.y = *reinterpret_cast<uint32_t*>(&h1);
++                        *reinterpret_cast<uint2*>(static_cast<half*>(a.out) + at) = u;
++                    }
++                }
++            }
++        }
++        return;
++    }
++
+     // stage s's xh rows into ring slot s % NST (rows >= M: zero-filled, never stored)
+     auto load_a = [&](int s) {
+         half* A = reinterpret_cast<half*>(smem + (s % NST) * L::STAGE);
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_args.h b/zig/kernels/cuda/exl3_block/pfdense_args.h
+index e012f34d..5c9094a0 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_args.h
++++ b/zig/kernels/cuda/exl3_block/pfdense_args.h
+@@ -32,8 +32,9 @@ struct Args {
+     X(4, 64, 1, 4, 2, 4)   \
+     X(5, 128, 2, 4, 2, 2)  \
+     X(6, 32, 1, 4, 2, 4)   \
+-    X(7, 256, 4, 2, 2, 3)
+-#define DSV41_PFD_NCFG 8
++    X(7, 256, 4, 2, 2, 3)  \
++    X(8, 128, 4, 2, 2, 2)
++#define DSV41_PFD_NCFG 9
+ 
+ // (BM, WM, WN, KS, NST) of configuration id, or all zeros
+ inline void cfg_of(int id, int (&o)[5]) {
+diff --git a/zig/kernels/cuda/exl3_linear.cu b/zig/kernels/cuda/exl3_linear.cu
+index 67735260..1f6e86a7 100644
+--- a/zig/kernels/cuda/exl3_linear.cu
++++ b/zig/kernels/cuda/exl3_linear.cu
+@@ -72,15 +72,40 @@ __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float
+ // The finished outputs of one row's 128 columns from their fp32 sums (4 a lane): H / sqrt(128), * svh, + bias.
+ __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh, const half* bias, int col) {
+     fwht128(v, lane);
++    const uint2 sv2 = *reinterpret_cast<const uint2*>(svh + col);
++    const half* hsv = reinterpret_cast<const half*>(&sv2);
++    if (bias) {
++        const uint2 b2 = *reinterpret_cast<const uint2*>(bias + col);
++        const half* hbb = reinterpret_cast<const half*>(&b2);
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        v[j] = v[j] * HAD_SCALE * __half2float(__ldg(svh + col + j));
+-        // Speculative loads must have a valid address even when the split-K result has no bias.
+-        const half bv = __ldg((bias ? bias : svh) + col + j);
+-        if (bias) v[j] += __half2float(bv);
++        for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(hsv[j]) + __half2float(hbb[j]);
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(hsv[j]);
+     }
+ }
+ 
++__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
++    uint4 v;
++    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++    return v;
++}
++
++template <int K2>
++__device__ __forceinline__ void decode_lane_mul1_hoisted(const uint32_t (&w)[3], int offset, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
++    const uint32_t hi = __funnelshift_l(w[1], w[0], offset);
++    const uint32_t mid = __funnelshift_l(w[2], w[1], offset);
++    const uint32_t lo = w[2] << offset;
++    uint32_t s[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, lo, stream_end<K2>(j) - stream_end<K2>(0));
++    b0[0] = decode2<CB_MUL1>(s[0], s[1]);
++    b0[1] = decode2<CB_MUL1>(s[2], s[3]);
++    b1[0] = decode2<CB_MUL1>(s[4], s[5]);
++    b1[1] = decode2<CB_MUL1>(s[6], s[7]);
++}
++
+ // A k step's words for one lane: the step is 8 tiles back to back, each lane takes the same slice of every tile.
+ template <int K2>
+ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32_t (&raw)[8 * lane_words<K2>()]) {
+@@ -145,9 +170,11 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs
+ template <int K2, int CB, int WK>
+ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+-    constexpr bool PF = K2 <= 12;                             // the next k step's words load while this one decodes
++    constexpr bool VEC_MUL1 = (CB == CB_MUL1 && (K2 == 10 || K2 == 12));
++    constexpr bool PF = !VEC_MUL1 && (K2 <= 12);              // the next k step's words load while this one decodes
+     constexpr int SR = 8 * LW;
+-    extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
++    extern __shared__ __align__(16) unsigned char smem_raw[]; // red[WK * RH * 128] floats (aliased with wsh for VEC_MUL1)
++    float* red = reinterpret_cast<float*>(smem_raw);
+     __shared__ int last;
+     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
+     const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
+@@ -160,11 +187,21 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+     const uint32_t* tiles = a.t + nb * a.stride_nb;
+     const int col0 = nb * 128;
+ 
+-    // (prefetching the first k steps to L2 before the wait measured a millisecond slower a token on GB10)
+-    pdl_wait();
++    if constexpr (!VEC_MUL1) {
++        // (prefetching the first k steps to L2 before the wait measured a millisecond slower a token on GB10)
++        pdl_wait();
++    }
++
++    int lword = 0, loff = 0, w1_idx = 0, w2_idx = 0;
++    if constexpr (VEC_MUL1) {
++        lane_start<K2>(lane, lword, loff);
++        w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
++        w2_idx = (lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2);
++    }
+ 
+     for (int m0 = 0, pass = 0; m0 < M; m0 += 16, ++pass) {
+         const int R = imin(16, M - m0);
++        const bool has_hi = R > 8;
+ 
+         float acc[8][2][4];
+ #pragma unroll
+@@ -175,40 +212,89 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+                 for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+ 
+         // the walk's rows for the mma, clamped so rows past the pass read inside the buffer (their outputs are dropped)
+-        const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
++        const int r0 = m0 + (g < R ? g : R - 1), r1 = has_hi ? (m0 + (g + 8 < R ? g + 8 : R - 1)) : r0;
+         const half* x0 = static_cast<const half*>(a.xh) + (size_t)r0 * K;
+         const half* x1 = static_cast<const half*>(a.xh) + (size_t)r1 * K;
+         const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
+-        uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
+-        if constexpr (PF) load_step<K2>(tile, lane, cur);     // the weights do not wait for the previous kernel
+-
+-        // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
+-        auto load_x = [&](int kt, uint32_t (&u)[4]) {
+-            u[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+-            u[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+-            u[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+-            u[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+-        };
++
++        if constexpr (VEC_MUL1) {
++            constexpr int STEP_U4 = 8 * TW / 4; // 80 for K2=10, 96 for K2=12
++            uint32_t* wsh = reinterpret_cast<uint32_t*>(smem_raw) + warp * (8 * TW);
++            uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u), nx2 = make_uint4(0u, 0u, 0u, 0u);
++            auto load1 = [&](int i) {
++                const uint4* s0 = reinterpret_cast<const uint4*>(tile + (size_t)i * a.stride_k);
++                nx0 = ld_cs_u4(s0 + lane);
++                nx1 = ld_cs_u4(s0 + 32 + lane);
++                if constexpr (STEP_U4 == 96) {
++                    nx2 = ld_cs_u4(s0 + 64 + lane);
++                } else {
++                    if (lane < STEP_U4 - 64) nx2 = ld_cs_u4(s0 + 64 + lane);
++                }
++            };
++            if (per_warp > 0) load1(0); // overlaps with rot_in on pass 0 before pdl_wait()
++            if (pass == 0) pdl_wait();
+ #pragma unroll 1
+-        for (int i = 0; i < per_warp; ++i) {
+-            uint32_t u[4];
+-            load_x(kt0 + i, u);
+-            if constexpr (PF) {
+-                if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * a.stride_k, lane, nxt);
+-            }
++            for (int i = 0; i < per_warp; ++i) {
++                uint4* dst = reinterpret_cast<uint4*>(wsh);
++                dst[lane] = nx0;
++                dst[32 + lane] = nx1;
++                if constexpr (STEP_U4 == 96) {
++                    dst[64 + lane] = nx2;
++                } else {
++                    if (lane < STEP_U4 - 64) dst[64 + lane] = nx2;
++                }
++                if (i + 1 < per_warp) load1(i + 1);
++                __syncwarp();
++                const int k = (kt0 + i) * 16 + 2 * t;
++                const uint32_t u[4] = {
++                    __ldg(reinterpret_cast<const uint32_t*>(x0 + k)),
++                    has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k)) : 0u,
++                    __ldg(reinterpret_cast<const uint32_t*>(x0 + k + 8)),
++                    has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k + 8)) : 0u,
++                };
+ #pragma unroll
+-            for (int j = 0; j < 8; ++j) {
+-                uint32_t w[LW];
+-                if constexpr (PF) step_lane_words<K2>(cur, j, w);
+-                else ldg_lane_words<K2>(tile + (size_t)i * a.stride_k + j * TW, lane, w);
+-                uint32_t b0[2], b1[2];
+-                decode_lane<K2, CB>(w, lane, b0, b1);
+-                mma16816(acc[j][0], u, b0);
+-                mma16816(acc[j][1], u, b1);
++                for (int j = 0; j < 8; ++j) {
++                    const uint32_t* tj = wsh + j * TW;
++                    const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
++                    uint32_t b0[2], b1[2];
++                    decode_lane_mul1_hoisted<K2>(w, loff, b0, b1);
++                    mma16816(acc[j][0], u, b0);
++                    mma16816(acc[j][1], u, b1);
++                }
++                __syncwarp();
+             }
+-            if constexpr (PF) {
++        } else {
++            uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
++            if constexpr (PF) load_step<K2>(tile, lane, cur);     // the weights do not wait for the previous kernel
++
++            // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
++            auto load_x = [&](int kt, uint32_t (&u)[4]) {
++                u[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
++                u[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
++                u[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
++                u[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
++            };
++#pragma unroll 1
++            for (int i = 0; i < per_warp; ++i) {
++                uint32_t u[4];
++                load_x(kt0 + i, u);
++                if constexpr (PF) {
++                    if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * a.stride_k, lane, nxt);
++                }
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    uint32_t w[LW];
++                    if constexpr (PF) step_lane_words<K2>(cur, j, w);
++                    else ldg_lane_words<K2>(tile + (size_t)i * a.stride_k + j * TW, lane, w);
++                    uint32_t b0[2], b1[2];
++                    decode_lane<K2, CB>(w, lane, b0, b1);
++                    mma16816(acc[j][0], u, b0);
++                    mma16816(acc[j][1], u, b1);
++                }
++                if constexpr (PF) {
+ #pragma unroll
+-                for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
++                    for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
++                }
+             }
+         }
+ 
+@@ -431,10 +517,11 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
+ #include "exl3_linear_wc.cuh"
+ 
+ // One extern "C" kernel per instantiation: the fatbin carries __global__ functions, the host resolves them by name.
+-#define TF_EXL3_LINEAR(K2, CB, WK)                                                       \
+-    extern "C" __global__ void __launch_bounds__((WK) * 32)                              \
+-        tf_exl3_linear_##K2##_##CB##_##WK(tf_exl3::LinearArgs a) {                       \
+-        tf_exl3::linear_body<K2, CB, WK>(a, blockIdx.x);                                 \
++#define TF_EXL3_LINEAR(K2, CB, WK)                                                                               \
++    extern "C" __global__ void __launch_bounds__((WK) * 32,                                                      \
++        ((CB) == 2 && ((K2) == 10 || (K2) == 12)) ? ((WK) == 4 ? 4 : ((WK) == 8 ? 2 : 1)) : 1)                   \
++        tf_exl3_linear_##K2##_##CB##_##WK(tf_exl3::LinearArgs a) {                                               \
++        tf_exl3::linear_body<K2, CB, WK>(a, blockIdx.x);                                                         \
+     }
+ 
+ // Every width the format serves (linear.cu TF_EXL3_ALL plus 4.5-6.5): whole bits, all codebooks; 7.5 is not a width.
+diff --git a/zig/kernels/cuda/exl3_linear_wc.cuh b/zig/kernels/cuda/exl3_linear_wc.cuh
+index d45ab876..df9419ad 100644
+--- a/zig/kernels/cuda/exl3_linear_wc.cuh
++++ b/zig/kernels/cuda/exl3_linear_wc.cuh
+@@ -61,6 +61,10 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
+     const half* xh = static_cast<const half*>(a.xh);
+     const int col0 = nb * 128, mg = grp * RG, rows = imin(RG, M - mg);
+     const int S = nks / KS;
++    int lword, loff;
++    lane_start<K2>(lane, lword, loff);
++    const int w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
++    const int w2_idx = (LW > 2) ? ((lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2)) : 0;
+ 
+     // stage s: k steps s KS .. s KS + KS - 1 of the split into ring slot s % NS; always one commit group
+     auto issue = [&](int s) {
+@@ -105,9 +109,15 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
+         uint32_t b[KS][2][2];
+ #pragma unroll
+         for (int ks = 0; ks < KS; ++ks) {
+-            uint32_t w[LW];
+-            sh_lane_words<K2>(raw + ks * Lay::RAW + warp * TW, lane, w);
+-            decode_lane<K2, CB>(w, lane, b[ks][0], b[ks][1]);
++            const uint32_t* tj = raw + ks * Lay::RAW + warp * TW;
++            if constexpr (K2 == 10 || K2 == 12) {
++                const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
++                decode_lane_mul1_hoisted<K2>(w, loff, b[ks][0], b[ks][1]);
++            } else {
++                uint32_t w[LW];
++                sh_lane_words<K2>(tj, lane, w);
++                decode_lane<K2, CB>(w, lane, b[ks][0], b[ks][1]);
++            }
+         }
+ #pragma unroll
+         for (int ks = 0; ks < KS; ++ks)
+@@ -214,6 +224,6 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
+     TF_EXL3_WC(K2, 2, 2, false, 0) TF_EXL3_WC(K2, 2, 4, false, 0) TF_EXL3_WC(K2, 4, 2, false, 0)            \
+     TF_EXL3_WC(K2, 4, 4, false, 0) TF_EXL3_WC(K2, 2, 2, true, 1) TF_EXL3_WC(K2, 2, 4, true, 1)              \
+     TF_EXL3_WC(K2, 4, 2, true, 1) TF_EXL3_WC(K2, 4, 4, true, 1)
+-TF_EXL3_WC_K2(8) TF_EXL3_WC_K2(12)
++TF_EXL3_WC_K2(8) TF_EXL3_WC_K2(10) TF_EXL3_WC_K2(12)
+ #undef TF_EXL3_WC_K2
+ #undef TF_EXL3_WC
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 8e5a1f1c..866758c6 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -183,6 +183,7 @@ pub const Linear = struct {
+     min_rows: usize = 17,
+ 
+     pub fn load(d: *const Driver) !Linear {
++        @setEvalBranchQuota(60000);
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var l: Linear = .{ .mod = try Module.load(d, kernels.exl3_linear), .fns = undefined, .rot_in = undefined };
+         errdefer l.mod.unload();
+@@ -208,10 +209,15 @@ pub const Linear = struct {
+         l.mod.unload();
+     }
+ 
+-    /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, at most 32 KB.
++    /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, or per-warp weight staging for vectorized 5/6-bit mul1.
+     pub fn sharedBytes(w: Weight, m: usize) u32 {
+         const p = planOf(w);
+-        return @intCast(p.wk * @min(m, 8) * 128 * 4);
++        const red = p.wk * @min(m, 8) * 128 * 4;
++        if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
++            const wsh = p.wk * 8 * 4 * w.halves * 4;
++            return @intCast(@max(red, wsh));
++        }
++        return @intCast(red);
+     }
+ 
+     /// Split partials one call needs (fp32 [sk, m, n]) when the plan splits K, else 0.
+@@ -357,8 +363,8 @@ pub const Pfdense = struct {
+         errdefer mod_k10.unload();
+         var mod_k12 = try Module.load(d, kernels.exl3_pfdense_k12);
+         errdefer mod_k12.unload();
+-        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
+-        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
++        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
++        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
+         return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12 };
+     }
+ 
+@@ -409,6 +415,7 @@ pub const Pfdense = struct {
+             .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+             .block = .{ .x = 256, .y = 1, .z = 1 },
+             .shared = smem,
++            .pdl = lin.pdl,
+         }, s, &args);
+     }
+ };
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 6b3e711a..e24b9260 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -226,7 +226,9 @@ pub const Experts = struct {
+         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
+         // SwiGLU-OAI: Grouped only
+         if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
+-        const g_sk = try plan(d, w, true);
++        const plan_g_sk = try plan(d, w, true);
++        const g_sk_cut: usize = if (l.codebook == .mul1) 2 else 9;
++        const g_sk: u32 = if (rows >= g_sk_cut and d % (16 * 4) == 0) 1 else plan_g_sk;
+         const d_sk = try plan(w, d, false);
+         const p = rows * slots;
+         const maxu = @min(p, l.experts);
+diff --git a/zig/src/cuda/exl3_midm.zig b/zig/src/cuda/exl3_midm.zig
+index 6ed72e2f..bc9cb54d 100644
+--- a/zig/src/cuda/exl3_midm.zig
++++ b/zig/src/cuda/exl3_midm.zig
+@@ -16,12 +16,12 @@ pub const mpg_variants = blk: {
+     break :blk vs;
+ };
+ 
+-/// linear_wc (17-128 rows, 4- and 6-bit mul1): 16 mt rows a program, ks k steps a stage, fold: every split in one.
++/// linear_wc (17-128 rows, 4-, 5- and 6-bit mul1): 16 mt rows a program, ks k steps a stage, fold: every split in one.
+ pub const Wc = struct { halves: u32, mt: u32, ks: u32, fold: bool };
+ pub const wc_variants = blk: {
+-    var vs: [16]Wc = undefined;
++    var vs: [24]Wc = undefined;
+     var i: usize = 0;
+-    for ([_]u32{ 8, 12 }) |h| for ([_]bool{ false, true }) |f| for ([_]u32{ 2, 4 }) |mt| for ([_]u32{ 2, 4 }) |ks| {
++    for ([_]u32{ 8, 10, 12 }) |h| for ([_]bool{ false, true }) |f| for ([_]u32{ 2, 4 }) |mt| for ([_]u32{ 2, 4 }) |ks| {
+         vs[i] = .{ .halves = h, .mt = mt, .ks = ks, .fold = f };
+         i += 1;
+     };
+@@ -36,7 +36,7 @@ pub fn wcShared(v: Wc) u32 {
+ 
+ /// linear.cu dispatch_wc: which linear_wc takes m rows of this weight, or null for the mid-M kernels.
+ pub fn wcPick(w: Weight, m: usize, sk: u32, wk: u32, min_rows: usize) ?usize {
+-    if (w.codebook != .mul1 or (w.halves != 8 and w.halves != 12)) return null;
++    if (w.codebook != .mul1 or (w.halves != 8 and w.halves != 10 and w.halves != 12)) return null;
+     const per_warp = w.k / 16 / sk / wk;
+     if (per_warp % 2 != 0 or m < min_rows or m > 128) return null;
+     const nb = w.n / 128;
+-- 
+2.56.1
+

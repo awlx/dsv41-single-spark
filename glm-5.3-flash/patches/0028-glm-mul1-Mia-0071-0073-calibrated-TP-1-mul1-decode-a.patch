@@ -1,0 +1,81 @@
+From 88c4b7d80642481a3ebf740d948a840ce2145cda Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:09:15 +0100
+Subject: [PATCH 28/35] glm mul1: Mia 0071+0073 calibrated TP=1 mul1 decode and
+ shared DFlash2 cost tables
+
+---
+ zig/src/families/glm/cuda_copy_policy.zig | 17 +++++++++++++++--
+ zig/src/families/glm/cuda_lanes_facts.zig |  7 +++++--
+ 2 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 17acc500..3c4954be 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,6 +5,9 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
++/// On one GB10 (TP=1, EXL3 mul1): C=1 43.4 + 6.87*(w-1); shared piecewise 58.7 + 6.22/6.04*(R-1) (Mia 0071/0073).
++pub const window_costs_tp1_mul1 = costTable(@import("cuda_forward.zig").window_rows, 43.4, 6.87);
++pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 58.7, 8, 6.22, 6.04);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+@@ -12,6 +15,16 @@ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.c
+     return c;
+ }
+ 
++fn piecewiseCostTable(comptime n: usize, comptime one: f64, comptime knee: usize, comptime r1: f64, comptime r2: f64) [n]lanes.config.Cost {
++    var c: [n]lanes.config.Cost = undefined;
++    for (&c, 0..) |*x, i| {
++        const w = i + 1;
++        const ms = if (w <= knee) one + r1 * @as(f64, @floatFromInt(i)) else one + r1 * @as(f64, @floatFromInt(knee - 1)) + r2 * @as(f64, @floatFromInt(w - knee));
++        x.* = .{ .width = w, .ms = ms };
++    }
++    return c;
++}
++
+ /// The serving drafts switch wins; unset keeps the family's facts. `measured`: timed prices, so no seed tables.
+ pub fn apply(base: lanes.Model, enabled: bool, measured: bool) lanes.Model {
+     if (!enabled or !base.mtp) return base;
+@@ -21,8 +34,8 @@ pub fn apply(base: lanes.Model, enabled: bool, measured: bool) lanes.Model {
+     m.copy_match = 4;
+     m.own_copy_rates = true;
+     m.plain_guard = true;
+-    if (!measured) m.window_costs = &window_costs;
+-    if (!measured) m.shared_costs = &shared_costs;
++    if (!measured) m.window_costs = if (base.window_costs.len != 0) base.window_costs else &window_costs;
++    if (!measured) m.shared_costs = if (base.shared_costs.len != 0) base.shared_costs else &shared_costs;
+     m.window_costs_lone = if (base.priced_windows) base.window_costs_lone else false; // every copy pays for its rows, in shared rounds too
+     m.shared_drafts = 0;
+     // Keep head confidence in the backend's probabilities so every copy still pays its target-window cost.
+diff --git a/zig/src/families/glm/cuda_lanes_facts.zig b/zig/src/families/glm/cuda_lanes_facts.zig
+index 541adcb7..9963edc6 100644
+--- a/zig/src/families/glm/cuda_lanes_facts.zig
++++ b/zig/src/families/glm/cuda_lanes_facts.zig
+@@ -15,6 +15,9 @@ pub fn of(self: anytype) lanes.Model {
+     const drafting = self.x.e.mtp or block; // DFlash2 drafts through the draft head, with or without the MTP layer
+     const costs = if (block and !priced) null else if (self.costs) |*c| c else null;
+     const sharing = drafting and !self.alone;
++    const tp1 = self.x.e.w.share.world == 1;
++    const win_tbl = if (tp1) &copy_policy.window_costs_tp1_mul1 else &copy_policy.window_costs;
++    const sh_tbl = if (tp1) &copy_policy.shared_costs_tp1_mul1 else &copy_policy.shared_costs;
+     return .{
+         .priced_windows = priced,
+         .fixed_draft_block = priced,
+@@ -32,8 +35,8 @@ pub fn of(self: anytype) lanes.Model {
+         .shared_step_ms = if (costs == null) null else 0,
+         .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
+         .draft_confidence = if (block) null else self.mtp_confidence,
+-        .window_costs = if (costs) |c| &c.window else if (block) &copy_policy.window_costs else &.{},
+-        .shared_costs = if (block) &copy_policy.shared_costs else &.{}, // DFlash2's shared rounds keep main's prices
++        .window_costs = if (costs) |c| &c.window else if (block) win_tbl else &.{},
++        .shared_costs = if (block) sh_tbl else &.{}, // DFlash2's shared rounds keep main's prices
+         .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
+         .shared_drafts = if (block) 0 else shared_head_drafts,
+         .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts
+-- 
+2.56.1
+

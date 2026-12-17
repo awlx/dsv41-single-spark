@@ -1,0 +1,26 @@
+From 75be81d8a8c06ffdef6763eaf766dd41c85b9587 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:00:59 +0100
+Subject: [PATCH 10/18] Fix upstream v1.4.1 bug: include exl3_split when sizing
+ kda.tmp in cuda_state.zig
+
+---
+ zig/src/families/glm/cuda_state.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 7c962c9a7..4c976762f 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -266,7 +266,7 @@ pub const Buffers = struct {
+         for (w.layers) |l| if (l.ffn == .moe) if (l.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
+         if (w.mtp) |m| if (m.layer.ffn == .moe) if (m.layer.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
+         var split = false; // a KDA stack in two parts moves each part's rows through one more buffer
+-        for (w.layers) |l| split = split or (l.mixer == .kda and (l.mixer.kda.proj == .split or l.mixer.kda.proj == .tfq3_split or l.mixer.kda.proj == .tfq5_split));
++        for (w.layers) |l| split = split or (l.mixer == .kda and (l.mixer.kda.proj == .exl3_split or l.mixer.kda.proj == .split or l.mixer.kda.proj == .tfq3_split or l.mixer.kda.proj == .tfq5_split));
+         const hist_len = if (plan_pairs > cuda.grouped.small) (plan_pairs + cuda.grouped.small - 1) / cuda.grouped.small * (count + 1) else 1;
+         const sizes: [twin_checked]usize = .{
+             rows * 4,     rows * S * D * 2, rows * D * 2,           rows * (D / 64) * 4,
+-- 
+2.56.1
+

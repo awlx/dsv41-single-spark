@@ -1,0 +1,575 @@
+From 59b5fb7d6762c6d1d44734c8cb9cc649d9626f4f Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:47:58 +0100
+Subject: [PATCH 33/35] glm decode: Mia 0054+0063 batched FP8 paged MLA decode
+ and batched indexer
+
+---
+ zig/kernels/cuda/common/mla.cuh         | 22 +++++--
+ zig/kernels/cuda/glm_glue_attn.cuh      | 88 +++++++++++++++++++++++++
+ zig/kernels/cuda/glm_glue_index.cuh     | 87 ++++++++++++++++++++++++
+ zig/kernels/cuda/glm_glue_latent.cuh    | 39 +++++++++++
+ zig/src/families/glm/cuda_dsa_block.zig | 52 +++++++++++++++
+ zig/src/families/glm/cuda_glue.zig      |  8 +++
+ zig/src/families/glm/cuda_latent.zig    | 48 ++++++++++++++
+ zig/src/families/glm/cuda_shared.zig    | 48 ++++++++++++--
+ zig/src/families/glm/cuda_sparse.zig    | 23 +++++++
+ 9 files changed, 403 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index 0eac9233..bcae5e46 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -46,13 +46,14 @@ constexpr int wide_smem() {
+ }
+ 
+ // RW roped columns (Ling's 64) follow the latent in q and keys; SPLIT: block z is chunk z * sw + sr, keys page z.
+-template <int HB, bool FP8 = false, int RW = 0, bool SPLIT = false>
++template <int HB, bool FP8 = false, int RW = 0, bool SPLIT = false, bool PAGED8 = false>
+ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok,
+                             const int* cnt, float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w,
+                             float scale, int sparse, const int* pt, int64_t pstep, const float* scales = nullptr,
+-                            int sw = 1, int sr = 0) {
++                            int sw = 1, int sr = 0, int64_t pos_off = 0) {
+   static_assert(!(FP8 && RW != 0), "the E4M3 cache holds the latent alone");
+   static_assert(!(SPLIT && FP8), "a split cache holds BF16 rows");
++  static_assert(!(PAGED8 && !FP8), "PAGED8 requires FP8");
+   constexpr int MT = HB / 16, KW = LW + RW, KV_BUFS = FP8 ? 1 : 2;
+   extern __shared__ __align__(16) unsigned char smem[];
+   __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
+@@ -63,7 +64,7 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
+   const int kg = warp & 3, hh = warp >> 2;
+   const int64_t r = blockIdx.x, h0 = (int64_t)blockIdx.y * HB, c = blockIdx.z;
+-  const int64_t n = sparse ? cnt[r] : 0, limit = sparse ? 0 : (int64_t)pos[0] + r;
++  const int64_t n = sparse ? cnt[r] : 0, limit = sparse ? 0 : (int64_t)pos[0] + (r - pos_off);
+   const int64_t start = (SPLIT ? c * sw + sr : c) * CH;
+   const bool live = sparse ? start < n : start <= limit;
+   // a dense chunk's 512 keys are one page, its rows from that page's; a sparse key's row comes as the token list has it
+@@ -79,8 +80,19 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+       const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+       if constexpr (FP8) {
+         const unsigned char* codes = reinterpret_cast<const unsigned char*>(lc);
+-        const float row_scale = ok ? scales[src] : 1.0f;
+-        const uint2 raw = ok ? *reinterpret_cast<const uint2*>(codes + src * LW + u * 8) : make_uint2(0u, 0u);
++        float row_scale = 1.0f;
++        uint2 raw = make_uint2(0u, 0u);
++        if (ok) {
++          if constexpr (PAGED8) {
++            const int64_t pg_off = (int64_t)pt[src / 512] * pstep;
++            const int64_t r_pg = src % 512;
++            row_scale = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + pg_off)[r_pg];
++            raw = *reinterpret_cast<const uint2*>(codes + pg_off + r_pg * LW + u * 8);
++          } else {
++            row_scale = scales[src];
++            raw = *reinterpret_cast<const uint2*>(codes + src * LW + u * 8);
++          }
++        }
+         uint4 out_vec;
+         __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+         const uint16_t pairs[4] = {
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 631ff8c7..605b09c0 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -93,6 +93,94 @@ extern "C" __global__ void __launch_bounds__(128)
+   for (int j = 0; j < 4; ++j) out[(r * heads + h) * LW + k0 + j] = __float2bfloat16_rn(glm_triton::div_full(o[j], l));
+ }
+ 
++struct MlaDenseBatch {
++  int n_segs;
++  int pad;
++  int row0[4];
++  int rows[4];
++  int nch[4];
++  uint64_t lc[4];
++  uint64_t scales[4];
++  uint64_t pos[4];
++  uint64_t pt[4];
++  int64_t pstep[4];
++};
++
++// Batched multi-stream dense FP8 paged MLA chunks (bit-identical to per-segment launches).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_16_fp8_paged_batch(const __nv_bfloat16* qa, float* po, float* pm, float* pl, int64_t total_rows,
++                                     int64_t heads, float scale, const __grid_constant__ MlaDenseBatch b) {
++  glm_pdl::enter();
++  const int r = (int)blockIdx.x;
++  int seg = -1;
++  for (int i = 0; i < b.n_segs; ++i) {
++    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
++      seg = i;
++      break;
++    }
++  }
++  if (seg < 0 || (int)blockIdx.z >= b.nch[seg]) return;
++  glm_attn::chunks_wide<16, true, 0, false, true>(
++      qa, reinterpret_cast<const __nv_bfloat16*>(b.lc[seg]), reinterpret_cast<const int*>(b.pos[seg]), nullptr, nullptr,
++      po, pm, pl, total_rows, heads, 0, scale, 0, reinterpret_cast<const int*>(b.pt[seg]), b.pstep[seg],
++      reinterpret_cast<const float*>(b.scales[seg]), 1, 0, (int64_t)b.row0[seg]);
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_32_fp8_paged_batch(const __nv_bfloat16* qa, float* po, float* pm, float* pl, int64_t total_rows,
++                                     int64_t heads, float scale, const __grid_constant__ MlaDenseBatch b) {
++  glm_pdl::enter();
++  const int r = (int)blockIdx.x;
++  int seg = -1;
++  for (int i = 0; i < b.n_segs; ++i) {
++    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
++      seg = i;
++      break;
++    }
++  }
++  if (seg < 0 || (int)blockIdx.z >= b.nch[seg]) return;
++  glm_attn::chunks_wide<32, true, 0, false, true>(
++      qa, reinterpret_cast<const __nv_bfloat16*>(b.lc[seg]), reinterpret_cast<const int*>(b.pos[seg]), nullptr, nullptr,
++      po, pm, pl, total_rows, heads, 0, scale, 0, reinterpret_cast<const int*>(b.pt[seg]), b.pstep[seg],
++      reinterpret_cast<const float*>(b.scales[seg]), 1, 0, (int64_t)b.row0[seg]);
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_glm_merge_batch(const float* po, const float* pm, const float* pl, __nv_bfloat16* out, int64_t total_rows,
++                       int64_t heads, const __grid_constant__ MlaDenseBatch b) {
++  glm_pdl::enter();
++  constexpr int LW = glm_attn::LW;
++  const int64_t r = blockIdx.x, h = blockIdx.y;
++  int seg = -1;
++  for (int i = 0; i < b.n_segs; ++i) {
++    if ((int)r >= b.row0[i] && (int)r < b.row0[i] + b.rows[i]) {
++      seg = i;
++      break;
++    }
++  }
++  if (seg < 0) return;
++  const int nch = b.nch[seg];
++  const int k0 = threadIdx.x * 4;
++  float m = -INFINITY, l = 0.0f, o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  for (int c = 0; c < nch; ++c) {
++    const int64_t base = (c * total_rows + r) * heads + h;
++    const float cm = pm[base], cl = pl[base];
++    const bool active = cl > 0.0f;
++    const float nm = active ? fmaxf(m, cm) : m;
++    const float bv = active ? glm_triton::exp_approx(cm - nm) : 0.0f;
++    if (c == 0) {
++      for (int j = 0; j < 4; ++j) o[j] = __fmaf_rn(bv, po[base * LW + k0 + j], 0.0f);
++      l = __fmaf_rn(bv, cl, 0.0f);
++    } else {
++      const float a = active ? (m == -INFINITY ? 0.0f : glm_triton::exp_approx(m - nm)) : 1.0f;
++      for (int j = 0; j < 4; ++j) o[j] = __fmaf_rn(o[j], a, __fmul_rn(bv, po[base * LW + k0 + j]));
++      l = __fmaf_rn(l, a, __fmul_rn(bv, cl));
++    }
++    m = nm;
++  }
++  for (int j = 0; j < 4; ++j) out[(r * heads + h) * LW + k0 + j] = __float2bfloat16_rn(glm_triton::div_full(o[j], l));
++}
++
+ // sparse._scores, a block (row, L pool blocks), 4 warps: sum_h w relu(dots scale); pools of `pool`, roped below `rope`.
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_glm_scores(const __nv_bfloat16* qi, const __nv_bfloat16* wts, int64_t w_stride, const __nv_bfloat16* pk,
+diff --git a/zig/kernels/cuda/glm_glue_index.cuh b/zig/kernels/cuda/glm_glue_index.cuh
+index 378f2d3e..604c6602 100644
+--- a/zig/kernels/cuda/glm_glue_index.cuh
++++ b/zig/kernels/cuda/glm_glue_index.cuh
+@@ -74,6 +74,93 @@ extern "C" __global__ void __launch_bounds__(32)
+   }
+ }
+ 
++struct IndexUpdateBatch {
++  int n_segs;
++  int pad;
++  int row0[4];
++  int rows[4];
++  uint64_t ik[4];
++  uint64_t ig[4];
++  uint64_t pk[4];
++  uint64_t pos[4];
++  uint64_t pt[4];
++  int64_t ps[4];
++};
++
++// Batched multi-stream index_write across up to 4 segments (bit-identical to per-segment tf_glm_index_write).
++extern "C" __global__ void __launch_bounds__(32)
++    tf_glm_index_write_batch(const __nv_bfloat16* kr, int64_t k_stride, const float* gr, const __nv_bfloat16* lnw,
++                             const __nv_bfloat16* lnb, float eps, const __grid_constant__ IndexUpdateBatch b) {
++  glm_pdl::enter();
++  constexpr int D = 128;
++  const int r = (int)blockIdx.x;
++  int seg = -1;
++  for (int i = 0; i < b.n_segs; ++i) {
++    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
++      seg = i;
++      break;
++    }
++  }
++  if (seg < 0) return;
++  const int64_t local_r = (int64_t)(r - b.row0[seg]);
++  const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
++  const int64_t at = (int64_t)pos[0] + local_r;
++  __nv_bfloat16* ik = reinterpret_cast<__nv_bfloat16*>(b.ik[seg]);
++  __nv_bfloat16* ig = reinterpret_cast<__nv_bfloat16*>(b.ig[seg]);
++  const int d0 = threadIdx.x * 4;
++  float x[4];
++  for (int j = 0; j < 4; ++j) x[j] = bf(kr[(int64_t)r * k_stride + d0 + j]);
++  float s = x[0] + x[1];
++  s = x[2] + s;
++  s = x[3] + s;
++  for (int o = 16; o > 0; o >>= 1) s = s + __shfl_xor_sync(0xffffffffu, s, o);
++  const float mean = div_full(s, (float)D);
++  float xc[4];
++  for (int j = 0; j < 4; ++j) xc[j] = __fsub_rn(x[j], mean);
++  float v = fmul(xc[1], xc[1]);
++  v = __fmaf_rn(xc[0], xc[0], v);
++  v = __fmaf_rn(xc[2], xc[2], v);
++  v = __fmaf_rn(xc[3], xc[3], v);
++  for (int o = 16; o > 0; o >>= 1) v = v + __shfl_xor_sync(0xffffffffu, v, o);
++  const float sd = sqrt_approx(fadd(eps, div_full(v, (float)D)));
++  for (int j = 0; j < 4; ++j) {
++    const int d = d0 + j;
++    ik[at * D + d] = __float2bfloat16_rn(__fmaf_rn(div_full(xc[j], sd), bf(lnw[d]), bf(lnb[d])));
++    ig[at * D + d] = __float2bfloat16_rn(gr[(int64_t)r * D + d]);
++  }
++}
++
++// Batched multi-stream pool_keys across up to 4 segments (grid.x = max_pools, grid.y = n_segs, bit-identical).
++extern "C" __global__ void __launch_bounds__(32)
++    tf_glm_pool_keys_batch(const __nv_bfloat16* ape, const __grid_constant__ IndexUpdateBatch b) {
++  glm_pdl::enter();
++  constexpr int D = 128;
++  const int seg = (int)blockIdx.y;
++  if (seg >= b.n_segs) return;
++  const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
++  const int64_t P = pos[0], p = P / 4 + blockIdx.x;
++  if (4 * p + 3 > P + (int64_t)b.rows[seg] - 1) return;
++  const __nv_bfloat16* ik = reinterpret_cast<const __nv_bfloat16*>(b.ik[seg]);
++  const __nv_bfloat16* ig = reinterpret_cast<const __nv_bfloat16*>(b.ig[seg]);
++  __nv_bfloat16* pk = reinterpret_cast<__nv_bfloat16*>(b.pk[seg]);
++  const int* pt = reinterpret_cast<const int*>(b.pt[seg]);
++  __nv_bfloat16* out = pk + glm_pages::at<128>(pt, b.ps[seg] / 2, p, D);
++  for (int j = 0; j < 4; ++j) {
++    const int d = threadIdx.x * 4 + j;
++    float l[4], e[4];
++    for (int q = 0; q < 4; ++q) l[q] = bf(ig[(4 * p + q) * D + d]) + bf(ape[q * D + d]);
++    const float m = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
++    for (int q = 0; q < 4; ++q) e[q] = exp_approx(l[q] - m);
++    const float s = ((e[0] + e[1]) + e[2]) + e[3];
++    float t = 0.0f;
++    for (int q = 0; q < 4; ++q) {
++      const float tq = rbf(__fmul_rn(rbf(div_full(e[q], s)), bf(ik[(4 * p + q) * D + d])));
++      t = q == 0 ? tq : t + tq;
++    }
++    out[d] = __float2bfloat16_rn(t);
++  }
++}
++
+ namespace glm_index {
+ 
+ // sparse._order_key: a score's bits as a uint32 whose unsigned order is the scores' (-0 counted as +0).
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index 9703f0bb..452feb15 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -114,6 +114,45 @@ extern "C" __global__ void __launch_bounds__(512)
+   tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + page + row * 512, s, red);
+ }
+ 
++struct LatWriteBatch {
++  int n_segs;
++  int pad;
++  int row0[4];
++  int rows[4];
++  uint64_t cache[4];
++  uint64_t scales[4];
++  uint64_t pos[4];
++  uint64_t pt[4];
++  int64_t ps[4];
++};
++
++// Batched multi-stream FP8 paged latent write across up to 4 segments (bit-identical to per-segment launches).
++extern "C" __global__ void __launch_bounds__(512)
++    tf_glm_lat_write_fp8_paged_batch(const __nv_bfloat16* lat, int64_t stride,
++                                     const __grid_constant__ LatWriteBatch b) {
++  glm_pdl::enter();
++  const int r = (int)blockIdx.x;
++  int seg = -1;
++  for (int i = 0; i < b.n_segs; ++i) {
++    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
++      seg = i;
++      break;
++    }
++  }
++  if (seg < 0) return;
++  const int64_t local_r = (int64_t)(r - b.row0[seg]);
++  const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
++  const int* pt = reinterpret_cast<const int*>(b.pt[seg]);
++  const int64_t at = (int64_t)pos[0] + local_r;
++  const int64_t page = (int64_t)pt[at / 512] * b.ps[seg], row = at % 512;
++  const int d = threadIdx.x;
++  __shared__ float red[16];
++  unsigned char* cache = reinterpret_cast<unsigned char*>(b.cache[seg]);
++  float* scales = reinterpret_cast<float*>(b.scales[seg]);
++  float* s = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(scales) + page) + row;
++  tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[(int64_t)r * stride + d]), d, cache + page + row * 512, s, red);
++}
++
+ // Vectorized coalesced 64-col/CTA (128B full-cache-line) decode absorb_q: 256 threads, grid=(heads, 8, rb_blocks).
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_glm_absorb_q_vec(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index e07a9dbd..aa626d2a 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -218,6 +218,58 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch,
+     }
+ }
+ 
++pub const BatchSeg = struct {
++    c: Caches,
++    row0: usize,
++    rows: usize,
++    pos: u64,
++    host_pos: usize,
++    nch: usize,
++};
++
++/// Batched multi-stream dense FP8 paged attend across 2..4 segments (bit-identical to per-segment attend).
++pub fn attendBatch(k: Kernels, stream: cuda.Stream, l: Layer, segs: []const BatchSeg, s: Scratch, total_rows: usize) !void {
++    const set = k.set;
++    const ix = l.index;
++    const kw_rows = ix.d + ix.heads;
++    var wb: latent.LatWriteBatch = .{ .n_segs = @intCast(segs.len) };
++    var mb: latent.MlaDenseBatch = .{ .n_segs = @intCast(segs.len) };
++    var ib: sparse.IndexUpdateBatch = .{ .n_segs = @intCast(segs.len) };
++    var max_nch: usize = 0;
++    var max_rows: usize = 0;
++    for (segs, 0..) |g, i| {
++        const lt, const tk = try tables(l, g.c);
++        wb.row0[i] = @intCast(g.row0);
++        wb.rows[i] = @intCast(g.rows);
++        wb.cache[i] = g.c.lc;
++        wb.scales[i] = g.c.ls;
++        wb.pos[i] = g.pos;
++        wb.pt[i] = lt.pt;
++        wb.ps[i] = @intCast(lt.ps);
++        mb.row0[i] = @intCast(g.row0);
++        mb.rows[i] = @intCast(g.rows);
++        mb.nch[i] = @intCast(g.nch);
++        mb.lc[i] = g.c.lc;
++        mb.scales[i] = g.c.ls;
++        mb.pos[i] = g.pos;
++        mb.pt[i] = lt.pt;
++        mb.pstep[i] = @intCast(lt.ps);
++        ib.row0[i] = @intCast(g.row0);
++        ib.rows[i] = @intCast(g.rows);
++        ib.ik[i] = g.c.ik;
++        ib.ig[i] = g.c.ig;
++        ib.pk[i] = g.c.pk;
++        ib.pos[i] = g.pos;
++        ib.pt[i] = tk.pt;
++        ib.ps[i] = @intCast(tk.ps);
++        max_nch = @max(max_nch, g.nch);
++        max_rows = @max(max_rows, g.rows);
++    }
++    try latent.latentWriteFormatBatch(set, stream, s.lat, l.lw, total_rows, wb);
++    if (ix.own) try sparse.indexUpdateBatch(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, total_rows, max_rows, ib);
++    try latent.attentionDenseBatch(set, stream, s.qa, s.partials, s.ol, total_rows, l.heads, max_nch, l.scale(), mb);
++}
++
+ /// A prompt MTP chunk's block: every row's caches, then the last row's attention and o_proj partial into `out` row 0.
+ pub fn blockLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, out: u64) !void {
+     if (rows == 0) return error.BadWindow;
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 072b55e1..c4bc826c 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -73,8 +73,11 @@ pub const Kernels = struct {
+     lat_write: cuda.Function,
+     lat_write_fp8: cuda.Function,
+     lat_write_fp8_paged: cuda.Function,
++    lat_write_fp8_paged_batch: cuda.Function,
+     index_write: cuda.Function,
++    index_write_batch: cuda.Function,
+     pool_keys: cuda.Function,
++    pool_keys_batch: cuda.Function,
+     select_rows: cuda.Function,
+     select_rows_wide: cuda.Function,
+     dsel_scan: cuda.Function, // glm_index_decode.cuh: a decode window's rows marked on many CTAs
+@@ -91,10 +94,13 @@ pub const Kernels = struct {
+     chunks_32: cuda.Function,
+     chunks_16_fp8: cuda.Function,
+     chunks_32_fp8: cuda.Function,
++    chunks_16_fp8_paged_batch: cuda.Function,
++    chunks_32_fp8_paged_batch: cuda.Function,
+     chunks_64_fp8_paged: cuda.Function,
+     chunks_64_fp8_paged_direct: cuda.Function,
+     chunks_64_fp8_tc_direct: cuda.Function,
+     merge: cuda.Function,
++    merge_batch: cuda.Function,
+     scores: cuda.Function,
+ 
+     pub fn load(m: cuda.Module) !Kernels {
+@@ -106,6 +112,8 @@ pub const Kernels = struct {
+         try k.chunks_32.allowDynamicShared(chunksSmem(32));
+         try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
+         try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
++        try k.chunks_16_fp8_paged_batch.allowDynamicShared(chunksSmem(16) - 32 * 512 * 2);
++        try k.chunks_32_fp8_paged_batch.allowDynamicShared(chunksSmem(32) - 32 * 512 * 2);
+         try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
+         try k.chunks_64_fp8_paged_direct.allowDynamicShared(chunks64_fp8_smem);
+         try k.chunks_64_fp8_tc_direct.allowDynamicShared(chunks64_fp8_tc_smem);
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 7c3095d9..f72da8d5 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -148,6 +148,54 @@ pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_strid
+     try cuda_pdl.launch(set.glue.lat_write_fp8, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
+ }
+ 
++pub const LatWriteBatch = extern struct {
++    n_segs: c_int = 0,
++    pad: c_int = 0,
++    row0: [4]c_int = .{ 0, 0, 0, 0 },
++    rows: [4]c_int = .{ 0, 0, 0, 0 },
++    cache: [4]u64 = .{ 0, 0, 0, 0 },
++    scales: [4]u64 = .{ 0, 0, 0, 0 },
++    pos: [4]u64 = .{ 0, 0, 0, 0 },
++    pt: [4]u64 = .{ 0, 0, 0, 0 },
++    ps: [4]i64 = .{ 0, 0, 0, 0 },
++};
++
++pub const MlaDenseBatch = extern struct {
++    n_segs: c_int = 0,
++    pad: c_int = 0,
++    row0: [4]c_int = .{ 0, 0, 0, 0 },
++    rows: [4]c_int = .{ 0, 0, 0, 0 },
++    nch: [4]c_int = .{ 0, 0, 0, 0 },
++    lc: [4]u64 = .{ 0, 0, 0, 0 },
++    scales: [4]u64 = .{ 0, 0, 0, 0 },
++    pos: [4]u64 = .{ 0, 0, 0, 0 },
++    pt: [4]u64 = .{ 0, 0, 0, 0 },
++    pstep: [4]i64 = .{ 0, 0, 0, 0 },
++};
++
++pub fn latentWriteFormatBatch(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, total_rows: usize, batch: LatWriteBatch) !void {
++    var a: cuda.Args = .{};
++    a.add(lat);
++    a.add(@as(i64, @intCast(lat_stride)));
++    a.add(batch);
++    try cuda_pdl.launch(set.glue.lat_write_fp8_paged_batch, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 512 } }, stream, &a);
++}
++
++pub fn attentionDenseBatch(set: glue.Set, stream: cuda.Stream, qa: u64, p: Partials, out: u64, total_rows: usize, heads: usize, max_nch: usize, scale: f32, batch: MlaDenseBatch) !void {
++    const use_32 = heads == 64 and total_rows * max_nch >= 14;
++    const hb: usize = if (use_32) heads_tile_wide else heads_tile;
++    const f = if (use_32) set.glue.chunks_32_fp8_paged_batch else set.glue.chunks_16_fp8_paged_batch;
++    var a: cuda.Args = .{};
++    inline for (.{ qa, p.po, p.pm, p.pl, @as(i64, @intCast(total_rows)), @as(i64, @intCast(heads)), scale }) |v| a.add(v);
++    a.add(batch);
++    const shared = (if (use_32) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile)) - 32 * 512 * 2;
++    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(total_rows), .y = cdiv(heads, hb), .z = @intCast(max_nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
++    var ma: cuda.Args = .{};
++    inline for (.{ p.po, p.pm, p.pl, out, @as(i64, @intCast(total_rows)), @as(i64, @intCast(heads)) }) |v| ma.add(v);
++    ma.add(batch);
++    try cuda_pdl.launch(set.glue.merge_batch, .{ .grid = .{ .x = @intCast(total_rows), .y = @intCast(heads) }, .block = .{ .x = 128 } }, stream, &ma);
++}
++
+ /// latent.latent_write: rows of `lat` (stride `lat_stride`) into slots pos .. pos + rows - 1 (pos an i32 on device).
+ pub fn latentWrite(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, cache: u64, t: Table, pos: u64, rows: usize, lw: usize) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/src/families/glm/cuda_shared.zig b/zig/src/families/glm/cuda_shared.zig
+index 6c65b776..1ea1d651 100644
+--- a/zig/src/families/glm/cuda_shared.zig
++++ b/zig/src/families/glm/cuda_shared.zig
+@@ -82,14 +82,48 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di:
+             try dsa_block.prepare(f.set(), f.stream, a, b.dsa, b.normed, c.hidden, rows, sparse_any);
+             var pre: [fw.window_rows]index_share.Pre = @splat(.{});
+             if (sparse_any) try index_share.share(f, r, a, di, pre[0..r.segs.len]);
+-            for (r.segs, pre[0..r.segs.len]) |g, p| {
+-                const nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch);
+-                var ds = b.dsa;
+-                if (p.nb > 0) { // TF_GLM_INDEX_SHARE: this stream's rows of its run's launch, their first blocks in place
+-                    ds.select.pre_scores = b.dsa.select.scores + p.at * 4;
+-                    ds.select.pre_nb = p.nb;
++            var bsegs: [4]dsa_block.BatchSeg = undefined;
++            var n_dense: usize = 0;
++            var is_dense: [4]bool = @splat(false);
++            if (r.segs.len >= 2 and r.segs.len <= 4 and rows <= b.part_rows and a.lw == 512 and a.rope == 0 and a.index.geom.pool == 4 and a.index.geom.rope == 0) {
++                for (r.segs, 0..) |g, si| {
++                    const cc = g.st.caches[di];
++                    if (cc.ls != 0 and cc.pt != 0 and cc.pks == 0 and g.st.pos + g.rows <= a.dense_limit) {
++                        is_dense[si] = true;
++                        bsegs[n_dense] = .{
++                            .c = cc,
++                            .row0 = g.row0,
++                            .rows = g.rows,
++                            .pos = g.st.pos_dev,
++                            .host_pos = g.st.pos,
++                            .nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch),
++                        };
++                        n_dense += 1;
++                    }
++                }
++            }
++            if (n_dense >= 2) {
++                try dsa_block.attendBatch(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, bsegs[0..n_dense], b.dsa, rows);
++                for (r.segs, pre[0..r.segs.len], 0..) |g, p, si| {
++                    if (is_dense[si]) continue;
++                    const nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch);
++                    var ds = b.dsa;
++                    if (p.nb > 0) {
++                        ds.select.pre_scores = b.dsa.select.scores + p.at * 4;
++                        ds.select.pre_nb = p.nb;
++                    }
++                    try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, g.st.caches[di], ds, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
++                }
++            } else {
++                for (r.segs, pre[0..r.segs.len]) |g, p| {
++                    const nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch);
++                    var ds = b.dsa;
++                    if (p.nb > 0) { // TF_GLM_INDEX_SHARE: this stream's rows of its run's launch, their first blocks in place
++                        ds.select.pre_scores = b.dsa.select.scores + p.at * 4;
++                        ds.select.pre_nb = p.nb;
++                    }
++                    try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, g.st.caches[di], ds, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
+                 }
+-                try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, g.st.caches[di], ds, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
+             }
+             try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, rows, a.heads, a.dv, a.lw);
+             if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
+diff --git a/zig/src/families/glm/cuda_sparse.zig b/zig/src/families/glm/cuda_sparse.zig
+index 2cb7b228..d68242c3 100644
+--- a/zig/src/families/glm/cuda_sparse.zig
++++ b/zig/src/families/glm/cuda_sparse.zig
+@@ -95,6 +95,29 @@ pub fn decodeSelect(
+     try cuda_pdl.launch(set.glue.dsel_merge, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = dsel_merge_threads } }, stream, &ma);
+ }
+ 
++pub const IndexUpdateBatch = extern struct {
++    n_segs: c_int = 0,
++    pad: c_int = 0,
++    row0: [4]c_int = @splat(0),
++    rows: [4]c_int = @splat(0),
++    ik: [4]u64 = @splat(0),
++    ig: [4]u64 = @splat(0),
++    pk: [4]u64 = @splat(0),
++    pos: [4]u64 = @splat(0),
++    pt: [4]u64 = @splat(0),
++    ps: [4]i64 = @splat(0),
++};
++
++/// Batched sparse.indexUpdate across up to 4 segments (eliminates 66 launches/round at C=4, bit-exact).
++pub fn indexUpdateBatch(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usize, gate: u64, ln_w: u64, ln_b: u64, ape: u64, total_rows: usize, max_rows: usize, batch: IndexUpdateBatch) !void {
++    var a: cuda.Args = .{};
++    inline for (.{ k_raw, @as(i64, @intCast(k_stride)), gate, ln_w, ln_b, @as(f32, 1e-6), batch }) |v| a.add(v);
++    try cuda_pdl.launch(set.glue.index_write_batch, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 32 } }, stream, &a);
++    var b: cuda.Args = .{};
++    inline for (.{ ape, batch }) |v| b.add(v);
++    try cuda_pdl.launch(set.glue.pool_keys_batch, .{ .grid = .{ .x = @intCast(max_rows / 4 + 2), .y = @intCast(batch.n_segs) }, .block = .{ .x = 32 } }, stream, &b);
++}
++
+ /// sparse.index_update: the window's LayerNormed (and roped) index keys and gates into ik, ig; completed pools into pk.
+ pub fn indexUpdate(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usize, gate: u64, ln_w: u64, ln_b: u64, ape: u64, ik: u64, ig: u64, pk: u64, t: latent.Table, pos: u64, rows: usize, g: Geometry) !void {
+     try g.check();
+-- 
+2.56.1
+

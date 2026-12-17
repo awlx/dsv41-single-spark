@@ -1,0 +1,157 @@
+From 6d429d5d1fdae2a73fa6c0912894f2394914be02 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:45:49 +0100
+Subject: [PATCH 16/18] glm mla: Mia vectorized FP8 chunks_wide (uint2/uint4 +
+ single-buf SMEM + tiles_live)
+
+---
+ zig/kernels/cuda/common/mla.cuh      | 63 ++++++++++++++++++----------
+ zig/src/families/glm/cuda_latent.zig |  3 +-
+ 2 files changed, 43 insertions(+), 23 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index 5606363b2..aa15901c4 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -39,9 +39,10 @@ __device__ __forceinline__ int wide(int row, int u) { return row * KW + ((u ^ (r
+ __device__ __forceinline__ int narrow(int row, int u) { return row * KT + ((u ^ ((row >> 1) & 3)) << 3); }
+ 
+ // latent._dense_chunks/_sparse_chunks (sparse 0/1), block (row, HB heads, chunk), 8 warps: online softmax by 32 keys.
+-template <int HB, int RW = 0>
++template <int HB, int RW = 0, bool FP8 = false>
+ constexpr int wide_smem() {
+-  return (HB * (LW + RW) + 2 * KT * (LW + RW) + HB * KT) * 2 + (HB * 4 + 2 * HB) * 4;
++  constexpr int KV_BUFS = FP8 ? 1 : 2;
++  return (HB * (LW + RW) + KV_BUFS * KT * (LW + RW) + HB * KT) * 2 + (HB * 4 + 2 * HB) * 4;
+ }
+ 
+ // RW roped columns (Ling's 64) follow the latent in q and keys; SPLIT: block z is chunk z * sw + sr, keys page z.
+@@ -52,11 +53,11 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+                             int sw = 1, int sr = 0) {
+   static_assert(!(FP8 && RW != 0), "the E4M3 cache holds the latent alone");
+   static_assert(!(SPLIT && FP8), "a split cache holds BF16 rows");
+-  constexpr int MT = HB / 16, KW = LW + RW;
++  constexpr int MT = HB / 16, KW = LW + RW, KV_BUFS = FP8 ? 1 : 2;
+   extern __shared__ __align__(16) unsigned char smem[];
+   __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
+   __nv_bfloat16* kvs = qs + HB * KW;
+-  __nv_bfloat16* ps = kvs + 2 * KT * KW;
++  __nv_bfloat16* ps = kvs + KV_BUFS * KT * KW;
+   float* red = reinterpret_cast<float*>(ps + HB * KT);
+   float* stat = red + HB * 4;
+   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
+@@ -69,7 +70,7 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+   const __nv_bfloat16* paged = !FP8 && pt && !sparse && live ? lc + ((int64_t)pt[c] * (pstep / 2) - start * KW) : lc;
+   const __nv_bfloat16* keys_at = SPLIT ? lc + (c * CH - start) * KW : paged;
+   auto load_kv = [&](int tile) {
+-    __nv_bfloat16* dst = kvs + (tile & 1) * KT * KW;
++    __nv_bfloat16* dst = kvs + (FP8 ? 0 : (tile & 1)) * KT * KW;
+     const int64_t first = start + tile * KT;
+     for (int idx = t; idx < KT * (KW / 8); idx += blockDim.x) {
+       const int key = idx / (KW / 8), u = idx % (KW / 8);
+@@ -79,14 +80,22 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+       if constexpr (FP8) {
+         const unsigned char* codes = reinterpret_cast<const unsigned char*>(lc);
+         const float row_scale = ok ? scales[src] : 1.0f;
++        const uint2 raw = ok ? *reinterpret_cast<const uint2*>(codes + src * LW + u * 8) : make_uint2(0u, 0u);
++        uint4 out_vec;
++        __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
++        const uint16_t pairs[4] = {
++            static_cast<uint16_t>(raw.x & 0xffffu),
++            static_cast<uint16_t>(raw.x >> 16),
++            static_cast<uint16_t>(raw.y & 0xffffu),
++            static_cast<uint16_t>(raw.y >> 16),
++        };
+ #pragma unroll
+-        for (int j = 0; j < 8; j += 2) {
+-          const uint16_t bits = ok ? (uint16_t)codes[src * LW + u * 8 + j] |
+-                                        ((uint16_t)codes[src * LW + u * 8 + j + 1] << 8) : 0;
+-          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3)));
+-          dst[wide(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, row_scale));
+-          dst[wide(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, row_scale));
++        for (int p = 0; p < 4; ++p) {
++          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
++          out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
++                                       __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
+         }
++        *reinterpret_cast<uint4*>(dst + wide(key, u)) = out_vec;
+       } else {
+         cp16(dst + wide<KW>(key, u), keys_at + src * KW + u * 8, ok);
+       }
+@@ -98,29 +107,35 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+   for (int i = 0; i < MT; ++i)
+     for (int j = 0; j < 8; ++j)
+       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
+-  constexpr int tiles = CH / KT;
+-  if (live) {
++  const int64_t end_k = sparse ? n : (limit + 1);
++  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
++  const int tiles_live = live ? (int)((chunk_end - start + KT - 1) / KT) : 0;
++  if (tiles_live > 0) {
+     for (int idx = t; idx < HB * (KW / 8); idx += blockDim.x) {
+       const int hd = idx / (KW / 8), u = idx % (KW / 8);
+       const bool ok = h0 + hd < heads;
+       cp16(qs + wide<KW>(hd, u), qa + (r * heads + (ok ? h0 + hd : 0)) * KW + u * 8, ok);
+     }
+     load_kv(0);
+-    commit();
+-    load_kv(1);
+-    commit();
++    if constexpr (!FP8) {
++      commit();
++      if (tiles_live > 1) load_kv(1);
++      commit();
++    } else {
++      commit();
++    }
+   }
+-  for (int tile = 0; live && tile < tiles; ++tile) {
++  for (int tile = 0; tile < tiles_live; ++tile) {
+     if constexpr (FP8) {
+-      wait<0>();
++      if (tile == 0) wait<0>();
+     } else {
+-      if (tile + 1 < tiles)
++      if (tile + 1 < tiles_live)
+         wait<1>();
+       else
+         wait<0>();
+     }
+     __syncthreads();
+-    const __nv_bfloat16* kv = kvs + (tile & 1) * KT * KW;
++    const __nv_bfloat16* kv = kvs + (FP8 ? 0 : (tile & 1)) * KT * KW;
+     const int64_t first = start + tile * KT;
+     float sc[4];
+     if (hh < MT) {
+@@ -201,8 +216,12 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+     __syncthreads();
+     for (int i = 0; i < MT; ++i)
+       for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + i * 16 + hf * 8 + g]);
+-    if (tile + 2 < tiles) load_kv(tile + 2);
+-    commit();
++    if constexpr (FP8) {
++      if (tile + 1 < tiles_live) load_kv(tile + 1);
++    } else {
++      if (tile + 2 < tiles_live) load_kv(tile + 2);
++      commit();
++    }
+   }
+   for (int i = 0; i < MT; ++i)
+     for (int e = 0; e < 4; ++e) {
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index e3417dcea..26b4fce9d 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -175,7 +175,8 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+         a.add(t.pt);
+         a.add(@as(i64, @intCast(t.ps)));
+     }
+-    const shared = if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile);
++    const base_shared = if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile);
++    const shared = if (scales != 0) base_shared - 32 * 512 * 2 else base_shared;
+     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
+ }
+ 
+-- 
+2.56.1
+

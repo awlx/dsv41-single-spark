@@ -1,0 +1,41 @@
+From 0a1e9aacdcfc72bd7f6f8848ed8602a15101df8b Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:39:14 +0100
+Subject: [PATCH 08/18] Allow f16->bf16 rounding in cuda_weights.zig for
+ exllamav3 mul1 small tensors
+
+---
+ zig/src/families/glm/cuda_weights.zig | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index 0e28641b5..106de1942 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -178,15 +178,19 @@ const Loader = struct {
+         for (lo..hi) |i| {
+             const v: f32 = switch (t.dtype) {
+                 .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)) << 16),
++                .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)))),
+                 .f32 => std.mem.bytesToValue(f32, t.bytes[4 * i ..][0..4]),
+                 else => return error.UnexpectedTensor,
+             };
+             switch (to) {
+                 .f32 => try L.host.appendSlice(L.gpa, std.mem.asBytes(&v)),
+-                .bf16 => try L.host.appendSlice(L.gpa, std.mem.asBytes(&(narrow(v) orelse {
+-                    std.log.err("{s}: a float32 value bf16 does not hold, and its kernels read bf16", .{L.last});
+-                    return error.InexactBf16;
+-                }))),
++                .bf16 => {
++                    const b16_bits: u16 = if (t.dtype == .f16) toBf16(v) else (narrow(v) orelse {
++                        std.log.err("{s}: a float32 value bf16 does not hold, and its kernels read bf16", .{L.last});
++                        return error.InexactBf16;
++                    });
++                    try L.host.appendSlice(L.gpa, std.mem.asBytes(&b16_bits));
++                },
+                 else => return error.UnexpectedTensor,
+             }
+         }
+-- 
+2.56.1
+

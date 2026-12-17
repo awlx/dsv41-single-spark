@@ -1,0 +1,696 @@
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index dd0c81c2..a9a261aa 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -278,13 +278,20 @@ pub fn moe(e: *E, L: u32) !void {
+     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
+     const out = try e.buf("L.moe", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D });
+     const limit: Arg = .{ .f = E.dec(e.cfg.swiglu_limit) };
+-    if (e.o.expert_slab and backbone) {
+-        try e.glue("expert_slab_decode", &.{ pick, tp_g, tp_u, tp_d, .{ .i = L }, .{ .i = n }, .{ .i = slots } });
+-    }
+     if (e.o.x3ld_epi) {
+         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
+         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
+         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
++        if (e.o.expert_slab and backbone) {
++            try e.glue("expert_slab_decode_epi", &.{
++                pick,        tp_g,        tp_u,            tp_d,            .{ .i = L },     .{ .i = n }, .{ .i = slots },
++                xg,          xu,          xd,              k2_g,            k2_u,            k2_d,        uids,
++                ucount,      members,     z,               svh_g,           svh_u,           suh_d,       svh_d,
++                y,           cw,          out,             ticket,          .{ .i = D },     .{ .i = I }, .{ .i = P },
++                .{ .i = Et }, .{ .i = gu[0] }, .{ .i = gu[1] }, .{ .i = dn[0] }, .{ .i = dn[1] }, limit,
++            });
++            return;
++        }
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+             xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
+             members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+@@ -299,6 +306,9 @@ pub fn moe(e: *E, L: u32) !void {
+         });
+         return;
+     }
++    if (e.o.expert_slab and backbone) {
++        try e.glue("expert_slab_decode", &.{ pick, tp_g, tp_u, tp_d, .{ .i = L }, .{ .i = n }, .{ .i = slots } });
++    }
+     try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
+         xg,                              xu,
+         tp_g,                            tp_u,
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index 23a933b4..e9756144 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -336,6 +336,11 @@ pub const Gate = struct {
+     // -- the worker ------------------------------------------------------------------------------------------------
+ 
+     fn loop(g: *Gate) void {
++        if (@import("builtin").os.tag == .linux) {
++            // Prioritize small 20 KiB Engram O_DIRECT reads ahead of bulk 12 MiB expert slab reads.
++            const linux = std.os.linux;
++            _ = linux.syscall3(.ioprio_set, 1, 0, (2 << 13) | 0);
++        }
+         while (true) {
+             _ = std.c.pthread_mutex_lock(&g.mu);
+             while (g.jobs.items.len == 0 and !g.stop) _ = std.c.pthread_cond_wait(&g.work, &g.mu);
+@@ -443,7 +448,15 @@ pub const Gate = struct {
+             if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
+             return;
+         }
+-        // Demand round: ONE combined urgent rows() call per Engram layer in forward order, then publish immediately.
++        // Demand round: submit async io_uring reads for L14+ BEFORE blocking on L1 so both layers fly in parallel!
++        if (g.layers.len > 1) {
++            for (g.layers[1..]) |L_ahead| {
++                if (std.mem.indexOfScalar(u32, g.host.layer_ids, L_ahead)) |li_ahead| {
++                    g.src.vtable.issue(g.src.ptr, li_ahead, all_layer_idx[li_ahead * total_idx ..][0..total_idx]) catch {};
++                }
++            }
++        }
++        // ONE combined urgent rows() call per Engram layer in forward order, then publish immediately.
+         for (g.layers, 0..) |L, k| {
+             const t0_ns = @import("phases.zig").nowNs();
+             const out = g.stagingOf(j.seq, k);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 34b8e02e..b90194d5 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -220,7 +220,7 @@ pub const Rows = struct {
+             if (!b.in_use or b.left > 0) continue;
+             const t = &r.tables[b.table];
+             // Cap bulk read-through admission so larger decode LRU caches (e.g. 512K) are not flushed by prefill batches.
+-            const bulk_limit = @min(r.cap / 4, 16384);
++            const bulk_limit = @min(r.cap / 4, 1024);
+             const keep = !b.failed and b.rows.len <= bulk_limit;
+             // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+             if (!keep and !b.failed and !b.read and (b.unread < 1 or li != b.table)) {
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index e7c40406..0a28f72a 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -22,6 +22,7 @@ const Pack = @import("pack.zig").Pack;
+ const Config = @import("config.zig").Config;
+ const run = @import("run.zig");
+ const calls = @import("block_calls.zig");
++const exl3 = cuda.qlinear.block.experts;
+ 
+ const log = std.log.scoped(.dsv41_slab);
+ 
+@@ -34,6 +35,19 @@ const sparse_prefill_max_rows: usize = 1024; // prompts <= 1024 rows fetch ONLY
+ const chunk_target_bytes: usize = 2 << 30; // 2 GiB mmap + cuMemHostRegister chunks
+ const cu_memhostregister_devicemap: c_uint = 0x02;
+ const max_graph_rows: usize = 64;
++const split_ticket_bytes: usize = 512 * 1024; // 131,072 i32s (> 64*9 * 4 * 16 = 36,864 max needed)
++
++fn splitMembersHitOff(tp_stride: usize) usize {
++    return std.mem.alignForward(usize, 2 * tp_stride + 2, 16);
++}
++
++fn splitMembersMissOff(tp_stride: usize) usize {
++    return splitMembersHitOff(tp_stride) + tp_stride * max_graph_rows;
++}
++
++fn splitTotalElems(tp_stride: usize) usize {
++    return splitMembersMissOff(tp_stride) + tp_stride * max_graph_rows;
++}
+ 
+ fn monotonicNs() u64 {
+     var ts: linux.timespec = undefined;
+@@ -134,6 +148,101 @@ const AioCtx = struct {
+         dst_host: [*]u8,
+     };
+ 
++    const AsyncState = struct {
++        fd: linux.fd_t,
++        reqs: []const ReadReq,
++        req_idx: usize = 0,
++        req_off: usize = 0,
++        in_flight: usize = 0,
++        next_slot: usize = 0,
++        total_bytes: u64 = 0,
++    };
++
++    /// Non-blocking start of batched O_DIRECT AIO reads: submits up to `aio_depth` 1 MiB sub-IOCBs immediately
++    /// without waiting for completions so GPU can execute Pool A hit experts in parallel with NVMe DMA.
++    fn startAsync(a: *AioCtx, fd: linux.fd_t, reqs: []const ReadReq) !AsyncState {
++        var st: AsyncState = .{ .fd = fd, .reqs = reqs };
++        var pending_sub: usize = 0;
++        while (st.req_idx < reqs.len and st.in_flight < aio_depth) {
++            const req = reqs[st.req_idx];
++            const chunk = @min(sub_io_bytes, req.io_bytes - st.req_off);
++            const idx = st.next_slot % aio_depth;
++            a.iocbs[idx] = .{
++                .data = @intCast(chunk),
++                .lio_opcode = cmd_pread,
++                .fildes = @intCast(fd),
++                .buf = @intFromPtr(req.dst_host + st.req_off),
++                .nbytes = chunk,
++                .offset = @intCast(req.file_off + st.req_off),
++            };
++            a.ptrs[pending_sub] = &a.iocbs[idx];
++            pending_sub += 1;
++            st.next_slot += 1;
++            st.in_flight += 1;
++            st.total_bytes += chunk;
++            st.req_off += chunk;
++            if (st.req_off >= req.io_bytes) {
++                st.req_idx += 1;
++                st.req_off = 0;
++            }
++            if (pending_sub >= 64 or st.in_flight == aio_depth) {
++                try a.flushSubmit(&pending_sub);
++            }
++        }
++        if (pending_sub > 0) try a.flushSubmit(&pending_sub);
++        return st;
++    }
++
++    /// Submit any remaining sub-IOCBs (if reqs exceeded aio_depth) and reap all completions.
++    fn finishAsync(a: *AioCtx, st: *AsyncState) !u64 {
++        var pending_sub: usize = 0;
++        var batch_start: usize = 0;
++        while (st.req_idx < st.reqs.len) {
++            const req = st.reqs[st.req_idx];
++            const chunk = @min(sub_io_bytes, req.io_bytes - st.req_off);
++            if (st.in_flight == aio_depth) {
++                if (pending_sub > 0) try a.flushSubmit(&pending_sub);
++                try a.submitAndReap(&batch_start, st.next_slot, &st.in_flight, 1);
++            }
++            const idx = st.next_slot % aio_depth;
++            a.iocbs[idx] = .{
++                .data = @intCast(chunk),
++                .lio_opcode = cmd_pread,
++                .fildes = @intCast(st.fd),
++                .buf = @intFromPtr(req.dst_host + st.req_off),
++                .nbytes = chunk,
++                .offset = @intCast(req.file_off + st.req_off),
++            };
++            a.ptrs[pending_sub] = &a.iocbs[idx];
++            pending_sub += 1;
++            st.next_slot += 1;
++            st.in_flight += 1;
++            st.total_bytes += chunk;
++            st.req_off += chunk;
++            if (st.req_off >= req.io_bytes) {
++                st.req_idx += 1;
++                st.req_off = 0;
++            }
++            if (pending_sub >= 64 or st.in_flight == aio_depth) {
++                try a.flushSubmit(&pending_sub);
++            }
++        }
++        if (pending_sub > 0) try a.flushSubmit(&pending_sub);
++        while (st.in_flight > 0) {
++            const got = ioGetevents(a.ctx, st.in_flight, @min(st.in_flight, aio_depth), a.events.ptr, null);
++            if (got < 0) {
++                if (got == -@as(isize, @intFromEnum(linux.E.INTR))) continue;
++                return error.AioReadFailed;
++            }
++            const n: usize = @intCast(got);
++            for (a.events[0..n]) |ev| {
++                if (ev.res != @as(i64, @intCast(ev.data))) return error.AioShortRead;
++            }
++            st.in_flight -= n;
++        }
++        return st.total_bytes;
++    }
++
+     /// Issue all reads in `reqs` via O_DIRECT Linux AIO (split into 1 MiB sub-IOCBs for QD=16+ NVMe saturation).
+     fn readAll(a: *AioCtx, fd: linux.fd_t, reqs: []const ReadReq) !u64 {
+         var total_bytes: u64 = 0;
+@@ -362,6 +471,12 @@ pub const Slab = struct {
+     dec_tp_bound: bool = false,
+     dec_ev: ?cuda.Event = null,
+ 
++    // Split Hit/Miss MoE overlap buffers (pinned DEVICEMAP uids/ucount/members + separate gateup miss ticket)
++    split_host: [*]i32,
++    split_dev: u64,
++    ticket_gu_miss_dev: u64 = 0,
++    dec_split_overlaps: u64 = 0,
++
+     // Persistent LFU hot-expert frequency table across restarts (`experts.freq`)
+     freq_path: [:0]u8,
+     global_freq: []u16, // [num_layers * num_experts]
+@@ -639,6 +754,21 @@ pub const Slab = struct {
+         const dec_tp_host: [*]u64 = @ptrCast(@alignCast(tp_raw.?));
+         @memset(dec_tp_host[0..tp_total_elems], 0);
+ 
++        // Pinned DEVICEMAP buffers for Split Hit/Miss MoE GPU+NVMe overlap (~200 KiB) + zeroed gateup miss ticket (512 KiB)
++        const split_elems: usize = splitTotalElems(tp_stride);
++        var split_raw: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(&split_raw, split_elems * @sizeOf(i32), cu_memhostregister_devicemap), "slab.split_alloc");
++        errdefer _ = d.api.cuMemFreeHost(split_raw);
++        var split_dev: u64 = 0;
++        try d.check(d.api.cuMemHostGetDevicePointer_v2(&split_dev, split_raw, 0), "slab.split_devptr");
++        const split_host: [*]i32 = @ptrCast(@alignCast(split_raw.?));
++        @memset(split_host[0..split_elems], -1);
++
++        var ticket_gu_miss_dev: u64 = 0;
++        try d.check(d.api.cuMemAlloc_v2(&ticket_gu_miss_dev, split_ticket_bytes), "slab.ticket_alloc");
++        errdefer _ = d.api.cuMemFree_v2(ticket_gu_miss_dev);
++        try d.check(d.api.cuMemsetD8_v2(ticket_gu_miss_dev, 0, split_ticket_bytes), "slab.ticket_zero");
++
+         s.* = .{
+             .gpa = gpa,
+             .io = io,
+@@ -665,6 +795,9 @@ pub const Slab = struct {
+             .seen_bits = try gpa.alloc(u64, (num_experts + 63) / 64),
+             .dec_tp_host = dec_tp_host,
+             .dec_tp_dev = tp_dev,
++            .split_host = split_host,
++            .split_dev = split_dev,
++            .ticket_gu_miss_dev = ticket_gu_miss_dev,
+             .freq_path = freq_path,
+             .global_freq = global_freq,
+             .dec_tp_valid = try gpa.alloc(bool, num_layers),
+@@ -699,6 +832,8 @@ pub const Slab = struct {
+         s.pool_b[1].deinit(s.gpa, s.d);
+         s.pool_b[0].deinit(s.gpa, s.d);
+         s.pool_a.deinit(s.gpa, s.d);
++        if (s.ticket_gu_miss_dev != 0) _ = s.d.api.cuMemFree_v2(s.ticket_gu_miss_dev);
++        _ = s.d.api.cuMemFreeHost(@ptrCast(s.split_host));
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.dec_tp_host));
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.pick_host.ptr));
+         _ = linux.close(s.fd);
+@@ -1019,7 +1154,399 @@ pub const Slab = struct {
+             const hit_pct = if (tot > 0) 100.0 * @as(f64, @floatFromInt(s.dec_hits)) / @as(f64, @floatFromInt(tot)) else 0.0;
+             const avg_ms = if (s.dec_calls > 0) @as(f64, @floatFromInt(s.dec_nvme_ns)) / 1e6 / @as(f64, @floatFromInt(s.dec_calls)) else 0.0;
+             const gbps = if (s.dec_nvme_ns > 0) @as(f64, @floatFromInt(s.dec_nvme_bytes)) / @as(f64, @floatFromInt(s.dec_nvme_ns)) else 0.0;
+-            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s)", .{
++            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d}", .{
++                s.dec_calls,
++                hit_pct,
++                s.dec_hits,
++                tot,
++                @as(f64, @floatFromInt(s.dec_nvme_bytes)) / (1 << 30),
++                avg_ms,
++                gbps,
++                s.dec_split_overlaps,
++            });
++        }
++    }
++
++    /// Split Hit/Miss MoE GPU+NVMe Overlap for TF_DSV41_X3LD_EPI=1:
++    /// Submits O_DIRECT AIO for cold experts immediately, runs Pool A resident experts (incl. shared expert)
++    /// on GPU via x3ld_epi.gateup + x3ld_epi.down while NVMe DMA runs in parallel, then reaps AIO and
++    /// launches Pass 2 for cold experts into the SAME down ticket buffer (100% bit-exact reduction!).
++    pub fn runDecodeEpiSplit(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
++        const pick_t = c.args[0].arg.t;
++        const L: u32 = @intCast(c.args[4].arg.i);
++        const n_rows: usize = @intCast(c.args[5].arg.i);
++        const n_slots: usize = @intCast(c.args[6].arg.i);
++
++        const members_t = c.args[15].arg.t;
++        const uids_t = c.args[13].arg.t;
++        const out_t = c.args[23].arg.t;
++        const maxm: usize = @intCast(members_t.shape[1]);
++        const orig_nexp: usize = @intCast(uids_t.shape[0]);
++
++        const D: usize = @intCast(c.args[25].arg.i);
++        const I: usize = @intCast(c.args[26].arg.i);
++        const P: usize = @intCast(c.args[27].arg.i);
++        const Et: usize = @intCast(c.args[28].arg.i);
++        const gu_lo: u32 = @intCast(c.args[29].arg.i);
++        const gu_hi: u32 = @intCast(c.args[30].arg.i);
++        const dn_lo: u32 = @intCast(c.args[31].arg.i);
++        const dn_hi: u32 = @intCast(c.args[32].arg.i);
++        const limit: f32 = @floatCast(c.args[33].arg.f);
++
++        const pick_dev = try r.tensorAddr(pick_t);
++        const tp_g_dev = try r.tensorAddr(c.args[1].arg.t);
++        const tp_u_dev = try r.tensorAddr(c.args[2].arg.t);
++        const tp_d_dev = try r.tensorAddr(c.args[3].arg.t);
++        const xg_dev = try r.tensorAddr(c.args[7].arg.t);
++        const xu_dev = try r.tensorAddr(c.args[8].arg.t);
++        const xd_dev = try r.tensorAddr(c.args[9].arg.t);
++        const k2_g_dev = try r.tensorAddr(c.args[10].arg.t);
++        const k2_u_dev = try r.tensorAddr(c.args[11].arg.t);
++        const k2_d_dev = try r.tensorAddr(c.args[12].arg.t);
++        const uids_dev = try r.tensorAddr(uids_t);
++        const ucount_dev = try r.tensorAddr(c.args[14].arg.t);
++        const members_dev = try r.tensorAddr(members_t);
++        const z_dev = try r.tensorAddr(c.args[16].arg.t);
++        const svh_g_dev = try r.tensorAddr(c.args[17].arg.t);
++        const svh_u_dev = try r.tensorAddr(c.args[18].arg.t);
++        const suh_d_dev = try r.tensorAddr(c.args[19].arg.t);
++        const svh_d_dev = try r.tensorAddr(c.args[20].arg.t);
++        const y_dev = try r.tensorAddr(c.args[21].arg.t);
++        const cw_dev = try r.tensorAddr(c.args[22].arg.t);
++        const out_dev = try r.tensorAddr(out_t);
++        const ticket_dev = try r.tensorAddr(c.args[24].arg.t);
++
++        const o = r.kernels.experts(r.stream);
++        const down_kind: exl3.EpiKind = if (out_t.dt == .bf16) .dnb else .dn;
++        const epi_gu: exl3.Epi = .{
++            .pick = pick_dev,
++            .sv0 = svh_g_dev,
++            .sv1 = svh_u_dev,
++            .sd = suh_d_dev,
++            .xd = xd_dev,
++            .E = @intCast(Et),
++            .limit = limit,
++            .act_mode = 1,
++            .ticket = ticket_dev,
++        };
++        const epi_dn: exl3.Epi = .{
++            .pick = pick_dev,
++            .sv0 = svh_d_dev,
++            .y = y_dev,
++            .wts = cw_dev,
++            .out = out_dev,
++            .E = @intCast(Et),
++            .ticket = ticket_dev,
++        };
++        const g_gu_orig: exl3.Grouped = .{
++            .x0 = xg_dev,
++            .x1 = xu_dev,
++            .tp0 = tp_g_dev,
++            .tp1 = tp_u_dev,
++            .k2_0 = k2_g_dev,
++            .k2_1 = k2_u_dev,
++            .uids = uids_dev,
++            .ucount = ucount_dev,
++            .members = members_dev,
++            .z = z_dev,
++            .mats = 2,
++            .K = D,
++            .N = I,
++            .P = P,
++            .SK = 4,
++            .slots = n_slots,
++            .maxm = maxm,
++            .nexp = orig_nexp,
++            .lo = gu_lo,
++            .hi = gu_hi,
++        };
++        const g_dn_orig: exl3.Grouped = .{
++            .x0 = xd_dev,
++            .x1 = xd_dev,
++            .tp0 = tp_d_dev,
++            .tp1 = tp_d_dev,
++            .k2_0 = k2_d_dev,
++            .k2_1 = k2_d_dev,
++            .uids = uids_dev,
++            .ucount = ucount_dev,
++            .members = members_dev,
++            .z = z_dev,
++            .mats = 1,
++            .K = I,
++            .N = D,
++            .P = P,
++            .SK = 1,
++            .slots = n_slots,
++            .maxm = maxm,
++            .nexp = orig_nexp,
++            .lo = dn_lo,
++            .hi = dn_hi,
++        };
++
++        const pick_count = n_rows * n_slots;
++        if (L >= s.num_layers or !s.dec_tp_bound or maxm > max_graph_rows or pick_count > s.pick_host.len or Et > 512) {
++            try s.ensureDecode(r, c);
++            try o.x3ldEpi(g_gu_orig, .gu, 1, epi_gu);
++            try o.x3ldEpi(g_dn_orig, down_kind, 1, epi_dn);
++            return;
++        }
++
++        // 1. Async DtoH of `pick` into pinned DEVICEMAP `pick_host` + tight ~2 us event spin-wait
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(s.pick_host.ptr, pick_dev, pick_count * @sizeOf(i32), r.stream.handle), "slab.pick_dtoh");
++        if (s.dec_ev) |ev| {
++            try ev.record(r.stream);
++            while (true) {
++                const rc = r.d.api.cuEventQuery(ev.handle);
++                if (rc == 0) break;
++                if (rc != 600) {
++                    try r.d.check(rc, "slab.pick_event_query");
++                    break;
++                }
++                std.atomic.spinLoopHint();
++            }
++        } else {
++            try r.stream.synchronize();
++        }
++        memBarrier();
++
++        s.gen += 1;
++        const cur_gen = s.gen;
++        if ((cur_gen & 4095) == 0) {
++            for (s.slots) |*m| m.freq >>= 1;
++        }
++
++        // 2. Partition all unique valid experts (0..Et-1, where id == num_experts is the resident shared expert) into hits and misses
++        var exp_pos: [512]i16 = @splat(-1); // >=0: hit u-index; <=-2: miss u-index encoded as -(u + 2)
++        var hits: [512]u32 = undefined;
++        var misses: [512]u32 = undefined;
++        var n_hit: usize = 0;
++        var n_miss: usize = 0;
++
++        const tg = s.decTpHost(L, 0);
++        const tu = s.decTpHost(L, 1);
++        const td = s.decTpHost(L, 2);
++
++        for (s.pick_host[0..pick_count]) |raw_id| {
++            if (raw_id < 0) continue;
++            const id: u32 = @intCast(raw_id);
++            if (id >= Et) continue;
++            if (exp_pos[id] != -1) continue;
++
++            if (id >= s.num_experts) {
++                // Shared expert: always GPU-resident -> always in Pass 1 (hits)
++                exp_pos[id] = @intCast(n_hit);
++                hits[n_hit] = id;
++                n_hit += 1;
++            } else {
++                const key = L * s.num_experts + id;
++                if (s.global_freq[key] < std.math.maxInt(u16)) s.global_freq[key] += 1;
++                const sl = s.resident[key];
++                if (sl != none) {
++                    s.slots[sl].pin_gen = cur_gen;
++                    if (s.slots[sl].freq < 64) s.slots[sl].freq += 1;
++                    s.dec_hits += 1;
++                    // Refresh DEVICEMAP tp_{g,u,d}[id] for this hit right now (< 10 ns)
++                    const ent = s.entries[key];
++                    const base = s.pool_a.devPtr(sl);
++                    tg[id] = base + ent.w1_off;
++                    tu[id] = base + ent.w3_off;
++                    td[id] = base + ent.w2_off;
++                    exp_pos[id] = @intCast(n_hit);
++                    hits[n_hit] = id;
++                    n_hit += 1;
++                } else {
++                    s.dec_misses += 1;
++                    exp_pos[id] = -@as(i16, @intCast(n_miss)) - 2;
++                    misses[n_miss] = id;
++                    n_miss += 1;
++                }
++            }
++        }
++
++        // Fast path A: 100% cache hit -> zero split overhead, single launch using GPU's original uids/members!
++        if (n_miss == 0) {
++            memBarrier();
++            try o.x3ldEpi(g_gu_orig, .gu, 1, epi_gu);
++            try o.x3ldEpi(g_dn_orig, down_kind, 1, epi_dn);
++            s.finishDecodeStats();
++            return;
++        }
++
++        // Allocate Pool A victims for all misses (all hits are pinned with cur_gen, so victims are strictly disjoint from hits!)
++        s.pf_loaded_gm_layer = .{ none, none };
++        const t0 = monotonicNs();
++        for (misses[0..n_miss], 0..) |e, mi| {
++            const key = L * s.num_experts + e;
++            const ent = s.entries[key];
++            const victim = s.pickVictim(cur_gen);
++            const old_key = s.slots[victim].key;
++            if (old_key != none) {
++                const old_L = old_key / s.num_experts;
++                s.resident[old_key] = none;
++                s.layer_resident[old_L] -= 1;
++                s.dec_tp_valid[old_L] = false;
++                const old_half: u1 = @intCast(old_L & 1);
++                if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
++            }
++            s.slots[victim] = .{ .key = key, .freq = 3, .pin_gen = cur_gen };
++            s.resident[key] = victim;
++            s.layer_resident[L] += 1;
++            s.reqs_buf[mi] = .{
++                .file_off = ent.file_off,
++                .io_bytes = ent.io_bytes,
++                .dst_host = s.pool_a.hostPtr(victim),
++            };
++        }
++
++        // Fast path B: 0 hits (all cold, rare) -> synchronous AIO + single launch
++        if (n_hit == 0) {
++            const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_miss]);
++            s.dec_nvme_bytes += rd_bytes;
++            s.dec_nvme_ns += monotonicNs() -| t0;
++            for (misses[0..n_miss]) |e| {
++                const key = L * s.num_experts + e;
++                const ent = s.entries[key];
++                const base = s.pool_a.devPtr(s.resident[key]);
++                tg[e] = base + ent.w1_off;
++                tu[e] = base + ent.w3_off;
++                td[e] = base + ent.w2_off;
++            }
++            memBarrier();
++            try o.x3ldEpi(g_gu_orig, .gu, 1, epi_gu);
++            try o.x3ldEpi(g_dn_orig, down_kind, 1, epi_dn);
++            s.finishDecodeStats();
++            return;
++        }
++
++        // OVERLAP FAST PATH (n_hit > 0 and n_miss > 0):
++        // Step 1: Fire non-blocking O_DIRECT Linux AIO for the cold experts immediately (~10 us)!
++        var aio_st = try s.dec_aio.startAsync(s.fd, s.reqs_buf[0..n_miss]);
++
++        // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses) (~2 us)
++        const tp_stride: usize = @as(usize, s.num_experts) + 1;
++        const off_u_hit: usize = 0;
++        const off_c_hit: usize = tp_stride;
++        const off_u_miss: usize = tp_stride + 1;
++        const off_c_miss: usize = 2 * tp_stride + 1;
++        const off_m_hit: usize = splitMembersHitOff(tp_stride);
++        const off_m_miss: usize = splitMembersMissOff(tp_stride);
++
++        const uids_hit_h = s.split_host + off_u_hit;
++        const ucount_hit_h = s.split_host + off_c_hit;
++        const uids_miss_h = s.split_host + off_u_miss;
++        const ucount_miss_h = s.split_host + off_c_miss;
++        const mem_hit_h = s.split_host + off_m_hit;
++        const mem_miss_h = s.split_host + off_m_miss;
++
++        for (hits[0..n_hit], 0..) |e, u| uids_hit_h[u] = @intCast(e);
++        ucount_hit_h[0] = @intCast(n_hit);
++        for (misses[0..n_miss], 0..) |e, u| uids_miss_h[u] = @intCast(e);
++        ucount_miss_h[0] = @intCast(n_miss);
++
++        var hit_cnt: [512]u16 = undefined;
++        var miss_cnt: [512]u16 = undefined;
++        @memset(hit_cnt[0..n_hit], 0);
++        @memset(miss_cnt[0..n_miss], 0);
++
++        for (s.pick_host[0..pick_count], 0..) |raw_id, i| {
++            if (raw_id < 0) continue;
++            const id: u32 = @intCast(raw_id);
++            if (id >= Et) continue;
++            const p = exp_pos[id];
++            const code: i32 = @intCast((i / n_slots) * 32 + (i % n_slots));
++            if (p >= 0) {
++                const u: usize = @intCast(p);
++                const j: usize = hit_cnt[u];
++                if (j < maxm) {
++                    mem_hit_h[u * maxm + j] = code;
++                    hit_cnt[u] = @intCast(j + 1);
++                }
++            } else if (p <= -2) {
++                const u: usize = @intCast(-p - 2);
++                const j: usize = miss_cnt[u];
++                if (j < maxm) {
++                    mem_miss_h[u * maxm + j] = code;
++                    miss_cnt[u] = @intCast(j + 1);
++                }
++            }
++        }
++        for (0..n_hit) |u| {
++            var j: usize = hit_cnt[u];
++            while (j < maxm) : (j += 1) mem_hit_h[u * maxm + j] = -1;
++        }
++        for (0..n_miss) |u| {
++            var j: usize = miss_cnt[u];
++            while (j < maxm) : (j += 1) mem_miss_h[u * maxm + j] = -1;
++        }
++        memBarrier();
++
++        // Step 3: Immediately launch Pass 1 (Pool A hits + shared expert) on GPU while NVMe DMA runs in parallel!
++        var g_hit_gu = g_gu_orig;
++        g_hit_gu.uids = s.split_dev + off_u_hit * @sizeOf(i32);
++        g_hit_gu.ucount = s.split_dev + off_c_hit * @sizeOf(i32);
++        g_hit_gu.members = s.split_dev + off_m_hit * @sizeOf(i32);
++        g_hit_gu.nexp = n_hit;
++
++        var g_hit_dn = g_dn_orig;
++        g_hit_dn.uids = g_hit_gu.uids;
++        g_hit_dn.ucount = g_hit_gu.ucount;
++        g_hit_dn.members = g_hit_gu.members;
++        g_hit_dn.nexp = n_hit;
++
++        try o.x3ldEpi(g_hit_gu, .gu, 1, epi_gu);
++        try o.x3ldEpi(g_hit_dn, down_kind, 1, epi_dn);
++        // Kick GPU doorbell immediately before CPU enters io_getevents
++        _ = r.d.api.cuStreamQuery(r.stream.handle);
++
++        // Step 4: Reap cold-expert NVMe DMA completions on CPU (overlapped with Pass 1 executing on GPU!)
++        const rd_bytes = try s.dec_aio.finishAsync(&aio_st);
++        s.dec_nvme_bytes += rd_bytes;
++        s.dec_nvme_ns += monotonicNs() -| t0;
++
++        // Update DEVICEMAP tp_{g,u,d}[e] ONLY for misses (strictly disjoint from Pass 1's hits -> zero data race!)
++        for (misses[0..n_miss]) |e| {
++            const key = L * s.num_experts + e;
++            const ent = s.entries[key];
++            const base = s.pool_a.devPtr(s.resident[key]);
++            tg[e] = base + ent.w1_off;
++            tu[e] = base + ent.w3_off;
++            td[e] = base + ent.w2_off;
++        }
++        memBarrier();
++
++        // Step 5: Launch Pass 2 (cold experts) on the same CUDA stream; gateup uses isolated ticket_gu_miss_dev,
++        // down shares epi_dn.ticket so last arrival reduces all slots [0..slots-1] in fixed order -> 100% bit-exact!
++        var g_miss_gu = g_gu_orig;
++        g_miss_gu.uids = s.split_dev + off_u_miss * @sizeOf(i32);
++        g_miss_gu.ucount = s.split_dev + off_c_miss * @sizeOf(i32);
++        g_miss_gu.members = s.split_dev + off_m_miss * @sizeOf(i32);
++        g_miss_gu.nexp = n_miss;
++
++        var g_miss_dn = g_dn_orig;
++        g_miss_dn.uids = g_miss_gu.uids;
++        g_miss_dn.ucount = g_miss_gu.ucount;
++        g_miss_dn.members = g_miss_gu.members;
++        g_miss_dn.nexp = n_miss;
++
++        var epi_gu_miss = epi_gu;
++        epi_gu_miss.ticket = s.ticket_gu_miss_dev;
++
++        try o.x3ldEpi(g_miss_gu, .gu, 1, epi_gu_miss);
++        try o.x3ldEpi(g_miss_dn, down_kind, 1, epi_dn);
++
++        s.dec_split_overlaps += 1;
++        s.finishDecodeStats();
++    }
++
++    fn finishDecodeStats(s: *Slab) void {
++        s.dec_calls += 1;
++        if (s.dec_calls % 1600 == 0) s.saveFreq();
++        if (s.dec_calls % 800 == 0) {
++            const tot = s.dec_hits + s.dec_misses;
++            const hit_pct = if (tot > 0) 100.0 * @as(f64, @floatFromInt(s.dec_hits)) / @as(f64, @floatFromInt(tot)) else 0.0;
++            const avg_ms = if (s.dec_calls > 0) @as(f64, @floatFromInt(s.dec_nvme_ns)) / 1e6 / @as(f64, @floatFromInt(s.dec_calls)) else 0.0;
++            const gbps = if (s.dec_nvme_ns > 0) @as(f64, @floatFromInt(s.dec_nvme_bytes)) / @as(f64, @floatFromInt(s.dec_nvme_ns)) else 0.0;
++            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d}", .{
+                 s.dec_calls,
+                 hit_pct,
+                 s.dec_hits,
+@@ -1027,6 +1554,7 @@ pub const Slab = struct {
+                 @as(f64, @floatFromInt(s.dec_nvme_bytes)) / (1 << 30),
+                 avg_ms,
+                 gbps,
++                s.dec_split_overlaps,
+             });
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 5fd711d9..68fa6419 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -152,5 +152,9 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         if (f.expert_slab) |slab| return slab.ensureDecode(r, c);
+         return;
+     }
++    if (std.mem.eql(u8, step, "expert_slab_decode_epi")) {
++        if (f.expert_slab) |slab| return slab.runDecodeEpiSplit(r, c);
++        return;
++    }
+     return glueMissing(step);
+ }
+

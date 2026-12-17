@@ -1,0 +1,2442 @@
+diff --git a/zig/kernels/cuda/exl3_block/exl3_experts.cu.orig b/zig/kernels/cuda/exl3_block/exl3_experts.cu.orig
+deleted file mode 100644
+index ae659849..00000000
+--- a/zig/kernels/cuda/exl3_block/exl3_experts.cu.orig
++++ /dev/null
+@@ -1,308 +0,0 @@
+-// Copy of src/tensorfold/cuda/exl3/experts.cu (blob 8ce66ca83bce): sass_check.sh
+-
+-// EXL3 routed experts, a width per expert: fixed-order splits, slots and butterflies, no atomics, so bit-exact.
+-
+-#include <cuda_fp16.h>
+-#include <cuda_bf16.h>
+-#include <cstdint>  // what the cut torch includes provided: the fixed-width integers
+-
+-#include "experts_grouped.cuh"
+-
+-namespace tf_exl3_experts {
+-
+-constexpr float HAD_SCALE = 0.08838834764831845f;   // 1 / sqrt(128)
+-
+-// Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
+-constexpr int GROUP_THREADS = 1024;
+-constexpr int GROUP_PER_THREAD = 4;
+-
+-__global__ void __launch_bounds__(GROUP_THREADS) group_kernel(const int* __restrict__ pick, int* __restrict__ uids,
+-                                                              int* __restrict__ ucount, int* __restrict__ members,
+-                                                              int R, int slots, int E, int maxm) {
+-    extern __shared__ int sh_pick[];
+-    __shared__ int warp_tot[GROUP_THREADS / 32];
+-    const int n = R * slots;
+-    for (int i = threadIdx.x; i < n; i += GROUP_THREADS) sh_pick[i] = pick[i];
+-    __syncthreads();
+-    int cnt[GROUP_PER_THREAD];
+-    int used = 0;
+-#pragma unroll
+-    for (int q = 0; q < GROUP_PER_THREAD; ++q) {
+-        const int e = threadIdx.x * GROUP_PER_THREAD + q;
+-        int c = 0;
+-        if (e < E)
+-            for (int i = 0; i < n; ++i) c += sh_pick[i] == e;
+-        cnt[q] = c;
+-        used += c > 0;
+-    }
+-    // exclusive scan of `used` over threads
+-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+-    int inc = used;
+-#pragma unroll
+-    for (int o = 1; o < 32; o <<= 1) {
+-        int v = __shfl_up_sync(0xffffffffu, inc, o);
+-        if (lane >= o) inc += v;
+-    }
+-    if (lane == 31) warp_tot[warp] = inc;
+-    __syncthreads();
+-    if (warp == 0) {
+-        int v = warp_tot[lane];
+-        int s = v;
+-#pragma unroll
+-        for (int o = 1; o < 32; o <<= 1) {
+-            int x = __shfl_up_sync(0xffffffffu, s, o);
+-            if (lane >= o) s += x;
+-        }
+-        warp_tot[lane] = s - v;                                   // exclusive per warp
+-        if (lane == 31) ucount[0] = s;
+-    }
+-    __syncthreads();
+-    int place = warp_tot[warp] + inc - used;
+-#pragma unroll
+-    for (int q = 0; q < GROUP_PER_THREAD; ++q) {
+-        if (cnt[q] == 0) continue;
+-        const int e = threadIdx.x * GROUP_PER_THREAD + q;
+-        uids[place] = e;
+-        int j = 0;
+-        for (int i = 0; i < n && j < maxm; ++i)
+-            if (sh_pick[i] == e) members[place * maxm + j++] = (i / slots) * 32 + (i % slots);
+-        for (; j < maxm; ++j) members[place * maxm + j] = -1;
+-        ++place;
+-    }
+-}
+-
+-// Walsh-Hadamard of 128 values, 4 a lane, fixed butterfly order (strides 1, 2 in registers, 4..64 across lanes).
+-__device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
+-    float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+-    v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
+-#pragma unroll
+-    for (int m = 1; m < 32; m <<= 1) {
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            float o = __shfl_xor_sync(0xffffffffu, v[j], m);
+-            v[j] = (lane & m) ? o - v[j] : v[j] + o;
+-        }
+-    }
+-}
+-
+-template <typename T> __device__ __forceinline__ float to_f(T v);
+-template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+-template <> __device__ __forceinline__ float to_f<half>(half v) { return __half2float(v); }
+-
+-// Program (member row, 128-block of K, matrix): Xh = fp16((x * suh) @ H) for gate and up of every routed slot.
+-template <typename TIN>
+-__global__ void rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
+-                              const half* __restrict__ suh0, const half* __restrict__ suh1, half* __restrict__ out0,
+-                              half* __restrict__ out1, int K, int slots, int E) {
+-    const int p = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
+-    const int row = p / slots;
+-    const int e = pick[p];
+-    if (e < 0 || e >= E) return;
+-    const int lane = threadIdx.x;
+-    const half* suh = (mat ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
+-    const TIN* xr = x + (size_t)row * x_stride + blk * 128 + 4 * lane;
+-    float v[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xr[j]) * __half2float(suh[j]);
+-    fwht128(v, lane);
+-    half* o = (mat ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+-}
+-
+-__device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+-
+-// Program (row, 128-block of width): ordered splits, rotate, * svh, SwiGLU (0: bf16 roundings, 1: fp32), act -> Xd.
+-__global__ void gateup_epilogue_kernel(const float* __restrict__ Z, const int* __restrict__ pick,
+-                                       const half* __restrict__ svh_g, const half* __restrict__ svh_u,
+-                                       const half* __restrict__ suh_d, half* __restrict__ xd, int P, int N, int SK,
+-                                       int E, float limit, int act_mode) {
+-    const int p = blockIdx.x, blk = blockIdx.y;
+-    const int e = pick[p];
+-    if (e < 0 || e >= E) return;
+-    const int lane = threadIdx.x;
+-    const int n = blk * 128 + 4 * lane;
+-    float gv[4], uv[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        float sg = 0.f, su = 0.f;
+-        for (int s = 0; s < SK; ++s) {
+-            sg += Z[((size_t)(0 * SK + s) * P + p) * N + n + j];
+-            su += Z[((size_t)(1 * SK + s) * P + p) * N + n + j];
+-        }
+-        gv[j] = sg;
+-        uv[j] = su;
+-    }
+-    fwht128(gv, lane);
+-    fwht128(uv, lane);
+-    float v[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        float act;
+-        if (act_mode == 0) {
+-            float gg = fminf(bf16r(gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j])), limit);
+-            float uu = fminf(fmaxf(bf16r(uv[j] * HAD_SCALE * __half2float(svh_u[(size_t)e * N + n + j])), -limit),
+-                             limit);
+-            act = bf16r(bf16r(gg / (1.f + expf(-gg))) * uu);
+-        } else {
+-            float gg = fminf(gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j]), limit);
+-            float uu = fminf(fmaxf(uv[j] * HAD_SCALE * __half2float(svh_u[(size_t)e * N + n + j]), -limit), limit);
+-            act = gg / (1.f + expf(-gg)) * uu;
+-        }
+-        v[j] = act * __half2float(suh_d[(size_t)e * N + n + j]);
+-    }
+-    fwht128(v, lane);
+-    half* o = xd + (size_t)p * N + n;
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+-}
+-
+-// Program (member row, 128-block of the model width): Y = (splits summed in order) @ H * svh_d, fp32.
+-__global__ void down_epilogue_kernel(const float* __restrict__ Z, const int* __restrict__ pick,
+-                                     const half* __restrict__ svh_d, float* __restrict__ y, int P, int D, int SK,
+-                                     int E) {
+-    const int p = blockIdx.x, blk = blockIdx.y;
+-    const int e = pick[p];
+-    if (e < 0 || e >= E) return;
+-    const int lane = threadIdx.x;
+-    const int n = blk * 128 + 4 * lane;
+-    float v[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        float s = 0.f;
+-        for (int k = 0; k < SK; ++k) s += Z[((size_t)k * P + p) * D + n + j];
+-        v[j] = s;
+-    }
+-    fwht128(v, lane);
+-    float* o = y + (size_t)p * D + n;
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+-}
+-
+-// out[r][d] = sum over slots in order of wts[r][k] * y[r * slots + k][d] (fp32, fma chain from 0).
+-__global__ void combine_kernel(const float* __restrict__ y, const float* __restrict__ wts, float* __restrict__ out,
+-                               int D, int slots) {
+-    const int r = blockIdx.x;
+-    const int d = blockIdx.y * blockDim.x + threadIdx.x;
+-    if (d >= D) return;
+-    float acc = 0.f;
+-    for (int k = 0; k < slots; ++k) acc = fmaf(wts[r * slots + k], y[((size_t)r * slots + k) * D + d], acc);
+-    out[(size_t)r * D + d] = acc;
+-}
+-
+-// out[r][d] (bf16) = RNE(combine_kernel's chain + sy[r][d]): combine_kernel and add_bf16_kernel in one pass
+-__global__ void combine_add_kernel(const float* __restrict__ y, const float* __restrict__ wts,
+-                                   const float* __restrict__ sy, __nv_bfloat16* __restrict__ out, int D, int slots) {
+-    const int r = blockIdx.x;
+-    const int d = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+-    if (d >= D) return;
+-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+-    for (int k = 0; k < slots; ++k) {
+-        const float w = wts[r * slots + k];
+-        const float4 v = *reinterpret_cast<const float4*>(y + ((size_t)r * slots + k) * D + d);
+-        a0 = fmaf(w, v.x, a0);
+-        a1 = fmaf(w, v.y, a1);
+-        a2 = fmaf(w, v.z, a2);
+-        a3 = fmaf(w, v.w, a3);
+-    }
+-    const float4 s = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d);
+-    __nv_bfloat162* o = reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * D + d);
+-    o[0] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a0, s.x)), __float2bfloat16_rn(__fadd_rn(a1, s.y)));
+-    o[1] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a2, s.z)), __float2bfloat16_rn(__fadd_rn(a3, s.w)));
+-}
+-
+-// down_epilogue_kernel then combine_kernel in one launch, the same arithmetic in the same order (the same bits).
+-__device__ __forceinline__ void store_out(float* o, float v) { *o = v; }
+-__device__ __forceinline__ void store_out(__nv_bfloat16* o, float v) { *o = __float2bfloat16_rn(v); }
+-
+-// OutT bf16: the fp32 sum rounded to nearest even as it is stored (same bits as fp32 out then to bfloat16)
+-template <typename OutT>
+-__global__ void down_combine_kernel(const float* __restrict__ Z, const int* __restrict__ pick,
+-                                    const half* __restrict__ svh_d, float* __restrict__ y,
+-                                    const float* __restrict__ wts, OutT* __restrict__ out, int P, int D, int SK,
+-                                    int E, int slots) {
+-    __shared__ float4 part[32][32];                 // [slot][lane]: the slot's 4 outputs of the lane
+-    const int r = blockIdx.x, blk = blockIdx.y;
+-    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-    const int n = blk * 128 + 4 * lane;
+-    const int p = r * slots + k;
+-    const int e = pick[p];
+-    float o[4];
+-    if (e >= 0 && e < E) {
+-        float v[4];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            float s = 0.f;
+-            for (int q = 0; q < SK; ++q) s += Z[((size_t)q * P + p) * D + n + j];
+-            v[j] = s;
+-        }
+-        fwht128(v, lane);
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+-            y[(size_t)p * D + n + j] = o[j];
+-        }
+-    } else {
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) o[j] = y[(size_t)p * D + n + j];
+-    }
+-    part[k][lane] = make_float4(o[0], o[1], o[2], o[3]);
+-    __syncthreads();
+-    if (k != 0) return;
+-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+-    for (int q = 0; q < slots; ++q) {
+-        const float w = wts[r * slots + q];
+-        const float4 u = part[q][lane];
+-        acc[0] = fmaf(w, u.x, acc[0]);
+-        acc[1] = fmaf(w, u.y, acc[1]);
+-        acc[2] = fmaf(w, u.z, acc[2]);
+-        acc[3] = fmaf(w, u.w, acc[3]);
+-    }
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) store_out(out + (size_t)r * D + n + j, acc[j]);
+-}
+-
+-}  // namespace tf_exl3_experts
+-
+-// upstream grouped_kernel at mul1 for every (nt, warps, pf) x TF_RANGES, and dequant_kernel<2, K2> (tests)
+-#define TF_EXL3X_INST(NT, W, PF, LO, HI) template __global__ void tf_exl3x::grouped_kernel<2, NT, W, PF, LO, HI>( \
+-    const half* __restrict__, const half* __restrict__, const int64_t* __restrict__, const int64_t* __restrict__, \
+-    const int* __restrict__, const int* __restrict__, const int* __restrict__, const int* __restrict__, \
+-    const int* __restrict__, float* __restrict__, int, int, int, int, int, int);
+-TF_EXL3X_INST(8, 4, 1, 8, 8)
+-TF_EXL3X_INST(8, 4, 1, 2, 10)
+-TF_EXL3X_INST(8, 4, 1, 2, 16)
+-TF_EXL3X_INST(8, 4, 2, 8, 8)
+-TF_EXL3X_INST(8, 4, 2, 2, 10)
+-TF_EXL3X_INST(8, 4, 2, 2, 16)
+-TF_EXL3X_INST(4, 4, 2, 8, 8)
+-TF_EXL3X_INST(4, 4, 2, 2, 10)
+-TF_EXL3X_INST(4, 4, 2, 2, 16)
+-template __global__ void tf_exl3x::dequant_kernel<2, 2>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 3>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 4>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 5>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 6>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 7>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 8>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 9>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 10>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 11>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 12>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 13>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 14>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 15>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-template __global__ void tf_exl3x::dequant_kernel<2, 16>(const uint32_t* __restrict__, half* __restrict__, int, int);
+-// down_combine_kernel at both outputs the binding takes (fp32, bf16: TF_DSV41_MOE_BF16)
+-template __global__ void tf_exl3_experts::down_combine_kernel<float>(const float* __restrict__, \
+-    const int* __restrict__, const half* __restrict__, float* __restrict__, const float* __restrict__, \
+-    float* __restrict__, int, int, int, int, int);
+-template __global__ void tf_exl3_experts::down_combine_kernel<__nv_bfloat16>(const float* __restrict__, \
+-    const int* __restrict__, const half* __restrict__, float* __restrict__, const float* __restrict__, \
+-    __nv_bfloat16* __restrict__, int, int, int, int, int);
+-// rot_in_kernel for both inputs the binding takes
+-template __global__ void tf_exl3_experts::rot_in_kernel<__nv_bfloat16>(const __nv_bfloat16* __restrict__, int, \
+-    const int* __restrict__, const half* __restrict__, const half* __restrict__, half* __restrict__, \
+-    half* __restrict__, int, int, int);
+-template __global__ void tf_exl3_experts::rot_in_kernel<half>(const half* __restrict__, int, const int* __restrict__, \
+-    const half* __restrict__, const half* __restrict__, half* __restrict__, half* __restrict__, int, int, int);
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 643682a1..7aa7ec75 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -210,7 +210,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+ /// TF_DSV41_DRAFT_PLAIN_STREAMS' largest value: the most slots a server runs (TF_DSV41_SLOTS).
+ pub const max_plain_streams = 16;
+ 
+-/// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, rows cap).
++/// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT/_FAIR/_HOST_MS/_OVERHEAD_MS, rows cap).
+ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings {
+     var s: depth.Settings = .{};
+     s.code_accept = try @import("sys").environment.value(bool, "TF_DSV41_CODE_ACCEPT", get("TF_DSV41_CODE_ACCEPT"), s.code_accept);
+@@ -224,6 +224,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.joint = try @import("sys").environment.value(u2, "TF_DSV41_DEPTH_JOINT", get("TF_DSV41_DEPTH_JOINT"), s.joint);
+     s.fair = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_FAIR", get("TF_DSV41_DEPTH_FAIR"), joint.fair);
+     s.host_ms = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_HOST_MS", get("TF_DSV41_DEPTH_HOST_MS"), joint.host_ms);
++    s.overhead_ms = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_OVERHEAD_MS", get("TF_DSV41_DEPTH_OVERHEAD_MS"), 0.0);
+     if (try @import("sys").environment.value(?u64, "TF_DSV41_GRAPH_ROWS_MAX", get("TF_DSV41_GRAPH_ROWS_MAX"), null)) |v|
+         s.max_rows = @max(1, @min(v, costs_mod.max_rows));
+     s.plain_streams = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_PLAIN_STREAMS", get("TF_DSV41_DRAFT_PLAIN_STREAMS"), s.plain_streams);
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index 5f5eb2a5..764ccf44 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -178,6 +178,18 @@ test "a block past 5 raises the cost depth's default cap to it; a set depth or t
+     Env.pairs = &.{};
+ }
+ 
++test "the round overhead is off unless set and rejects out-of-range values" {
++    Env.pairs = &.{};
++    try std.testing.expectEqual(@as(f64, 0.0), (try calib_env.depthSettings(&Env.get)).overhead_ms);
++    Env.pairs = &.{.{ "TF_DSV41_DEPTH_OVERHEAD_MS", "8" }};
++    try std.testing.expectEqual(@as(f64, 8.0), (try calib_env.depthSettings(&Env.get)).overhead_ms);
++    Env.pairs = &.{.{ "TF_DSV41_DEPTH_OVERHEAD_MS", "-1" }};
++    try std.testing.expectError(error.DepthKnob, calib_env.depthSettings(&Env.get));
++    Env.pairs = &.{.{ "TF_DSV41_DEPTH_OVERHEAD_MS", "101" }};
++    try std.testing.expectError(error.DepthKnob, calib_env.depthSettings(&Env.get));
++    Env.pairs = &.{};
++}
++
+ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is read back by zig only" {
+     var tmp = std.testing.tmpDir(.{});
+     defer tmp.cleanup();
+diff --git a/zig/src/families/deepseek_v41/draft/copy_policy.zig b/zig/src/families/deepseek_v41/draft/copy_policy.zig
+new file mode 100644
+index 00000000..f8d0a7d7
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/copy_policy.zig
+@@ -0,0 +1,104 @@
++//! Opt-in suffix-copy suppression beside a loaded DSpark head; target verification is unchanged.
++const std = @import("std");
++const lanes = @import("lanes");
++const lookup_mod = @import("lookup.zig");
++
++pub const Settings = struct {
++    no_copies: bool = false,
++
++    pub fn fromEnv(get: *const fn ([*:0]const u8) ?[]const u8) !Settings {
++        const raw = get("TF_DSV41_NO_COPIES") orelse return .{};
++        const value = std.mem.trim(u8, raw, " \t\r\n");
++        for ([_][]const u8{ "1", "true", "on" }) |v| {
++            if (std.ascii.eqlIgnoreCase(value, v)) return .{ .no_copies = true };
++        }
++        for ([_][]const u8{ "", "0", "false", "off" }) |v| {
++            if (std.ascii.eqlIgnoreCase(value, v)) return .{};
++        }
++        return error.BadNoCopies;
++    }
++
++    pub fn suppressed(s: Settings, head_loaded: bool) bool {
++        return s.no_copies and head_loaded;
++    }
++
++    /// Close the core's existing copy gate without shrinking verified head or shared-forward capacity.
++    pub fn apply(s: Settings, head_loaded: bool, model: *lanes.Model) void {
++        if (s.suppressed(head_loaded)) model.copy_drafts = false;
++    }
++
++    /// Avoid retaining and indexing history for a proposer the core will never ask.
++    pub fn lookup(s: Settings, head_loaded: bool, settings: lookup_mod.Settings) lookup_mod.Settings {
++        var out = settings;
++        if (s.suppressed(head_loaded)) out.lookup = false;
++        return out;
++    }
++};
++
++test "copy suppression is explicit, defaults off, and rejects invalid switches" {
++    const Env = struct {
++        var raw: ?[]const u8 = null;
++        fn get(_: [*:0]const u8) ?[]const u8 {
++            return raw;
++        }
++    };
++    try std.testing.expect(!(try Settings.fromEnv(&Env.get)).no_copies);
++    for ([_][]const u8{ "1", " TRUE ", "on" }) |v| {
++        Env.raw = v;
++        try std.testing.expect((try Settings.fromEnv(&Env.get)).no_copies);
++    }
++    for ([_][]const u8{ "", "0", "false", "OFF" }) |v| {
++        Env.raw = v;
++        try std.testing.expect(!(try Settings.fromEnv(&Env.get)).no_copies);
++    }
++    Env.raw = "maybe";
++    try std.testing.expectError(error.BadNoCopies, Settings.fromEnv(&Env.get));
++}
++
++test "copy suppression preserves head widths and leaves copies available without a loaded head" {
++    for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |loaded| {
++        const s: Settings = .{ .no_copies = on };
++        var model: lanes.Model = .{ .exact_width = 16, .drafts = 5, .mtp = true, .speculate = true };
++        s.apply(loaded, &model);
++        var cfg = try lanes.Config.init(std.testing.allocator, model, 16, 15);
++        defer cfg.deinit(std.testing.allocator);
++        try std.testing.expectEqual(@as(u32, if (on and loaded) 0 else 15), cfg.max_copy);
++        try std.testing.expectEqual(@as(u32, 5), cfg.most_drafts);
++        try std.testing.expectEqual(@as(u32, 16), cfg.family_width);
++        try std.testing.expectEqual(!(on and loaded), s.lookup(loaded, .{}).lookup);
++        try std.testing.expect(!s.lookup(loaded, .{ .lookup = false }).lookup);
++    };
++}
++
++test "copy suppression closes the real proposal gate for both proposers and avoids priced history storage" {
++    const a = std.testing.allocator;
++    const span = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 };
++    const prompt = span ++ span;
++    var verify: [16]f64 = @splat(20);
++    const costs: @import("costs.zig").Costs = .{ .verify = &verify, .draft = 5 };
++    for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |loaded| {
++        const settings: Settings = .{ .no_copies = on };
++        var model: lanes.Model = .{ .exact_width = 16, .mtp = true, .speculate = true, .drafts = 5 };
++        settings.apply(loaded, &model);
++        var cfg = try lanes.Config.init(a, model, 16, 15);
++        defer cfg.deinit(a);
++        const planner = lookup_mod.Planner.init(settings.lookup(loaded, .{ .plan = true }), &costs, loaded);
++        var priced = try lookup_mod.Proposer.init(&planner, a, &prompt, &.{});
++        defer priced.deinit();
++        try std.testing.expectEqual(@as(usize, if (on and loaded) 0 else prompt.len), priced.req.index.tokens.items.len);
++        var suffix = try lanes.SuffixLookup.init(a, .{ .min_match = 4 });
++        defer suffix.deinit();
++        var target: lanes.fake.Fake = .{ .gpa = a };
++        defer target.deinit();
++        var clock: lanes.fake.FixedClock = .{};
++        var engine = lanes.Engine.init(a, &cfg, target.backend(), clock.clock());
++        defer engine.deinit();
++        engine.alone = true;
++        for ([_]lanes.proposer.Proposer{ priced.proposer(), suffix.proposer() }) |proposer| {
++            var stream = try lanes.Stream.init(a, .{ .id = "copy", .prompt = &prompt, .max_new = 32, .proposer = proposer });
++            defer stream.deinit(a);
++            const copied = try lanes.windows.copyProposal(&engine, &stream);
++            try std.testing.expectEqual(!(on and loaded), copied.tokens.len > 0);
++        }
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31e4277d..7e32585d 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -28,6 +28,7 @@ pub const Settings = struct {
+     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
+     forespark: bool = false, // TF_DSV41_FORESPARK: bucket-aware work-conserving fractional joint allocator
+     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
++    overhead_ms: f64 = 0.0, // TF_DSV41_DEPTH_OVERHEAD_MS: a round unmodelled ms in its rate
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -175,7 +176,12 @@ pub const Depth = struct {
+             const s = st.rounds.sums();
+             return s.tokens / s.ms;
+         }
+-        return 2.0 / (d.costs.windowMs(2) + d.costs.draft);
++        return 2.0 / d.overhead(d.costs.windowMs(2) + d.costs.draft);
++    }
++
++    /// `ms` with the fixed round overhead added (off: `ms` itself, the same bits).
++    fn overhead(d: *const Depth, ms: f64) f64 {
++        return if (d.set.overhead_ms > 0.0) ms + d.set.overhead_ms else ms;
+     }
+ 
+     fn least(d: *const Depth, alone: bool, first: ?u32) usize {
+@@ -218,8 +224,8 @@ pub const Depth = struct {
+ 
+     /// Modelled ms of a round: its window of `rows` total rows, each further window's overhead, the pass.
+     pub fn roundMs(d: *const Depth, rows: u64, windows: u64, drafted: bool) f64 {
+-        return d.costs.rowsMs(@intCast(rows)) + d.costs.slot * @as(f64, @floatFromInt(windows -| 1)) +
+-            (if (drafted) d.costs.draft else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0);
++        return d.overhead(d.costs.rowsMs(@intCast(rows)) + d.costs.slot * @as(f64, @floatFromInt(windows -| 1)) +
++            (if (drafted) d.costs.draft else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0));
+     }
+ 
+     /// The open round's commits -> one (tokens, modelled ms) of the aggregate rate by its windows.
+@@ -426,7 +432,7 @@ pub const Depth = struct {
+         }
+         var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
+         if (st.ms) |m| ms = m;
+-        st.rounds.push(.{ .tokens = got, .ms = ms });
++        st.rounds.push(.{ .tokens = got, .ms = d.overhead(ms) });
+         st.used_len = 0;
+         st.drafted = false;
+         st.ms = null;
+@@ -523,3 +529,23 @@ test "sampled_cal isolates T=0 and T>0 calibration while preserving single-bucke
+     try std.testing.expect(single.sampled_cal == null);
+     try std.testing.expectEqual(single.calForConst(false), single.calForConst(true));
+ }
++
++test "a fixed round overhead in the rate verifies deeper, as Bert's E/(table ms + overhead) does" {
++    const gpa = std.testing.allocator;
++    var verify: [16]f64 = undefined;
++    for (&verify, 0..) |*v, r| v.* = 21.4 + 4.6 * @as(f64, @floatFromInt(r));
++    const c: Costs = .{ .verify = &verify, .draft = 3.52, .slot = 0.65 };
++    const conf = [_]f64{ 0.65, 0.65, 0.65, 0.65, 0.65 };
++    var off = try Depth.init(gpa, c, 5, .{});
++    defer off.deinit();
++    var on = try Depth.init(gpa, c, 5, .{ .overhead_ms = 8.0 });
++    defer on.deinit();
++    // the third draft's 0.27 survival misses the modelled rate's bar and clears the overhead's lower one
++    try std.testing.expectEqual(@as(usize, 2), try off.choose(0, &conf, 5, false, null));
++    try std.testing.expectEqual(@as(usize, 3), try on.choose(0, &conf, 5, false, null));
++    try off.record(0, 3, 3, null);
++    try on.record(0, 4, 3, null);
++    try std.testing.expectEqual(3.0 / (verify[2] + 3.52), try off.rate(0));
++    try std.testing.expectEqual(3.0 / (verify[3] + 3.52 + 8.0), try on.rate(0));
++    try std.testing.expectEqual(off.roundMs(6, 1, true) + 8.0, on.roundMs(6, 1, true));
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lanes_test.zig b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+index 81e6911d..6bc71487 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes_test.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+@@ -6,12 +6,14 @@ const ln = @import("lanes.zig");
+ const costs_mod = @import("costs.zig");
+ const depth = @import("depth.zig");
+ const spec_mod = @import("spec.zig");
++const copy_policy = @import("copy_policy.zig");
++const lookup = @import("lookup.zig");
+ 
+ const gpa = std.testing.allocator;
+ 
+ const Case = struct { prompt: []const u32, max_new: u32 = 60, sampling: ?lanes.Sampling = null, drafts: bool = true, copies: bool = false };
+ 
+-const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, spec_nucleus: bool = false, lane_alloc: bool = false, draft_temp_scale: f64 = 1.0, draft_temp_adapt: bool = false };
++const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, spec_nucleus: bool = false, lane_alloc: bool = false, draft_temp_scale: f64 = 1.0, draft_temp_adapt: bool = false, no_copies: bool = false, priced: bool = false };
+ 
+ const Prices = enum { served, flat, cheap };
+ 
+@@ -69,7 +71,10 @@ fn run(cases: []const Case, setup: Setup) !Run {
+     defer x.deinit();
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+-    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 16, 15);
++    const copies: copy_policy.Settings = .{ .no_copies = setup.no_copies };
++    var model = try x.model(arena.allocator(), 64);
++    copies.apply(true, &model);
++    var cfg = try lanes.Config.init(gpa, model, 16, 15);
+     defer cfg.deinit(gpa);
+     var clock: lanes.fake.FixedClock = .{};
+     var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
+@@ -79,13 +84,19 @@ fn run(cases: []const Case, setup: Setup) !Run {
+     defer gpa.free(streams);
+     const props = try gpa.alloc(lanes.SuffixLookup, cases.len);
+     defer gpa.free(props);
+-    for (cases, streams, props) |cs, *s, *p| {
++    const priced = try gpa.alloc(?lookup.Proposer, cases.len);
++    defer gpa.free(priced);
++    const planner = lookup.Planner.init(copies.lookup(true, .{ .plan = true }), &c, true);
++    for (cases, streams, props, priced) |cs, *s, *p, *lp| {
+         p.* = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 });
+-        s.* = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = cs.prompt, .max_new = cs.max_new, .sampling = cs.sampling, .drafts = cs.drafts, .proposer = if (cs.copies) p.proposer() else null });
++        lp.* = if (setup.priced) try lookup.Proposer.init(&planner, gpa, cs.prompt, &.{}) else null;
++        const proposer = if (lp.*) |*l| l.proposer() else p.proposer();
++        s.* = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = cs.prompt, .max_new = cs.max_new, .sampling = cs.sampling, .drafts = cs.drafts, .proposer = if (cs.copies) proposer else null });
+     }
+-    defer for (streams, props) |*s, *p| {
++    defer for (streams, props, priced) |*s, *p, *lp| {
+         s.deinit(gpa);
+         p.deinit();
++        if (lp.*) |*l| l.deinit();
+     };
+     for (streams) |*s| try e.addStream(s);
+     while (e.activeCount() > 0) try e.step();
+@@ -328,3 +339,25 @@ test "draft_temp_adapt preserves exact serial parity at T>0 with spec active" {
+         }
+     }
+ }
++
++test "copy suppression beside DSpark preserves serial tokens through priced and unpriced request paths" {
++    const repeated = p1 ++ p1;
++    for ([_]bool{ false, true }) |priced| for ([_]?lanes.Sampling{ null, hot }) |sampling| {
++        const cases = [_]Case{
++            .{ .prompt = &repeated, .sampling = sampling, .max_new = 48, .copies = true },
++            .{ .prompt = &p3, .sampling = sampling, .max_new = 48, .copies = true },
++            .{ .prompt = &p2, .sampling = sampling, .max_new = 48, .copies = true },
++            .{ .prompt = &p1, .sampling = sampling, .max_new = 48, .drafts = false },
++        };
++        for ([_]usize{ 1, 2, 4 }) |n| {
++            const off = try run(cases[0..n], .{ .priced = priced, .costs = .cheap });
++            defer off.deinit();
++            const on = try run(cases[0..n], .{ .priced = priced, .costs = .cheap, .no_copies = true });
++            defer on.deinit();
++            try expectSerial(cases[0..n], off, .{});
++            try expectSerial(cases[0..n], on, .{});
++            for (off.out, on.out) |a, b| try std.testing.expectEqualSlices(u32, a, b);
++            try std.testing.expect(on.drafted > 0);
++        }
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 77fd80c5..55fd6596 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -90,9 +90,11 @@ pub fn attach(f: *Forward) !void {
+     const s = try f.gpa.create(State);
+     s.* = .{};
+     f.prefill_state = s;
++    pf_k4.registerEvict(f);
+ }
+ 
+ fn deinitFn(f: *Forward) void {
++    pf_k4.unregisterEvict(f);
+     const s = state(f);
+     s.deinit(f.gpa);
+     f.gpa.destroy(s);
+@@ -140,6 +142,7 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+     if (state(f).k4 or (state(f).mode == .replay and f.opts.pf_tbo)) {
+         const ws = &state(f).k4ws;
+         if (ws.plan == null) {
++            ws.alias = @import("prefill_scratch.zig").enabled(f.opts.pf_tbo);
+             ws.plan = .{ .a = f.gpa };
+             try planWorkspace(f, &ws.plan.?, rows, layers);
+             if (try keepsShared(f)) {
+@@ -298,9 +301,13 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+     const ids = st.ids.items;
+     st.taps_rows = 0;
+     try ready(f);
++    st.k4ws.in_use = true;
++    defer st.k4ws.in_use = false;
+     // TF_DSV41_PF_4K / _PF_TBO: the workspace for this call, decided on every rank alike (else 2,048-row segments)
+-    st.ws_ok = true;
+-    if (st.k4 or (st.mode == .replay and f.opts.pf_tbo)) st.ws_ok = try wsAgreed(f);
++    const need_tbo = st.mode == .replay and f.opts.pf_tbo and ids.len >= 2 * @as(usize, @intCast(block_prefill.tbo_min));
++    const need_k4 = st.k4 and ids.len >= K4.rows;
++    st.ws_ok = false;
++    if (need_k4 or need_tbo) st.ws_ok = try wsAgreed(f);
+     const seg: usize = segmentRows(f);
+     defer st.next.clearRetainingCapacity();
+     var at: usize = 0;
+@@ -314,7 +321,7 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+                 continue;
+             }
+         }
+-        const n = @min(seg, ids.len - at);
++        const n = singleRows(ids.len - at, st.mode, f.opts.prefill_rows, seg);
+         if (st.ahead) ahead(f, ids, at, n, seg);
+         try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
+         at += n;
+@@ -327,6 +334,12 @@ fn pairOf(f: *const Forward, left: usize) ?[2]usize {
+     return pairSplit(segmentRows(f), left);
+ }
+ 
++/// Single-segment rows: replay remainders below K4.rows cap at prefill_rows (bounded by seg) for AOT shapes.
++pub fn singleRows(rem: usize, mode: serve_knobs.PrefillMode, prefill_rows: i64, seg: usize) usize {
++    const cap: usize = if (rem < K4.rows and mode == .replay) @min(seg, @as(usize, @intCast(prefill_rows))) else seg;
++    return @min(cap, rem);
++}
++
+ /// `pairOf`'s split of `left` rows at segments of `seg` rows (null: one segment at a time).
+ pub fn pairSplit(seg: usize, left: usize) ?[2]usize {
+     const min: usize = @intCast(block_prefill.tbo_min);
+@@ -400,7 +413,10 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+ /// Read-ahead of the Engram rows after segment ids[at .. at + n] (next segment or piece); a wrong guess costs a read.
+ fn ahead(f: *Forward, ids: []const u32, at: usize, n: usize, seg: usize) void {
+     const st = state(f);
+-    if (at + n < ids.len) return readAhead(f, ids, at, n, ids[at + n .. at + n + @min(seg, ids.len - at - n)]);
++    if (at + n < ids.len) {
++        const next_n = singleRows(ids.len - at - n, st.mode, f.opts.prefill_rows, seg);
++        return readAhead(f, ids, at, n, ids[at + n .. at + n + next_n]);
++    }
+     if (st.next.items.len > 0) readAhead(f, ids, at, n, st.next.items);
+ }
+ 
+@@ -441,7 +457,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+         return e;
+     };
+     const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain;
+-    if (big) try k4Acquire(f);
++    try pf_k4.acquireSegment(f, big, cs);
+     // the glue reads the ids (embedding, Engram) and the pending window (positions)
+     f.ids = ids;
+     f.slot.pending = .{ .start = start, .n = n };
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 8425c4fa..2a714721 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -1,6 +1,7 @@
+ //! The prefill's own workspace (TF_DSV41_PF_4K / _PF_TBO): plan, agreement, acquire, release.
+ 
+ const std = @import("std");
++const scratch = @import("prefill_scratch.zig");
+ const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const cuda = @import("cuda");
+ const calls = @import("block_calls.zig");
+@@ -99,7 +100,7 @@ pub fn workspaceBytes(f: *Forward, rows: u32) !u64 {
+         var keep: block_prefill.Keep = .empty;
+         try k4Trim(la.allocator(), &wp, &fp, &keep);
+     }
+-    return planBytes(&wp);
++    return scratch.Layout.init(&wp, scratch.enabled(f.opts.pf_tbo)).bytes;
+ }
+ 
+ pub fn planBytes(wp: *const buffers.Plan) u64 {
+@@ -120,6 +121,9 @@ pub const K4 = struct {
+     keep: block_prefill.Keep = .empty,
+     buf: ?cuda.DeviceBuffer = null,
+     ready: bool = false,
++    evicted: bool = false,
++    in_use: bool = false,
++    alias: bool = false,
+     bytes: u64 = 0,
+     allocs: u64 = 0,
+     releases: u64 = 0,
+@@ -136,17 +140,24 @@ pub fn segmentRows(f: *const Forward) usize {
+ 
+ /// Whether this prompt call may use the workspace, agreed by every rank; no: 2,048-row segments, same bits, logged.
+ pub fn wsAgreed(f: *Forward) !bool {
++    const st = pf.state(f);
++    if (st.k4ws.plan == null) return false;
++    if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
++    return wsAgreedWith(f, graphs.memAvailableGiB(), try wsFloorGiB(), st.agreement.?.agree());
++}
++
++/// Collective room check for `wsAgreed`: re-checks memory even when `ws.buf` is retained, freeing it if any rank fails.
++pub fn wsAgreedWith(f: *Forward, avail: ?f64, hard: f64, ag: graphs.gc.Agree) !bool {
+     const st = pf.state(f);
+     const ws = &st.k4ws;
+-    if (ws.buf != null) return true;
+     const pl = ws.plan orelse return false;
+-    const bytes = planBytes(&pl);
+-    const hard = (try wsFloorGiB());
+-    const avail = graphs.memAvailableGiB();
+-    const left = if (avail) |v| v - @as(f64, @floatFromInt(bytes)) / (1 << 30) else hard;
+-    if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
+-    const ok = try st.agreement.?.agree().all(st.agreement.?.agree().ctx, left >= hard);
++    const bytes = scratch.Layout.init(&pl, ws.alias).bytes;
++    const need_gib: f64 = if (ws.buf != null) 0 else @as(f64, @floatFromInt(bytes)) / (1 << 30);
++    const left = if (avail) |v| v - need_gib else hard;
++    const ok = try ag.all(ag.ctx, left >= hard);
+     if (!ok) {
++        if (ws.buf != null) try k4FreeNow(f);
++        ws.evicted = false;
+         st.ws_fallbacks += 1;
+         if (st.ws_fallbacks <= 4 or st.ws_fallbacks % 64 == 0)
+             if (!quiet) log.warn("prefill workspace: {d} MiB does not fit on every rank (rank {d}: {d:.2} GiB MemAvailable leaves {d:.2}, floor {d:.1} GiB, TF_DSV41_PF_WS_FLOOR_GIB): this prompt piece runs 2,048-row segments (fallback {d})", .{ bytes >> 20, f.comm.rank(), avail orelse -1, left, hard, st.ws_fallbacks });
+@@ -192,12 +203,20 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
+     }
+ }
+ 
++/// Validate the actual segment before acquiring or reusing its workspace; smaller segments use the forward's roles.
++pub fn acquireSegment(f: *Forward, big: bool, cs: []const calls.Call) !void {
++    if (!big) return;
++    if (pf.state(f).k4ws.alias) try scratch.validate(cs);
++    try k4Acquire(f);
++}
++
+ /// The workspace's roles bound to one fresh zeroed allocation (the first 4K segment of a prompt).
+ pub fn k4Acquire(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+     if (ws.ready) return;
+     const pl = ws.plan orelse return error.Unbound;
+-    const total = planBytes(&pl);
++    var layout = scratch.Layout.init(&pl, ws.alias);
++    const total = layout.bytes;
+     // the room was agreed first (wsAgreed): every rank fits the workspace above the hard floor
+     const t0 = nowMs();
+     if (ws.buf != null) try f.runner.stream.synchronize();
+@@ -211,14 +230,13 @@ pub fn k4Acquire(f: *Forward) !void {
+         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);
+     };
+     try b.fill8(0, null);
+-    var at: u64 = 0;
+     for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
+         if (std.mem.indexOf(u8, k, K4.tag) == null) continue;
+-        try f.runner.external(k, b.ptr + at);
+-        at += std.mem.alignForward(u64, v, 256);
++        try f.runner.external(k, b.ptr + layout.next(k, v));
+     }
+     try f.runner.stream.synchronize();
+     ws.ready = true;
++    ws.evicted = false;
+     const ms = nowMs() - t0;
+     if (ws.allocs <= 4 or ws.allocs % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
+ }
+@@ -239,8 +257,62 @@ pub fn hardFloorGiB() !f64 {
+     return @import("kv").budget.hardFloorGiB();
+ }
+ 
+-/// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
++/// TF_DSV41_PF_WS_RETAIN_FLOOR_GIB: MemAvailable every rank needs after a prompt to retain the 4K workspace.
++pub fn retainFloorGiB() !f64 {
++    return @import("kv").budget.workspaceRetainFloorGiB();
++}
++
++pub fn registerEvict(f: *Forward) void {
++    graphs.evict_low_memory = .{ .ctx = f, .free = k4EvictFn };
++}
++
++pub fn unregisterEvict(f: *Forward) void {
++    if (graphs.evict_low_memory) |h| {
++        if (h.ctx == @as(*anyopaque, f)) graphs.evict_low_memory = null;
++    }
++}
++
++fn k4EvictFn(ctx: *anyopaque) bool {
++    const f: *Forward = @ptrCast(@alignCast(ctx));
++    return k4Evict(f);
++}
++
++/// Unilaterally release a retained, idle 4K workspace on this rank under memory pressure (graphs / admission).
++pub fn k4Evict(f: *Forward) bool {
++    if (f.prefill_state == null) return false;
++    const ws = &pf.state(f).k4ws;
++    if (ws.buf == null or ws.in_use) return false;
++    k4FreeNow(f) catch return false;
++    ws.evicted = true;
++    return true;
++}
++
++/// Whether every rank stays above `floor_gib` while holding the workspace (`buf_live` must be true on every rank).
++pub fn keepAboveFloor(buf_live: bool, avail_gib: ?f64, floor_gib: f64, ag: graphs.gc.Agree) !bool {
++    return ag.all(ag.ctx, buf_live and (avail_gib orelse 0) >= floor_gib);
++}
++
++/// The workspace back (a prompt's CED finish: retain above retainFloorGiB when every rank agrees, else free).
+ pub fn k4Release(f: *Forward) !void {
++    const st = pf.state(f);
++    if (st.k4ws.buf == null and !st.k4ws.evicted) return;
++    const ag: ?graphs.gc.Agree = if (st.agreement) |*a| a.agree() else null;
++    return k4ReleaseWith(f, graphs.memAvailableGiB(), try retainFloorGiB(), ag);
++}
++
++/// Testable core of `k4Release`: every rank with `buf != null or evicted` enters `ag` alike, preventing TP drift.
++pub fn k4ReleaseWith(f: *Forward, avail_gib: ?f64, floor_gib: f64, ag: ?graphs.gc.Agree) !void {
++    const ws = &pf.state(f).k4ws;
++    if (ws.buf == null and !ws.evicted) return;
++    if (ag) |a| {
++        if (try keepAboveFloor(ws.buf != null, avail_gib, floor_gib, a)) return;
++    }
++    if (ws.buf != null) try k4FreeNow(f);
++    ws.evicted = false;
++}
++
++/// Unconditionally synchronize, unbind, and free the 4K workspace and its exchange/engram staging buffers.
++pub fn k4FreeNow(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+     var b = ws.buf orelse return;
+     try f.runner.stream.synchronize();
+@@ -251,10 +323,11 @@ pub fn k4Release(f: *Forward) !void {
+     b.free();
+     ws.buf = null;
+     ws.ready = false;
++    ws.evicted = false;
+     // the prefill -> decode handoff: the row graphs' memory floor right after the free (first prompts, then every 64th)
+     ws.releases += 1;
+     if (ws.releases <= 4 or ws.releases % 64 == 0)
+-        log.info("prefill 4K: rank {d}: workspace {d} MiB freed at the prompt's end (release {d}); MemAvailable {d:.2} -> {d:.2} GiB", .{ f.comm.rank(), ws.bytes >> 20, ws.releases, before orelse -1, graphs.memAvailableGiB() orelse -1 });
++        log.info("prefill 4K: rank {d}: workspace {d} MiB freed (release {d}); MemAvailable {d:.2} -> {d:.2} GiB", .{ f.comm.rank(), ws.bytes >> 20, ws.releases, before orelse -1, graphs.memAvailableGiB() orelse -1 });
+     if (ws.send) |*x| x.free();
+     if (ws.gathered) |*x| x.free();
+     ws.send = null;
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index a4ab9dea..62905491 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -142,13 +142,33 @@ pub const Room = struct {
+ /// The rule every graph cache asks (`room`): set once from the environment by the first cache made.
+ pub var rule: ?Room = null;
+ 
+-/// This rank's room for one more graph (true where /proc/meminfo cannot be read).
++pub const EvictHook = struct {
++    ctx: *anyopaque,
++    free: *const fn (*anyopaque) bool,
++};
++
++/// Low-memory reclamation hook (e.g. a retained 4K prefill workspace), run before refusing a graph or admission.
++pub var evict_low_memory: ?EvictHook = null;
++
++pub fn evictLowMemory() bool {
++    const h = evict_low_memory orelse return false;
++    return h.free(h.ctx);
++}
++
++/// This rank's room for one more graph (true if /proc/meminfo is unreadable); evicts retained workspace on pressure.
+ pub fn room() bool {
++    return roomWith(memAvailableGiB);
++}
++
++pub fn roomWith(meter_fn: *const fn () ?f64) bool {
+     const r = rule orelse blk: {
+         rule = Room.fromEnv() catch Room{};
+         break :blk rule.?;
+     };
+-    return r.fits(memAvailableGiB() orelse return true);
++    const avail = meter_fn() orelse return true;
++    if (r.fits(avail)) return true;
++    if (!evictLowMemory()) return false;
++    return r.fits(meter_fn() orelse return true);
+ }
+ 
+ /// MemAvailable now, in GiB, for a capture's measured cost (null: unknown).
+diff --git a/zig/src/families/deepseek_v41/kv/budget.zig b/zig/src/families/deepseek_v41/kv/budget.zig
+index c450e34a..5db1df70 100644
+--- a/zig/src/families/deepseek_v41/kv/budget.zig
++++ b/zig/src/families/deepseek_v41/kv/budget.zig
+@@ -549,3 +549,11 @@ pub fn workspaceFloorGiB() !f64 {
+ pub fn targetFloorGiB(hard: f64) !f64 {
+     return @import("sys").environment.read(f64, "TF_DSV41_FLOOR_GIB", @max(5.0, hard));
+ }
++
++/// MemAvailable every rank must stay above after a prompt to retain the 4K prefill workspace across prompts.
++pub fn workspaceRetainFloorGiB() !f64 {
++    const hard = try hardFloorGiB();
++    const ws = try workspaceFloorGiB();
++    const target = try targetFloorGiB(hard);
++    return @import("sys").environment.read(f64, "TF_DSV41_PF_WS_RETAIN_FLOOR_GIB", @max(ws + 1.0, target + 1.5));
++}
+diff --git a/zig/src/families/deepseek_v41/kv/kv.zig b/zig/src/families/deepseek_v41/kv/kv.zig
+index 582ea302..e30039de 100644
+--- a/zig/src/families/deepseek_v41/kv/kv.zig
++++ b/zig/src/families/deepseek_v41/kv/kv.zig
+@@ -10,6 +10,7 @@ pub const DevicePool = device.DevicePool;
+ pub const placement = @import("placement.zig");
+ pub const sess = @import("sess.zig");
+ pub const sched = @import("sched.zig");
++pub const lcp = @import("lcp.zig");
+ pub const progress = @import("progress.zig");
+ 
+ test {
+@@ -26,5 +27,7 @@ test {
+     _ = @import("session_slots_test.zig");
+     _ = @import("resend_test.zig");
+     _ = sched;
++    _ = @import("lcp_test.zig");
++    _ = @import("lcp_resume_host_test.zig");
+     _ = progress;
+ }
+diff --git a/zig/src/families/deepseek_v41/kv/lcp.zig b/zig/src/families/deepseek_v41/kv/lcp.zig
+new file mode 100644
+index 00000000..9ade6d2d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/lcp.zig
+@@ -0,0 +1,40 @@
++//! Resume past a rewritten history (TF_DSV41_SESSION_LCP_RESUME): prompt checkpoints, their kind, the image rule.
++
++const std = @import("std");
++const sessions = @import("sessions");
++
++/// TF_DSV41_SESSION_LCP_EVERY's default: a checkpoint every 32,768 prompt tokens.
++pub const every_default: u64 = 32768;
++
++/// sessions.Entry.kind of a checkpoint (a turn's end is 0, a prompt's replay point 1): the store's anchor kind.
++pub const checkpoint_kind: u32 = 2;
++
++/// The checkpoint spacing (TF_DSV41_SESSION_LCP_EVERY, a multiple of the planner's grid); null: off.
++pub fn fromEnv() !?u64 {
++    const env = @import("sys").environment;
++    if (!try env.read(bool, "TF_DSV41_SESSION_LCP_RESUME", false)) return null;
++    const every = try env.read(u64, "TF_DSV41_SESSION_LCP_EVERY", every_default);
++    if (every % @import("sched.zig").grid != 0) return error.InvalidEnvironment;
++    return every;
++}
++
++/// A prompt snapshot's entry kind: a checkpoint at multiples of `every`, else the replay point's.
++pub fn kindAt(every: ?u64, pos: u64, prompt_kind: u32) u32 {
++    const e = every orelse return prompt_kind;
++    return if (pos > 0 and pos % e == 0) checkpoint_kind else prompt_kind;
++}
++
++/// The run of image positions (`isVid`) that `pos` falls strictly inside: its first position; null: none.
++pub fn imageStart(prompt: []const u32, pos: usize, isVid: *const fn (u32) bool) ?usize {
++    if (pos == 0 or pos >= prompt.len or !isVid(prompt[pos - 1]) or !isVid(prompt[pos])) return null;
++    var s = pos - 1;
++    while (s > 0 and isVid(prompt[s - 1])) s -= 1;
++    return s;
++}
++
++/// The hit `find` gives, moved back to an entry at or before the image's first position when it lands inside one.
++pub fn outsideImages(prompt: []const u32, ctx: anytype, find: anytype, isVid: *const fn (u32) bool) !?sessions.store.Hit {
++    var h = (try find(ctx, prompt)) orelse return null;
++    while (imageStart(prompt, @intCast(h.pos), isVid)) |s| h = (try find(ctx, prompt[0 .. s + 1])) orelse return null;
++    return h;
++}
+diff --git a/zig/src/families/deepseek_v41/kv/lcp_resume_host_test.zig b/zig/src/families/deepseek_v41/kv/lcp_resume_host_test.zig
+new file mode 100644
+index 00000000..9fbf68cf
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/lcp_resume_host_test.zig
+@@ -0,0 +1,254 @@
++//! Issue #80 on the host: a history rewritten mid-way (a dropped image) through the planner, pool, pages and store.
++
++const std = @import("std");
++const sessions = @import("sessions");
++const sched = @import("sched.zig");
++const sess = @import("sess.zig");
++const t = std.testing;
++
++extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++
++const fams = [_]sessions.Family{
++    .{ .name = "comp.2", .ratio = 2, .row_bytes = 4 },
++    .{ .name = "comp.1", .ratio = 1, .row_bytes = 4 },
++};
++const page: u32 = 32;
++const tag: u32 = 41;
++const vbase: i32 = 1 << 24;
++
++/// A fake model's bounded state: a hash of every token so far, as the SWA rings and carries depend on the history.
++const Bound = struct {
++    state: u64,
++    fn nbytes(_: *anyopaque) u64 {
++        return 8;
++    }
++    fn blobs(_: *anyopaque, _: std.mem.Allocator) ![]sessions.disk.Blob {
++        return error.Unused;
++    }
++    fn release(ptr: *anyopaque) void {
++        t.allocator.destroy(@as(*Bound, @ptrCast(@alignCast(ptr))));
++    }
++    fn make(state: u64) !sessions.store.Bounded {
++        const b = try t.allocator.create(Bound);
++        b.* = .{ .state = state };
++        return .{ .ptr = b, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release } };
++    }
++};
++
++fn mix(s: u64, id: i32) u64 {
++    var h = std.hash.Wyhash.init(s);
++    h.update(std.mem.asBytes(&id));
++    return h.final();
++}
++
++const World = struct {
++    pool: sessions.Pool,
++    host: sessions.HostPool,
++    store: sessions.Store,
++    slot: *sessions.Slot,
++    /// the prompt snapshots of the last turn
++    saves: std.ArrayList(u64) = .empty,
++    /// every piece, snapshot and row of the turns: the knob-off trace
++    trace: std.hash.Wyhash = .init(0),
++
++    fn init(w: *World) !void {
++        w.pool = try sessions.Pool.init(t.allocator, .{ .families = &fams, .page = page }, 64 * 1024, 1, 0);
++        w.host = try sessions.HostPool.init(t.allocator, &w.pool);
++        w.store = try sessions.Store.init(t.allocator, t.io, &w.pool, w.host.store(), null, .{ .skip_covered = false, .delta = false });
++        w.slot = try w.pool.newSlot(4096);
++        w.saves = .empty;
++        w.trace = .init(0);
++    }
++
++    fn deinit(w: *World) void {
++        w.saves.deinit(t.allocator);
++        w.store.deinit();
++        w.host.deinit();
++        w.pool.deinit();
++    }
++
++    fn row(w: *World, slot: *sessions.Slot, fi: usize, pos: usize) []u8 {
++        const f = fams[fi];
++        const off = (pos % page) / f.ratio * f.row_bytes;
++        return w.host.pageOf(@intCast(fi), slot.tableAt(@intCast(pos / page)))[off..][0..f.row_bytes];
++    }
++
++    /// The fake forward over ids[start, end) from `state`: each position's rows, then the state past it.
++    fn prefill(w: *World, slot: *sessions.Slot, state: *u64, ids: []const i32, start: usize, end: usize) !void {
++        try slot.ensure(end);
++        for (start..end) |pos| {
++            state.* = mix(state.*, ids[pos]);
++            for (fams, 0..) |f, fi| if (pos % f.ratio == 0) {
++                const v: u32 = @truncate(state.* +% fi);
++                @memcpy(w.row(slot, fi, pos), std.mem.asBytes(&v));
++            };
++        }
++    }
++
++    /// A fresh run of ids[0, n) in its own slot has the same rows and state as `slot` resumed to `state`.
++    fn sameAsFresh(w: *World, slot: *sessions.Slot, state: u64, ids: []const i32, n: usize) !bool {
++        const fresh = try w.pool.newSlot(4096);
++        defer _ = fresh.releaseAll() catch unreachable;
++        var s: u64 = 0;
++        try w.prefill(fresh, &s, ids, 0, n);
++        if (s != state) return false;
++        for (fams, 0..) |f, fi| {
++            var pos: usize = 0;
++            while (pos < n) : (pos += f.ratio) if (!std.mem.eql(u8, w.row(fresh, fi, pos), w.row(slot, fi, pos))) return false;
++        }
++        return true;
++    }
++
++    const Ctx = struct { w: *World, ids: []const i32 };
++
++    fn findFn(ctx: *anyopaque, _: usize) anyerror!?sched.Store.Hit {
++        const c: *Ctx = @ptrCast(@alignCast(ctx));
++        const h = (try c.w.store.find(tag, c.ids)) orelse return null;
++        return .{ .id = h.id, .pos = h.pos, .ram = h.ram };
++    }
++
++    fn poolFn(_: *anyopaque, _: usize, _: ?sched.Store.Hit, _: []const u32, _: u32, _: *std.ArrayList(u32)) anyerror!sess.Plan {
++        return .{ .need = 0, .want = 0 };
++    }
++
++    const Turn = struct { cached: u64, state: u64 };
++
++    /// One turn's prompt ids[0, n) through the planner: admitted (a hit restored), pieces prefilled, snapshots saved.
++    fn turn(w: *World, p: *sched.Planner, ids: []const i32, n: usize) !Turn {
++        var ctx: Ctx = .{ .w = w, .ids = ids[0..n] };
++        const st: sched.Store = .{ .ctx = &ctx, .vtable = &.{ .find = findFn, .pool = poolFn } };
++        var round = p.beginAdmit();
++        defer round.deinit(t.allocator);
++        const adm = (try p.admit(&round, .{ .key = 1, .n = n, .max_new = ids.len - n + 1, .submitted = 0 }, st, 0, null)).admit;
++        var state: u64 = 0;
++        if (adm.hit) |h| state = @as(*Bound, @ptrCast(@alignCast((try w.store.restoreRam(h.id, w.slot)).ptr))).state;
++        w.saves.clearRetainingCapacity();
++        var pieces: std.ArrayList(sched.Piece) = .empty;
++        defer pieces.deinit(t.allocator);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(t.allocator);
++        while (finals.items.len == 0) {
++            try p.plan(null, &pieces, &finals);
++            for (pieces.items) |pc| {
++                try w.prefill(w.slot, &state, ids, @intCast(pc.start), @intCast(pc.end));
++                w.trace.update(std.mem.asBytes(&[_]u64{ pc.start, pc.end, @intFromBool(pc.save) }));
++                if (!pc.save) continue;
++                _ = try w.store.save(w.slot, try Bound.make(state), ids[0..@intCast(pc.end)], tag, 1);
++                try w.saves.append(t.allocator, pc.end);
++            }
++        }
++        p.ended(1);
++        const cached = if (adm.hit) |h| h.pos else 0;
++        w.trace.update(std.mem.asBytes(&[_]u64{ cached, state }));
++        return .{ .cached = cached, .state = state };
++    }
++
++    /// The turn's last prompt token and its reply (ids[n-1, len)), its end saved, the slot emptied.
++    fn reply(w: *World, state: u64, ids: []const i32, n: usize) !void {
++        var s = state;
++        try w.prefill(w.slot, &s, ids, n - 1, ids.len);
++        _ = try w.store.save(w.slot, try Bound.make(s), ids, tag, 0);
++        _ = try w.slot.releaseAll();
++    }
++};
++
++/// A long agent turn holding a screenshot at [300, 364), then the next turn with that image replaced by a short note.
++const Chat = struct {
++    a: [1050]i32 = undefined,
++    b: [1041]i32 = undefined,
++    const a_prompt = 1000;
++    const b_prompt = 1021;
++    const image = .{ 300, 364 };
++
++    fn init() Chat {
++        var c: Chat = .{};
++        for (&c.a, 0..) |*x, i| x.* = if (i >= image[0] and i < image[1]) vbase + @as(i32, @intCast(i)) * 7 else @intCast(i % 997 + 1);
++        @memcpy(c.b[0..image[0]], c.a[0..image[0]]);
++        for (c.b[image[0]..][0..5], 0..) |*x, i| x.* = @intCast(9001 + i);
++        const kept = c.a[image[1]..];
++        @memcpy(c.b[image[0] + 5 ..][0..kept.len], kept);
++        for (c.b[image[0] + 5 + kept.len ..], 0..) |*x, i| x.* = @intCast(5000 + i);
++        return c;
++    }
++};
++
++fn planner(lcp: bool) !sched.Planner {
++    if (lcp) {
++        try t.expectEqual(@as(c_int, 0), setenv("TF_DSV41_SESSION_LCP_RESUME", "1", 1));
++        try t.expectEqual(@as(c_int, 0), setenv("TF_DSV41_SESSION_LCP_EVERY", "272", 1));
++    } else {
++        _ = unsetenv("TF_DSV41_SESSION_LCP_RESUME");
++        _ = unsetenv("TF_DSV41_SESSION_LCP_EVERY");
++    }
++    defer _ = unsetenv("TF_DSV41_SESSION_LCP_RESUME");
++    defer _ = unsetenv("TF_DSV41_SESSION_LCP_EVERY");
++    var s = try sched.Settings.fromEnv();
++    s.rows = 128;
++    s.sessions = true;
++    return sched.Planner.init(t.allocator, s);
++}
++
++test "issue #80: a turn whose image was dropped resumes from the last checkpoint before it, equal to a fresh prefill" {
++    var w: World = undefined;
++    try w.init();
++    defer w.deinit();
++    var p = try planner(true);
++    defer p.deinit();
++    const c = Chat.init();
++    const first = try w.turn(&p, &c.a, Chat.a_prompt);
++    const saved = try t.allocator.dupe(u64, w.saves.items);
++    defer t.allocator.free(saved);
++    try t.expectEqual(@as(u64, 0), first.cached);
++    try w.reply(first.state, &c.a, Chat.a_prompt);
++    // base: no entry prefixes the rewritten history, so all 1,021 tokens prefill again
++    const second = try w.turn(&p, &c.b, Chat.b_prompt);
++    try t.expectEqual(@as(u64, 272), second.cached);
++    try t.expectEqualSlices(u64, &.{ 272, 544, 816, 992 }, saved);
++    try t.expect(try w.sameAsFresh(w.slot, second.state, &c.b, Chat.b_prompt - 1));
++    _ = try w.slot.releaseAll();
++}
++
++test "issue #80 negctl: the longer entry cut at the divergence keeps its own bounded state and the rows differ" {
++    var w: World = undefined;
++    try w.init();
++    defer w.deinit();
++    var p = try planner(false);
++    defer p.deinit();
++    const c = Chat.init();
++    const first = try w.turn(&p, &c.a, Chat.a_prompt);
++    try w.reply(first.state, &c.a, Chat.a_prompt);
++    // the turn's end shares tokens [0, 300) with the rewritten prompt: adopt it, cut its pages there, prefill on
++    var longer: [1051]i32 = undefined;
++    @memcpy(longer[0..1050], &c.a);
++    longer[1050] = 1;
++    const h = (try w.store.find(tag, &longer)).?;
++    try t.expectEqual(@as(u64, 1050), h.pos);
++    var state = @as(*Bound, @ptrCast(@alignCast((try w.store.restoreRam(h.id, w.slot)).ptr))).state;
++    _ = try w.slot.truncate(Chat.image[0]);
++    try w.prefill(w.slot, &state, &c.b, Chat.image[0], Chat.b_prompt - 1);
++    try t.expect(!try w.sameAsFresh(w.slot, state, &c.b, Chat.b_prompt - 1));
++    _ = try w.slot.releaseAll();
++}
++
++test "issue #80, knob off: no checkpoints, the rewritten turn prefills from 0, and the trace is base's" {
++    var w: World = undefined;
++    try w.init();
++    defer w.deinit();
++    var p = try planner(false);
++    defer p.deinit();
++    const c = Chat.init();
++    const first = try w.turn(&p, &c.a, Chat.a_prompt);
++    try t.expectEqualSlices(u64, &.{992}, w.saves.items);
++    try w.reply(first.state, &c.a, Chat.a_prompt);
++    const second = try w.turn(&p, &c.b, Chat.b_prompt);
++    try t.expectEqual(@as(u64, 0), second.cached);
++    try t.expect(try w.sameAsFresh(w.slot, second.state, &c.b, Chat.b_prompt - 1));
++    for (fams, 0..) |f, fi| {
++        var pos: usize = 0;
++        while (pos < Chat.b_prompt - 1) : (pos += f.ratio) w.trace.update(w.row(w.slot, fi, pos));
++    }
++    _ = try w.slot.releaseAll();
++    // 7b79ef92d's value: the planner's pieces and snapshots, the resumes and every row of both turns
++    try t.expectEqual(@as(u64, 5385444483688252178), w.trace.final());
++}
+diff --git a/zig/src/families/deepseek_v41/kv/lcp_test.zig b/zig/src/families/deepseek_v41/kv/lcp_test.zig
+new file mode 100644
+index 00000000..4cc94972
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/lcp_test.zig
+@@ -0,0 +1,222 @@
++//! TF_DSV41_SESSION_LCP_RESUME's parts: the knob, checkpoint kinds, the image rule, the planner and store retention.
++
++const std = @import("std");
++const sessions = @import("sessions");
++const lcp = @import("lcp.zig");
++const sched = @import("sched.zig");
++const t = std.testing;
++
++extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++
++const fams = [_]sessions.Family{.{ .name = "comp.1", .ratio = 1, .row_bytes = 4 }};
++
++const Bound = struct {
++    fn nbytes(_: *anyopaque) u64 {
++        return 8;
++    }
++    fn blobs(_: *anyopaque, gpa: std.mem.Allocator) ![]sessions.disk.Blob {
++        const b = try gpa.alloc(sessions.disk.Blob, 1);
++        b[0] = .{ .name = try gpa.dupe(u8, "s.ring"), .bytes = try gpa.dupe(u8, "ringdata") };
++        return b;
++    }
++    fn release(_: *anyopaque) void {}
++    var one: u8 = 0;
++    fn make() sessions.store.Bounded {
++        return .{ .ptr = &one, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release }, .logical_bytes = 8 };
++    }
++};
++
++fn vid(x: u32) bool {
++    return x >= 1 << 24;
++}
++
++fn env(name: [*:0]const u8, value: ?[*:0]const u8) !void {
++    if (value) |v| try t.expectEqual(@as(c_int, 0), setenv(name, v, 1)) else _ = unsetenv(name);
++}
++
++test "LCP resume: the knob is off unless 1, and its spacing sits on the planner's grid" {
++    defer env("TF_DSV41_SESSION_LCP_RESUME", null) catch {};
++    defer env("TF_DSV41_SESSION_LCP_EVERY", null) catch {};
++    try env("TF_DSV41_SESSION_LCP_RESUME", null);
++    try env("TF_DSV41_SESSION_LCP_EVERY", null);
++    try t.expectEqual(@as(?u64, null), try lcp.fromEnv());
++    try env("TF_DSV41_SESSION_LCP_RESUME", "0");
++    try t.expectEqual(@as(?u64, null), try lcp.fromEnv());
++    try t.expectEqual(@as(u64, 0), (try sched.Settings.fromEnv()).lcp_every);
++    try env("TF_DSV41_SESSION_LCP_RESUME", "1");
++    try t.expectEqual(@as(?u64, lcp.every_default), try lcp.fromEnv());
++    try env("TF_DSV41_SESSION_LCP_EVERY", "272");
++    try t.expectEqual(@as(?u64, 272), try lcp.fromEnv());
++    try t.expectEqual(@as(u64, 272), (try sched.Settings.fromEnv()).lcp_every);
++    for ([_][*:0]const u8{ "100", "0", "x" }) |bad| {
++        try env("TF_DSV41_SESSION_LCP_EVERY", bad);
++        try t.expectError(error.InvalidEnvironment, lcp.fromEnv());
++    }
++    try env("TF_DSV41_SESSION_LCP_RESUME", "yes");
++    try t.expectError(error.InvalidEnvironment, lcp.fromEnv());
++}
++
++test "LCP resume: a snapshot at a multiple of the spacing is a checkpoint; off, every prompt snapshot keeps its kind" {
++    try t.expectEqual(lcp.checkpoint_kind, lcp.kindAt(272, 544, 1));
++    try t.expectEqual(@as(u32, 1), lcp.kindAt(272, 992, 1));
++    try t.expectEqual(@as(u32, 1), lcp.kindAt(null, 544, 1));
++    try t.expectEqual(@as(u32, 1), lcp.kindAt(272, 0, 1));
++}
++
++test "LCP resume: the planner snapshots at each checkpoint, then at the replay point; damaged, it starts over" {
++    for ([_]u64{ 0, 272 }) |every| {
++        var p = sched.Planner.init(t.allocator, .{ .rows = 128, .sessions = true, .lcp_every = every });
++        defer p.deinit();
++        var round = p.beginAdmit();
++        defer round.deinit(t.allocator);
++        _ = try p.admit(&round, .{ .key = 1, .n = 1000, .max_new = 8, .submitted = 0 }, null, 0, null);
++        var pieces: std.ArrayList(sched.Piece) = .empty;
++        defer pieces.deinit(t.allocator);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(t.allocator);
++        var saves: std.ArrayList(u64) = .empty;
++        defer saves.deinit(t.allocator);
++        var rounds: u32 = 0;
++        while (finals.items.len == 0) : (rounds += 1) {
++            try p.plan(null, &pieces, &finals);
++            for (pieces.items) |pc| if (pc.save) try saves.append(t.allocator, pc.end);
++            if (rounds == 1 and every > 0) {
++                p.damaged(1);
++                p.after(0, 0);
++                try t.expectEqual(@as(?u64, 272), p.seq(1).?.save_at);
++            }
++        }
++        const want: []const u64 = if (every == 0) &.{992} else &.{ 272, 544, 816, 992 };
++        try t.expectEqualSlices(u64, want, saves.items);
++        try t.expectEqual(@as(?u64, null), p.seq(1).?.save_at);
++    }
++}
++
++test "LCP resume: spacings below the snapshot minimum start at their first multiple at or past it" {
++    for ([_]u64{ 16, 32, 48 }) |every| {
++        var p = sched.Planner.init(t.allocator, .{ .rows = 128, .sessions = true, .lcp_every = every });
++        defer p.deinit();
++        var round = p.beginAdmit();
++        defer round.deinit(t.allocator);
++        _ = try p.admit(&round, .{ .key = 1, .n = 1000, .max_new = 8, .submitted = 0 }, null, 0, null);
++        var pieces: std.ArrayList(sched.Piece) = .empty;
++        defer pieces.deinit(t.allocator);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(t.allocator);
++        var saves: std.ArrayList(u64) = .empty;
++        defer saves.deinit(t.allocator);
++        while (finals.items.len == 0) {
++            try p.plan(null, &pieces, &finals);
++            for (pieces.items) |pc| if (pc.save) try saves.append(t.allocator, pc.end);
++        }
++        var want: std.ArrayList(u64) = .empty;
++        defer want.deinit(t.allocator);
++        var c = (p.s.session_min + every - 1) / every * every;
++        while (c < 992) : (c += every) try want.append(t.allocator, c);
++        try want.append(t.allocator, 992);
++        try t.expectEqualSlices(u64, want.items, saves.items);
++    }
++}
++
++fn findStore(st: *sessions.Store, prompt: []const u32) !?sessions.store.Hit {
++    var ids: [1024]i32 = undefined;
++    for (ids[0..prompt.len], prompt) |*d, x| d.* = @intCast(x);
++    const h = (try st.find(7, ids[0..prompt.len])) orelse return null;
++    return if (h.pos >= prompt.len) null else h;
++}
++
++const World = struct {
++    pool: sessions.Pool,
++    host: sessions.HostPool,
++    store: sessions.Store,
++    slot: *sessions.Slot,
++    ids: [512]i32,
++
++    fn init(w: *World, policy: sessions.store.Policy, disk: ?*sessions.Disk) !void {
++        w.pool = try sessions.Pool.init(t.allocator, .{ .families = &fams, .page = 16 }, 64 * 1024, 1, 0);
++        w.host = try sessions.HostPool.init(t.allocator, &w.pool);
++        w.store = try sessions.Store.init(t.allocator, t.io, &w.pool, w.host.store(), disk, policy);
++        w.slot = try w.pool.newSlot(2048);
++        for (&w.ids, 0..) |*x, i| x.* = @intCast(i + 1);
++    }
++
++    fn deinit(w: *World) void {
++        w.store.deinit();
++        w.host.deinit();
++        w.pool.deinit();
++    }
++
++    fn save(w: *World, pos: usize, kind: u32) !u32 {
++        try w.slot.ensure(pos);
++        return (try w.store.save(w.slot, Bound.make(), w.ids[0..pos], 7, kind)).?;
++    }
++
++    /// The slot emptied, then entry id back in it (a turn resumes its chat).
++    fn resume_(w: *World, id: u32) !void {
++        _ = try w.slot.releaseAll();
++        _ = try w.store.restoreRam(id, w.slot);
++    }
++};
++
++test "LCP resume: a hit inside an image's positions moves back to an entry at or before the image" {
++    var w: World = undefined;
++    try w.init(.{}, null);
++    defer w.deinit();
++    for (w.ids[300..340], 0..) |*x, i| x.* = @intCast((1 << 24) + i);
++    _ = try w.save(256, 0);
++    _ = try w.save(320, 0); // a checkpoint inside the image [300, 340)
++    var prompt: [400]u32 = undefined;
++    for (&prompt, w.ids[0..400]) |*d, x| d.* = @intCast(x);
++    prompt[330] = (1 << 24) + 999; // the image changed past the checkpoint
++    try t.expectEqual(@as(u64, 320), (try findStore(&w.store, &prompt)).?.pos);
++    try t.expectEqual(@as(u64, 256), (try lcp.outsideImages(&prompt, &w.store, findStore, &vid)).?.pos);
++    try t.expectEqual(@as(?usize, 300), lcp.imageStart(&prompt, 320, &vid));
++    try t.expectEqual(@as(?usize, null), lcp.imageStart(&prompt, 300, &vid)); // at its first position: outside
++    try t.expectEqual(@as(?usize, null), lcp.imageStart(&prompt, 256, &vid));
++    prompt[0] = 0; // nothing outside the image prefixes it: a miss
++    try t.expectEqual(@as(?sessions.store.Hit, null), try lcp.outsideImages(&prompt, &w.store, findStore, &vid));
++}
++
++test "LCP resume: checkpoints keep their chat's recency under the RAM budget; without anchors the oldest goes" {
++    for ([_]bool{ true, false }) |anchors| {
++        var w: World = undefined;
++        try w.init(.{ .ram_bytes = 3 * 8, .skip_covered = false, .delta = false, .anchor_kind = if (anchors) lcp.checkpoint_kind else null }, null);
++        defer w.deinit();
++        const ck = try w.save(64, lcp.checkpoint_kind);
++        var id = try w.save(100, 0);
++        for ([_]usize{ 150, 200, 250 }) |pos| {
++            try w.resume_(id);
++            id = try w.save(pos, 0);
++        }
++        _ = try w.slot.releaseAll();
++        const e = w.store.entry(ck);
++        try t.expectEqual(anchors, e.live and e.ram and e.pos == 64);
++        var prompt: [300]u32 = undefined;
++        for (&prompt, w.ids[0..300]) |*d, x| d.* = @intCast(x);
++        prompt[70] = 0; // the history rewritten past the checkpoint
++        const h = try findStore(&w.store, &prompt);
++        if (anchors) try t.expectEqual(@as(u64, 64), h.?.pos) else try t.expectEqual(@as(?sessions.store.Hit, null), h);
++    }
++}
++
++test "LCP resume: an evicted checkpoint is dropped, never parked; a turn's end still parks" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.createDirPath(t.io, "tier");
++    const root = try tmp.dir.realPathFileAlloc(t.io, "tier", t.allocator);
++    defer t.allocator.free(root);
++    const disk = try sessions.Disk.open(t.allocator, t.io, .{ .root = root, .compat = @splat(7), .min_tokens = 16, .chunk = 1 << 20, .staging = 4, .lanes = 2, .direct = false });
++    defer disk.close();
++    var w: World = undefined;
++    try w.init(.{ .skip_covered = false, .delta = false, .anchor_kind = lcp.checkpoint_kind }, disk);
++    defer w.deinit();
++    const ck = try w.save(64, lcp.checkpoint_kind);
++    const end = try w.save(100, 0);
++    _ = try w.slot.releaseAll();
++    _ = try w.store.evict(ck);
++    try t.expectEqual(@as(u64, 0), w.store.stats.parks);
++    try t.expect(!w.store.entry(ck).live);
++    _ = try w.store.evict(end);
++    try t.expectEqual(@as(u64, 1), w.store.stats.parks);
++}
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index bfb6f562..a3cf4dcb 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -175,6 +175,7 @@ pub const Settings = struct {
+     concurrent: u64 = 1,
+     session_min: u64 = 64, // shorter prompts are not snapshotted
+     sessions: bool = true, // a session store is open (prompt snapshots at the replay point)
++    lcp_every: u64 = 0, // TF_DSV41_SESSION_LCP_RESUME (lcp.zig): prompt checkpoints at multiples of this (0: none)
+     adapt: ?Adapt = null, // adaptive rows (on whenever the floor is): null = the fixed rows
+     floor: ?Floor = null, // the memory floor (null: no memory source)
+     price: PriceKnobs = .{},
+@@ -193,6 +194,7 @@ pub const Settings = struct {
+         if (try envFloat("TF_DSV41_FLOOR_PF_HOST_GIB")) |v| s.price.host_gib = v;
+         if (try envFloat("TF_DSV41_FLOOR_PF_OTHER_GIB")) |v| s.price.other_gib = v;
+         s.price.on = try @import("sys").environment.read(bool, "TF_DSV41_FLOOR_PRICE", s.price.on);
++        s.lcp_every = (try @import("lcp.zig").fromEnv()) orelse 0;
+         return s;
+     }
+ 
+@@ -268,7 +270,7 @@ pub const Seq = struct {
+     submitted: f64,
+     done: u64, // prompt tokens in the slot's state (prefill progress)
+     cached: u64 = 0, // the tokens its saved prefix gave it at admission
+-    save_at: ?u64, // the replay point still to snapshot at
++    save_at: ?u64, // the next checkpoint or the replay point still to snapshot at
+     decoding: bool = false,
+     long: bool = false,
+     price: ?Price = null,
+@@ -416,10 +418,12 @@ pub const Planner = struct {
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+-    fn savePoint(p: *const Planner, n: u64, cached: u64) ?u64 {
++    /// The next snapshot past `from`: a checkpoint (an lcp_every multiple >= session_min) before replay, else replay.
++    fn savePoint(p: *const Planner, n: u64, from: u64) ?u64 {
+         if (!p.s.sessions) return null;
+         const s = snapshotPoint(n);
+-        return if (s > cached and s >= p.s.session_min) s else null;
++        const c = if (p.s.lcp_every > 0) (@max(from, p.s.session_min - 1) / p.s.lcp_every + 1) * p.s.lcp_every else s;
++        return if (c < s and c >= p.s.session_min) c else if (s > from and s >= p.s.session_min) s else null;
+     }
+ 
+     /// Refused only when nothing is live and it waited `refuse_s` with its price still past usable less the hard floor.
+@@ -481,7 +485,7 @@ pub const Planner = struct {
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+             budget -|= end - x.done;
+             x.done = end;
+-            if (save) x.save_at = null;
++            if (save) x.save_at = p.savePoint(x.n, end);
+         }
+         for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
+             if (!x.damaged) try finals.append(p.gpa, x.key);
+@@ -528,7 +532,7 @@ pub const Planner = struct {
+             x.done = 0;
+             x.decoding = false;
+             x.long = x.n > p.s.long_prompt;
+-            x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
++            x.save_at = if (p.s.sessions) p.savePoint(x.n, 0) orelse snapshotPoint(x.n) else null;
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+diff --git a/zig/src/families/deepseek_v41/pf4k_test.zig b/zig/src/families/deepseek_v41/pf4k_test.zig
+index e5c74828..49a20d97 100644
+--- a/zig/src/families/deepseek_v41/pf4k_test.zig
++++ b/zig/src/families/deepseek_v41/pf4k_test.zig
+@@ -382,3 +382,7 @@ test {
+     _ = @import("index_scratch_test.zig");
+     _ = @import("request_admission_test.zig");
+ }
++
++test {
++    _ = @import("prefill_scratch_test.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/prefill_scratch.zig b/zig/src/families/deepseek_v41/prefill_scratch.zig
+new file mode 100644
+index 00000000..cfdc4451
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prefill_scratch.zig
+@@ -0,0 +1,103 @@
++//! Optional K4 scratch placement; role names, views and launches stay unchanged.
++const std = @import("std");
++const buffers = @import("buffers.zig");
++const calls = @import("block_calls.zig");
++
++pub const members = [_][]const u8{ "L.k4~q", "L.k4~z", "s.k4~ex.xg", "L.k4~o", "s.k4~ex.z" };
++const groups = [_]usize{ 0, 0, 0, 1, 1 };
++
++pub fn enabled(tbo: bool) bool {
++    const raw = std.c.getenv("TF_DSV41_PF_SCRATCH_ALIAS");
++    return active(if (raw) |v| std.mem.span(v) else null, tbo);
++}
++
++pub fn active(raw: ?[]const u8, tbo: bool) bool {
++    return !tbo and std.mem.eql(u8, raw orelse return false, "1");
++}
++
++fn member(role: []const u8) ?usize {
++    for (members, 0..) |name, i| if (std.mem.eql(u8, role, name)) return i;
++    return null;
++}
++
++pub const Layout = struct {
++    on: bool,
++    bytes: u64 = 0,
++    at: u64 = 0,
++    size: [2]u64 = @splat(0),
++    base: [2]?u64 = @splat(null),
++
++    pub fn init(p: *const buffers.Plan, on: bool) Layout {
++        var l: Layout = .{ .on = on };
++        for (p.sizes.keys(), p.sizes.values()) |role, bytes| {
++            if (std.mem.indexOf(u8, role, "k4~") == null) continue;
++            const n = std.mem.alignForward(u64, bytes, 256);
++            if (on) if (member(role)) |i| {
++                l.size[groups[i]] = @max(l.size[groups[i]], n);
++                continue;
++            };
++            l.bytes += n;
++        }
++        for (l.size) |n| l.bytes += n;
++        return l;
++    }
++
++    /// Called in plan order, exactly once per K4 role; off retains every original aligned offset.
++    pub fn next(l: *Layout, role: []const u8, bytes: u64) u64 {
++        if (l.on) if (member(role)) |i| {
++            const g = groups[i];
++            if (l.base[g]) |at| return at;
++            const at = l.at;
++            l.base[g] = at;
++            l.at += l.size[g];
++            return at;
++        };
++        const at = l.at;
++        l.at += std.mem.alignForward(u64, bytes, 256);
++        return at;
++    }
++};
++
++fn touches(x: calls.Arg, i: usize) bool {
++    return switch (x) {
++        .t, .opaque_table => |t| t.role == .buf and std.mem.eql(u8, t.role.buf, members[i]),
++        .list => |xs| for (xs) |y| {
++            if (touches(y, i)) break true;
++        } else false,
++        else => false,
++    };
++}
++
++fn disjoint(first: [members.len]?usize, last: [members.len]usize) !void {
++    for (first, 0..) |a, i| {
++        const ai = a orelse continue;
++        for (first[i + 1 ..], i + 1..) |b, j| {
++            const bj = b orelse continue;
++            if (groups[i] == groups[j] and !(last[i] < bj or last[j] < ai)) return error.ScratchLifetimeOverlap;
++        }
++    }
++}
++
++/// Runner.issue sends these members only to main; FIFO device order, not host completion, ends each lifetime.
++pub fn validate(cs: []const calls.Call) !void {
++    var first: [members.len]?usize = @splat(null);
++    var last: [members.len]usize = @splat(0);
++    for (cs, 0..) |c, seq| {
++        // Seg.run sets begin only at the window start and the top of its layer loop.
++        if (c.begin != .none) {
++            try disjoint(first, last);
++            first = @splat(null);
++            last = @splat(0);
++        }
++        for (members, 0..) |_, i| {
++            var used = false;
++            for (c.args) |x| used = used or touches(x.arg, i);
++            if (!used) continue;
++            if (c.side or c.defer_side or std.mem.startsWith(u8, c.name, "tf_dsv41_l2p"))
++                return error.ScratchAsyncLifetime;
++            if (first[i] == null) first[i] = seq;
++            last[i] = seq;
++        }
++    }
++    try disjoint(first, last);
++}
+diff --git a/zig/src/families/deepseek_v41/prefill_scratch_test.zig b/zig/src/families/deepseek_v41/prefill_scratch_test.zig
+new file mode 100644
+index 00000000..543472b2
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prefill_scratch_test.zig
+@@ -0,0 +1,226 @@
++//! Production K4 placement and launch lifetimes; no device allocation or model arithmetic is simulated.
++const std = @import("std");
++const t = std.testing;
++const scratch = @import("prefill_scratch.zig");
++const buffers = @import("buffers.zig");
++const calls = @import("block_calls.zig");
++const block = @import("block.zig");
++const bp = @import("block_prefill.zig");
++const ws = @import("forward_prefill_k4.zig");
++const check = @import("calls_check.zig");
++
++const cfg: @import("config.zig").Config = .{};
++const GmMode = @import("knob_types.zig").GmMode;
++const bare_members = [_][]const u8{ "L.q", "L.z", "s.ex.xg", "L.o", "s.ex.z" };
++
++fn layerCount(part: bp.Part) !usize {
++    return if (part == .encoder) @as(usize, try @import("ced.zig").decoderStart(&cfg)) + 1 else cfg.layers;
++}
++
++fn program(a: std.mem.Allocator, o: block.Options, rows: i64, start: i64, part: bp.Part) ![]calls.Call {
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const layers = try a.alloc(u32, try layerCount(part));
++    for (layers, 0..) |*l, i| l.* = @intCast(i);
++    const big = rows > o.prefill_rows;
++    const plan_options = if (big) ws.k4Options(o) else o;
++    const cs = if (part == .encoder)
++        try bp.emitReplay(a, &cfg, &w, plan_options, layers, rows, start, part)
++    else
++        try bp.emitPrefill(a, &cfg, &w, plan_options, layers, rows, start, false);
++    return if (big) bp.ownCalls(a, cs, ws.K4.tag) else cs;
++}
++
++fn productionValidate(cs: []const calls.Call, big: bool, alias: bool) !void {
++    var state: @import("forward_prefill.zig").State = .{};
++    state.k4ws.ready = true;
++    state.k4ws.alias = alias;
++    var f: @import("forward.zig").Forward = undefined;
++    f.prefill_state = &state;
++    try ws.acquireSegment(&f, big, cs);
++}
++
++fn hasRole(arg: calls.Arg, role: []const u8) bool {
++    return switch (arg) {
++        .t, .opaque_table => |tensor| tensor.role == .buf and std.mem.eql(u8, role, tensor.role.buf),
++        .list => |xs| for (xs) |x| {
++            if (hasRole(x, role)) break true;
++        } else false,
++        else => false,
++    };
++}
++
++fn inspectProgram(cs: []const calls.Call, part: bp.Part, big: bool) !void {
++    try scratch.validate(cs);
++    try productionValidate(cs, big, true);
++    const members = if (big) scratch.members else bare_members;
++    const count = try layerCount(part);
++    var boundaries: usize = 0;
++    var seen: [scratch.members.len]bool = @splat(false);
++    for (cs) |c| {
++        if (c.begin != .none) {
++            if (boundaries > 0) for (seen) |v| try t.expect(v);
++            try t.expectEqual(if (boundaries == 0) calls.Begin.window else calls.Begin.layer, c.begin);
++            boundaries += 1;
++            seen = @splat(false);
++        }
++        for (members, 0..) |role, i| for (c.args) |x| {
++            seen[i] = seen[i] or hasRole(x.arg, role);
++        };
++        if (!big) for (scratch.members) |role| for (c.args) |x| try t.expect(!hasRole(x.arg, role));
++    }
++    try t.expectEqual(count, boundaries);
++    // An encoder's last layer emits only its site/compressor/stash; full prefill completes every layer.
++    for (seen) |v| try t.expectEqual(part != .encoder, v);
++}
++
++fn options(rank: u32, gm: GmMode, profile: usize) block.Options {
++    return .{
++        .rank = rank,
++        .gm_v2 = gm,
++        .limit = 1 << 20,
++        .rope_rows = (1 << 20) + 2048,
++        .index_budget = 64 << 20,
++        .taps = true,
++        .branches = profile > 0,
++        .pf_overlap = if (profile > 0) 4 else 0,
++        .pf_overlap_site = profile > 1,
++        .r1 = profile == 3,
++        .mhc_defer = profile == 3,
++    };
++}
++
++test "K4 scratch: both ranks encoder and full passes preserve lifetimes for every MoE mode and resumed start" {
++    for ([_]u32{ 0, 1 }) |rank| for ([_]bp.Part{ .encoder, .whole }) |part| {
++        for ([_]GmMode{ .off, .one, .split }) |gm| {
++            for ([_]i64{ 2049, 3072, 4095, 4096 }) |rows| {
++                for ([_]i64{ 0, 2047, 2048, 2049, 8192, 131072 }) |start| for (0..4) |profile| {
++                    var arena = std.heap.ArenaAllocator.init(t.allocator);
++                    defer arena.deinit();
++                    const cs = try program(arena.allocator(), options(rank, gm, profile), rows, start, part);
++                    try inspectProgram(cs, part, true);
++                    var async = false;
++                    for (cs) |c| async = async or c.side or c.defer_side;
++                    if (profile > 0) try t.expect(async);
++                };
++            }
++        }
++    };
++}
++
++test "K4 scratch: consecutive full ragged and legacy chunks retain distinct workspace lifetimes" {
++    for ([_]u32{ 0, 1 }) |rank| for ([_]bp.Part{ .encoder, .whole }) |part| {
++        for ([_]GmMode{ .off, .one, .split }) |gm| {
++            var arena = std.heap.ArenaAllocator.init(t.allocator);
++            defer arena.deinit();
++            const a = arena.allocator();
++            var sequence: std.ArrayList(calls.Call) = .empty;
++            var state: @import("forward_prefill.zig").State = .{};
++            state.k4ws.ready = true;
++            state.k4ws.alias = true;
++            var f: @import("forward.zig").Forward = undefined;
++            f.prefill_state = &state;
++            var start: i64 = 2047;
++            for ([_]i64{ 4096, 3073, 4096, 2049, 2048 }) |rows| {
++                const cs = try program(a, options(rank, gm, 3), rows, start, part);
++                try inspectProgram(cs, part, rows > 2048);
++                try ws.acquireSegment(&f, rows > 2048, cs);
++                try sequence.appendSlice(a, cs);
++                start += rows;
++            }
++            try scratch.validate(sequence.items);
++            try productionValidate(sequence.items, true, true);
++        }
++    };
++}
++
++fn expectRejected(expected: anyerror, cs: []const calls.Call) !void {
++    try t.expectError(expected, scratch.validate(cs));
++    try t.expectError(expected, productionValidate(cs, true, true));
++    try productionValidate(cs, true, false);
++    try productionValidate(cs, false, true);
++}
++
++test "K4 scratch: unjoined side-stream use and interleaved live members are rejected before launches" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cs = try program(a, .{ .gm_v2 = .one, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048 }, 4096, 0, .encoder);
++    try scratch.validate(cs);
++    // Moving the actual query producer to a side stream leaves its device work pending after host return.
++    var changed = false;
++    for (cs) |*c| {
++        if (!std.mem.eql(u8, c.name, "_rope")) continue;
++        c.side = true;
++        try expectRejected(error.ScratchAsyncLifetime, cs);
++        c.side = false;
++        c.defer_side = true;
++        try expectRejected(error.ScratchAsyncLifetime, cs);
++        c.defer_side = false;
++        const original_name = c.name;
++        c.name = "tf_dsv41_l2p.planted";
++        try expectRejected(error.ScratchAsyncLifetime, cs);
++        c.name = original_name;
++        changed = true;
++        break;
++    }
++    try t.expect(changed);
++    // One real tensor added to the query's consumer makes its alias live in the same launch.
++    const arg: calls.Arg = .{ .t = .{ .role = .{ .buf = "L.k4~z" }, .dt = .bf16, .shape = &.{1}, .stride = &.{1} } };
++    changed = false;
++    for (cs) |*c| {
++        if (!std.mem.eql(u8, c.name, "_rope")) continue;
++        const args = try a.alloc(calls.Named, c.args.len + 1);
++        @memcpy(args[0..c.args.len], c.args);
++        args[c.args.len] = .{ .arg = arg };
++        c.args = args;
++        try expectRejected(error.ScratchLifetimeOverlap, cs);
++        changed = true;
++        break;
++    }
++    try t.expect(changed);
++}
++
++test "K4 scratch: flag off offsets are unchanged and flag on shares only the proven regions" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var p: buffers.Plan = .{ .a = a };
++    try p.add(try program(a, .{ .gm_v2 = .one, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048 }, 4096, 0, .encoder));
++    var off = scratch.Layout.init(&p, false);
++    var on = scratch.Layout.init(&p, true);
++    var legacy: u64 = 0;
++    var found: [scratch.members.len]bool = @splat(false);
++    var offsets: [scratch.members.len]u64 = undefined;
++    for (p.sizes.keys(), p.sizes.values()) |role, bytes| {
++        if (std.mem.indexOf(u8, role, ws.K4.tag) == null) continue;
++        try t.expectEqual(legacy, off.next(role, bytes));
++        legacy += std.mem.alignForward(u64, bytes, 256);
++        const at = on.next(role, bytes);
++        try t.expectEqual(@as(u64, 0), at % 256);
++        try t.expect(at + bytes <= on.bytes);
++        for (scratch.members, 0..) |name, i| if (std.mem.eql(u8, role, name)) {
++            found[i] = true;
++            offsets[i] = at;
++        };
++    }
++    try t.expectEqual(legacy, off.bytes);
++    try t.expectEqual(ws.planBytes(&p), off.bytes);
++    try t.expectEqual(off.bytes, off.at);
++    try t.expectEqual(on.bytes, on.at);
++    for (found) |v| try t.expect(v);
++    try t.expectEqual(offsets[0], offsets[1]);
++    try t.expectEqual(offsets[0], offsets[2]);
++    try t.expectEqual(offsets[3], offsets[4]);
++    try t.expect(offsets[0] != offsets[3]);
++    try t.expectEqual(@as(u64, 214 << 20), off.bytes - on.bytes);
++}
++
++test "K4 scratch: explicit opt in only, and TBO leaves its in flight namespaces unchanged" {
++    try t.expect(!scratch.active(null, false));
++    try t.expect(!scratch.active("0", false));
++    try t.expect(!scratch.active("true", false));
++    try t.expect(scratch.active("1", false));
++    try t.expect(!scratch.active("1", true));
++}
+diff --git a/zig/src/families/deepseek_v41/review_workspace_test.zig b/zig/src/families/deepseek_v41/review_workspace_test.zig
+index be2a94db..3d9e7fef 100644
+--- a/zig/src/families/deepseek_v41/review_workspace_test.zig
++++ b/zig/src/families/deepseek_v41/review_workspace_test.zig
+@@ -116,3 +116,135 @@ fn mappingCase(a: std.mem.Allocator) !void {
+ test "Completion ownership: failed workspace mapping publication unwinds every partial external binding" {
+     try t.checkAllAllocationFailures(t.allocator, mappingCase, .{});
+ }
++
++test "Completion ownership: K4 acquire binds the alias layout and releases every name after completion" {
++    const scratch = @import("prefill_scratch.zig");
++    var d = mock.init();
++    var runner: run.Runner = .{ .gpa = t.allocator, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
++    defer runner.deinit();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    var plan: @import("buffers.zig").Plan = .{ .a = arena.allocator() };
++    for (scratch.members, [_]u64{ 64, 512, 128, 256, 1024 }) |role, bytes|
++        try plan.sizes.put(arena.allocator(), role, bytes);
++    var state: pf.State = .{};
++    state.k4ws = .{ .plan = plan, .alias = true, .allocs = 4, .releases = 4 };
++    var f: fwd.Forward = undefined;
++    f.prefill_state = &state;
++    f.runner = &runner;
++    defer {
++        mock.fail_sync = false;
++        ws.k4Release(&f) catch unreachable;
++    }
++    try ws.k4Acquire(&f);
++    try t.expectEqual(@as(u64, 1536), state.k4ws.bytes);
++    try t.expectEqual(runner.addressOf(scratch.members[0]), runner.addressOf(scratch.members[1]));
++    try t.expectEqual(runner.addressOf(scratch.members[0]), runner.addressOf(scratch.members[2]));
++    try t.expectEqual(runner.addressOf(scratch.members[3]), runner.addressOf(scratch.members[4]));
++    mock.fail_sync = true;
++    try t.expectError(error.NotReady, ws.k4Release(&f));
++    for (scratch.members) |role| try t.expect(runner.addressOf(role) != null);
++    try t.expect(state.k4ws.buf != null);
++    mock.fail_sync = false;
++    try ws.k4Release(&f);
++    for (scratch.members) |role| try t.expect(runner.addressOf(role) == null);
++    try t.expectEqual(mock.allocated, mock.freed);
++    try t.expectEqual(@as(usize, 0), mock.early_free);
++}
++
++test "K4 remainder splitting caps sub-4K replay tails at prefill_rows bounded by seg" {
++    try t.expectEqual(@as(usize, 4096), pf.singleRows(6000, .replay, 2048, 4096));
++    try t.expectEqual(@as(usize, 2048), pf.singleRows(3500, .replay, 2048, 4096));
++    try t.expectEqual(@as(usize, 1452), pf.singleRows(1452, .replay, 2048, 4096));
++    try t.expectEqual(@as(usize, 3500), pf.singleRows(3500, .full, 2048, 4096));
++    try t.expectEqual(@as(usize, 1024), pf.singleRows(1500, .replay, 2048, 1024));
++    try t.expectApproxEqAbs(@as(f64, 6.5), try ws.retainFloorGiB(), 1e-9);
++}
++
++test "K4 retention respects retain floor, re-checks memory in wsAgreedWith, and evicts on graph pressure" {
++    const graphs = @import("graphs.zig");
++    const FakeAgree = struct {
++        peer_ok: bool = true,
++        calls: usize = 0,
++        last_vote: bool = false,
++        fn all(ctx: *anyopaque, ok: bool) anyerror!bool {
++            const s: *@This() = @ptrCast(@alignCast(ctx));
++            s.calls += 1;
++            s.last_vote = ok;
++            return ok and s.peer_ok;
++        }
++    };
++    var d = mock.init();
++    var runner: run.Runner = .{ .gpa = t.allocator, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
++    defer runner.deinit();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    var plan: @import("buffers.zig").Plan = .{ .a = arena.allocator() };
++    try plan.sizes.put(arena.allocator(), "w.k4~one", 256);
++    var state: pf.State = .{ .ws_fallbacks = 4 };
++    state.k4ws = .{ .plan = plan, .allocs = 4, .releases = 4 };
++    var f: fwd.Forward = undefined;
++    f.prefill_state = &state;
++    f.runner = &runner;
++    ws.registerEvict(&f);
++    defer {
++        ws.unregisterEvict(&f);
++        ws.k4FreeNow(&f) catch unreachable;
++    }
++
++    var fa: FakeAgree = .{};
++    const ag: graphs.gc.Agree = .{ .ctx = &fa, .all = FakeAgree.all };
++
++    // Retain above retain floor (6.5 GiB); free below retain floor even if above wsFloor (4.75 GiB).
++    try ws.k4Acquire(&f);
++    try ws.k4ReleaseWith(&f, 6.80, 6.50, ag);
++    try t.expect(state.k4ws.buf != null);
++    try t.expect(runner.addressOf("w.k4~one") != null);
++    try t.expectEqual(@as(usize, 0), mock.freed);
++
++    // wsAgreedWith re-checks memory even while retained, freeing workspace when a rank dips below hard floor.
++    try t.expect(try ws.wsAgreedWith(&f, 5.20, 4.75, ag));
++    try t.expect(state.k4ws.buf != null);
++    try t.expect(!(try ws.wsAgreedWith(&f, 4.50, 4.75, ag)));
++    try t.expect(state.k4ws.buf == null);
++    try t.expect(runner.addressOf("w.k4~one") == null);
++    try t.expectEqual(mock.allocated, mock.freed);
++
++    // Below retain floor frees on release; peer disagreement frees on release.
++    try ws.k4Acquire(&f);
++    try ws.k4ReleaseWith(&f, 5.80, 6.50, ag);
++    try t.expect(state.k4ws.buf == null);
++    try ws.k4Acquire(&f);
++    fa.peer_ok = false;
++    try ws.k4ReleaseWith(&f, 7.50, 6.50, ag);
++    try t.expect(state.k4ws.buf == null);
++    fa.peer_ok = true;
++
++    // Graph pressure triggers k4Evict; in_use blocks it; evicted rank still joins k4Release collective.
++    try ws.k4Acquire(&f);
++    state.k4ws.in_use = true;
++    try t.expect(!ws.k4Evict(&f));
++    try t.expect(state.k4ws.buf != null);
++    state.k4ws.in_use = false;
++
++    const Probe = struct {
++        var k4: *ws.K4 = undefined;
++        fn avail() ?f64 {
++            return if (k4.buf != null) 4.50 else 6.80;
++        }
++    };
++    Probe.k4 = &state.k4ws;
++    const saved_rule = graphs.rule;
++    defer graphs.rule = saved_rule;
++    graphs.rule = .{ .keep_gib = 4.8125, .cost_gib = 0.0625 };
++    try t.expect(graphs.roomWith(Probe.avail));
++    try t.expect(state.k4ws.buf == null);
++    try t.expect(state.k4ws.evicted);
++    try t.expectEqual(mock.allocated, mock.freed);
++
++    const calls_before = fa.calls;
++    try ws.k4ReleaseWith(&f, 7.50, 6.50, ag);
++    try t.expectEqual(calls_before + 1, fa.calls);
++    try t.expect(!fa.last_vote);
++    try t.expect(!state.k4ws.evicted);
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index a4bea8f8..47bf8400 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const api = @import("engine_api");
+ const kv = @import("kv");
+ const target = @import("target.zig");
++const graphs = @import("graphs.zig");
+ const sg = @import("sessions_gpu.zig");
+ 
+ const sched = kv.sched;
+@@ -91,10 +92,17 @@ pub const SchedHost = struct {
+         h.cur = ask;
+         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
+         const before = h.p.counts;
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
++        var v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
++        if (h.p.counts.mem_waits > before.mem_waits and graphs.evictLowMemory()) {
++            h.p.counts = before;
++            v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
++                words.* = @errorName(e);
++                return .refuse;
++            };
++        }
+         h.logWait(ask, v, before);
+         switch (v) {
+             .admit => |a| {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5623a7b7..7f68a4b9 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -152,7 +152,10 @@ pub const Served = struct {
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
++        const copy_policy = try @import("draft/copy_policy.zig").Settings.fromEnv(&calib_env.env);
++        var lane_model = try s.x.model(s.arena.allocator(), 64);
++        copy_policy.apply(m.pass != null, &lane_model);
++        s.cfg = try lanes.Config.init(gpa, lane_model, slot_cap, slot_cap - 1);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+@@ -188,7 +191,8 @@ pub const Served = struct {
+         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
+         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
+         s.lookup = null;
+-        const ls = try lookup.Settings.fromEnv();
++        const ls = copy_policy.lookup(m.pass != null, try lookup.Settings.fromEnv());
++        if (copy_policy.suppressed(m.pass != null)) std.log.info("dsv41 copies: disabled beside the loaded draft head", .{});
+         if (ls.plan) {
+             const pl = try gpa.create(lookup.Planner);
+             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index ad900117..2f30a3b6 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -40,6 +40,8 @@ pub const Options = struct {
+     delta: bool = false,
+     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
+     several: bool = false,
++    /// TF_DSV41_SESSION_LCP_RESUME=1: prompt checkpoints every this many tokens (kv/lcp.zig; null: off)
++    lcp_every: ?u64 = null,
+ };
+ 
+ fn flag(name: [:0]const u8) !bool {
+@@ -48,7 +50,8 @@ fn flag(name: [:0]const u8) !bool {
+ 
+ /// The store's policy from the family's options: an unset residency stays unlimited, as sessions.Policy reads null.
+ fn policy(o: Options) sessions.store.Policy {
+-    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta };
++    const anchors: ?u32 = if (o.lcp_every != null) kv.lcp.checkpoint_kind else null;
++    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta, .anchor_kind = anchors };
+ }
+ 
+ test "the default session options keep idle chats unlimited; an explicit 0 keeps none" {
+@@ -58,6 +61,8 @@ test "the default session options keep idle chats unlimited; an explicit 0 keeps
+     const zero = policy(.{ .resident = 0, .resident_bytes = 0 });
+     try std.testing.expectEqual(@as(?u32, 0), zero.chats);
+     try std.testing.expectEqual(@as(?u64, 0), zero.resident_bytes);
++    try std.testing.expectEqual(@as(?u32, null), unset.anchor_kind);
++    try std.testing.expectEqual(@as(?u32, kv.lcp.checkpoint_kind), policy(.{ .lcp_every = 272 }).anchor_kind);
+ }
+ 
+ pub fn optionsFromEnv() !Options {
+@@ -74,6 +79,7 @@ pub fn optionsFromEnv() !Options {
+     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
+     o.delta = try flag("TF_DSV41_SESSION_DELTA");
+     o.several = try flag("TF_DSV41_SESSION_SLOTS");
++    o.lcp_every = try kv.lcp.fromEnv();
+     return o;
+ }
+ 
+@@ -106,6 +112,8 @@ pub const Sessions = struct {
+     /// full mode: the drafter's rings ride in the snapshot; a restore sets the pass's context start through `ds_set`
+     ds_rings: bool = false,
+     ds_set: ?DsSet = null,
++    /// TF_DSV41_SESSION_LCP_RESUME: the checkpoint spacing (null: off)
++    lcp_every: ?u64 = null,
+ 
+     pub const DsSet = struct { ctx: *anyopaque, set: *const fn (ctx: *anyopaque, slot: u32, valid: u64) void, get: ?*const fn (*anyopaque, u32) u64 = null };
+ 
+@@ -115,7 +123,7 @@ pub const Sessions = struct {
+         if (kx.slots.len != shape.slots) return error.SlotRange;
+         const s = try gpa.create(Sessions);
+         errdefer gpa.destroy(s);
+-        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
++        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa), .lcp_every = o.lcp_every };
+         errdefer s.names.deinit();
+         const na = s.names.allocator();
+         s.hist = try na.alloc(std.ArrayList(i32), shape.slots);
+@@ -394,7 +402,7 @@ pub const Sessions = struct {
+         const snap = try s.snapshot();
+         var bounded = snap.bounded();
+         bounded.logical_bytes = snap.measure;
+-        const id = s.store.save(s.kx.slot, bounded, h.items, s.tag(), prompt_kind) catch |e| {
++        const id = s.store.save(s.kx.slot, bounded, h.items, s.tag(), kv.lcp.kindAt(s.lcp_every, h.items.len, prompt_kind)) catch |e| {
+             Snap.release(snap);
+             return e;
+         };
+@@ -424,8 +432,13 @@ pub const Sessions = struct {
+         return (try @import("request_admission.zig").resumeRequest(s, prompt, max_new orelse 0)).at;
+     }
+ 
+-    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
++    /// The longest saved entry strictly prefixing `prompt` (null: none); LCP resume: never inside an image's positions.
+     pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
++        if (s.lcp_every == null) return s.findAny(prompt);
++        return kv.lcp.outsideImages(prompt, s, findAny, &@import("image_opts.zig").isVid);
++    }
++
++    fn findAny(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
+         const ids = try s.gpa.alloc(i32, prompt.len);
+         defer s.gpa.free(ids);
+         for (ids, prompt) |*d, t| d.* = @intCast(t);
+@@ -447,11 +460,25 @@ pub const Sessions = struct {
+         try s.f.sendSessAdmit(need, spills);
+         try s.applyAdmit(need, spills);
+         s.ds_valid[s.cur()] = 0;
++        s.logDivergence(prompt, if (hit) |h| h.pos else 0) catch {};
+         var r = try s.resumeHit(prompt, hit);
+         r.miss = miss;
+         return r;
+     }
+ 
++    /// A miss line: the prompt left every stored entry at least miss_log_min tokens past where it resumes.
++    fn logDivergence(s: *Sessions, prompt: []const u32, at: u64) !void {
++        if (quiet) return;
++        const ids = try s.gpa.alloc(i32, prompt.len);
++        defer s.gpa.free(ids);
++        for (ids, prompt) |*d, t| d.* = @intCast(t);
++        const d = try s.store.diverge(s.tag(), ids);
++        if (d.stored == 0 or d.at < at + miss_log_min) return;
++        std.log.scoped(.dsv41).info("sessions: slot {d}: a {d}-token prompt diverged at token {d} (stored {d}); it prefills from {d}", .{ s.cur(), prompt.len, d.at, d.stored, at });
++    }
++
++    const miss_log_min: u64 = 1024;
++
+     fn resumeHit(s: *Sessions, prompt: []const u32, hit: ?sessions.store.Hit) !Resumed {
+         const h = hit orelse return .{};
+         const n = prompt.len;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 8ca9aeb9..9c959bd1 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -138,6 +138,12 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_RELEASE_PREVIEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+                         .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_ROT_FOLD", .scope = .dsv41, .kind = .uint, .trim = " ", .max = 3, .forms = "0..3" },
++            .{ .name = "TF_DSV41_PF_SCRATCH_ALIAS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_NO_COPIES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_DEPTH_OVERHEAD_MS", .scope = .dsv41, .kind = .real, .trim = " ", .min_real = 0.0, .max_real = 100.0, .forms = "a finite ms amount from 0 to 100" },
++            .{ .name = "TF_DSV41_SESSION_LCP_RESUME", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_SESSION_LCP_EVERY", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 16, .forms = "a whole token count, a multiple of 16 (default 32768)" },
++            .{ .name = "TF_DSV41_PF_WS_RETAIN_FLOOR_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .min_real = 0.0, .forms = "a finite GiB amount of at least 0" },
+ .{ .name = "TF_DSV41_EXPERT_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a positive GiB budget for the NVMe expert slab cache" },
+             .{ .name = "TF_DSV41_EXPERT_PACK", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a directory path for experts.nvme and experts.idx" },
+         };
+diff --git a/zig/src/sessions/diverge.zig b/zig/src/sessions/diverge.zig
+new file mode 100644
+index 00000000..10b6e661
+--- /dev/null
++++ b/zig/src/sessions/diverge.zig
+@@ -0,0 +1,105 @@
++//! Where a prompt leaves the stored entries: the session miss line's numbers (prefix.Index's paths and tails).
++
++const std = @import("std");
++const prefix = @import("prefix.zig");
++const Digest = prefix.Digest;
++const none = prefix.none;
++
++/// A prompt's first token no stored path holds (`at`) and the longest entry sharing tokens [0, at) (`stored`).
++pub const Divergence = struct {
++    at: u64 = 0,
++    stored: u64 = 0,
++
++    fn take(d: *Divergence, at: u64, stored: u64) void {
++        if (stored == 0) return;
++        if (at > d.at or d.stored == 0 or (at == d.at and stored > d.stored)) d.* = .{ .at = at, .stored = stored };
++    }
++};
++
++fn common(a: []const i32, b: []const i32) u64 {
++    const n = @min(a.len, b.len);
++    for (0..n) |i| if (a[i] != b[i]) return i;
++    return n;
++}
++
++/// Prompt against index x's tag paths (a page's tokens compared while RAM holds them); digests: its chain.
++pub fn diverge(x: anytype, tag: u32, prompt: []const i32, digests: []const Digest) !Divergence {
++    const full: u32 = @intCast(prompt.len / x.page);
++    const r = x.by_digest.get(prefix.root(tag)) orelse return .{};
++    // the deepest node on the prompt's path, as Index.find
++    var lo: u32 = 0;
++    var hi: u32 = full;
++    while (lo < hi) {
++        const mid = lo + (hi - lo + 1) / 2;
++        if (x.by_digest.contains(digests[mid - 1])) lo = mid else hi = mid - 1;
++    }
++    const n: u32 = if (lo == 0) r else x.by_digest.get(digests[lo - 1]).?;
++    const at: u64 = @as(u64, lo) * x.page;
++    const rest = prompt[@intCast(at)..];
++    var best: Divergence = .{ .at = at };
++    var e = x.nodes.items[n].first_entry;
++    while (e != none) : (e = x.entries.items[e].next_at) {
++        const en = &x.entries.items[e];
++        best.take(at + common(en.tail, rest), en.pos);
++    }
++    var c = x.nodes.items[n].first_child;
++    while (c != none) : (c = x.nodes.items[c].next_sib) {
++        const ch = &x.nodes.items[c];
++        if (ch.sub_all == 0) continue;
++        best.take(at + if (ch.tokens) |t| common(t, rest) else 0, try longest(x, c));
++    }
++    return best;
++}
++
++/// The longest entry's pos in node n's subtree.
++fn longest(x: anytype, n: u32) !u64 {
++    var stack: std.ArrayList(u32) = .empty;
++    defer stack.deinit(x.gpa);
++    try stack.append(x.gpa, n);
++    var m: u64 = 0;
++    while (stack.pop()) |k| {
++        const nd = &x.nodes.items[k];
++        var e = nd.first_entry;
++        while (e != none) : (e = x.entries.items[e].next_at) m = @max(m, x.entries.items[e].pos);
++        var c = nd.first_child;
++        while (c != none) : (c = x.nodes.items[c].next_sib) if (x.nodes.items[c].sub_all > 0) try stack.append(x.gpa, c);
++    }
++    return m;
++}
++
++const T = prefix.Index(u64);
++
++fn add(x: *T, ids: []const i32) !void {
++    var d: [64]Digest = undefined;
++    prefix.chain(7, ids, x.page, d[0 .. ids.len / x.page]);
++    _ = try x.insert(7, ids, d[0 .. ids.len / x.page], true, 0);
++}
++
++fn divergeOf(x: *T, prompt: []const i32) !Divergence {
++    var d: [64]Digest = undefined;
++    prefix.chain(7, prompt, x.page, d[0 .. prompt.len / x.page]);
++    return diverge(x, 7, prompt, d[0 .. prompt.len / x.page]);
++}
++
++test "divergence: the first token past every stored path, inside a page and at a tail, with the longest sharer" {
++    const gpa = std.testing.allocator;
++    var x = T.init(gpa, 16);
++    defer x.deinit();
++    var chat: [300]i32 = undefined;
++    for (&chat, 0..) |*t, i| t.* = @intCast(i + 1);
++    try std.testing.expectEqual(Divergence{}, try divergeOf(&x, &chat));
++    try add(&x, chat[0..40]);
++    try add(&x, chat[0..250]);
++    try add(&x, chat[0..120]);
++    var p = chat;
++    p[100] = -1; // inside a page past the 40-token entry: the 250- and 120-token entries both share 100 tokens
++    try std.testing.expectEqual(Divergence{ .at = 100, .stored = 250 }, try divergeOf(&x, &p));
++    p = chat;
++    p[37] = -1; // inside the 40-token entry's tail
++    try std.testing.expectEqual(Divergence{ .at = 37, .stored = 250 }, try divergeOf(&x, &p));
++    p = chat;
++    p[0] = -1;
++    try std.testing.expectEqual(Divergence{ .at = 0, .stored = 250 }, try divergeOf(&x, &p));
++    // a longer prompt holding every entry: nothing past the longest
++    try std.testing.expectEqual(Divergence{ .at = 250, .stored = 250 }, try divergeOf(&x, &chat));
++}
+diff --git a/zig/src/sessions/portable_test.zig b/zig/src/sessions/portable_test.zig
+index 0f1b6415..4da1c97d 100644
+--- a/zig/src/sessions/portable_test.zig
++++ b/zig/src/sessions/portable_test.zig
+@@ -9,5 +9,6 @@ test {
+     _ = @import("pool.zig");
+     _ = @import("pagestore.zig");
+     _ = @import("prefix.zig");
++    _ = @import("diverge.zig");
+     _ = @import("format.zig");
+ }
+diff --git a/zig/src/sessions/prefix.zig b/zig/src/sessions/prefix.zig
+index a02b20f7..2ce03ebb 100644
+--- a/zig/src/sessions/prefix.zig
++++ b/zig/src/sessions/prefix.zig
+@@ -42,6 +42,7 @@ pub fn entryKey(node: Digest, pos: u64, tail: []const i32) Digest {
+ }
+ 
+ pub const Tier = enum { ram, any };
++pub const Divergence = @import("diverge.zig").Divergence;
+ 
+ pub fn Index(comptime Extra: type) type {
+     return struct {
+@@ -365,6 +366,8 @@ pub fn Index(comptime Extra: type) type {
+             return out;
+         }
+ 
++        pub const diverge = @import("diverge.zig").diverge;
++
+         /// A newer entry of id's chain holds every position it does (tier .ram: in RAM), so id need not be written.
+         pub fn covered(x: *Self, id: u32, tier: Tier) bool {
+             const e = &x.entries.items[id];
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index 3306a4aa..49b24080 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -23,6 +23,7 @@ pub const reconcile_split = @import("reconcile_split.zig");
+ test {
+     _ = @import("restore.zig");
+     _ = @import("prefix_fail_test.zig");
++    _ = @import("diverge.zig");
+     _ = @import("store_residency_linux_test.zig");
+     _ = @import("store_residency_test.zig");
+     _ = @import("store_failure_test.zig");
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 4bec3456..0b391635 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -45,6 +45,8 @@ pub const Policy = struct {
+     delta: bool = true,
+     /// parks and restores on the tier thread (settled by the plan)
+     async_io: bool = false,
++    /// entries of this kind (a family's prompt checkpoints) share their chat's recency and are dropped, never parked
++    anchor_kind: ?u32 = null,
+ };
+ 
+ pub const Extra = struct {
+@@ -169,6 +171,21 @@ pub const Store = struct {
+         return .{ .id = id, .ram = e.ram, .pos = e.pos };
+     }
+ 
++    /// Where prompt leaves everything stored under tag, and the longest entry sharing that much.
++    pub fn diverge(s: *Store, tag: u32, prompt: []const i32) !prefix.Divergence {
++        const d = try s.digests(tag, prompt);
++        return s.index.diverge(tag, prompt, d);
++    }
++
++    /// A RAM entry's older checkpoints (policy.anchor_kind) take its recency, before it does.
++    pub fn touchAnchors(s: *Store, id: u32) !void {
++        const k = s.policy.anchor_kind orelse return;
++        var m: std.ArrayList(u32) = .empty;
++        defer m.deinit(s.gpa);
++        _ = try s.index.members(id, &m, usedOf);
++        for (m.items) |o| if (s.index.get(o).extra.kind == k) s.touch(o);
++    }
++
+     pub fn link(s: *Store, id: u32) void {
+         const x = &s.index.get(id).extra;
+         x.older = s.newest;
+@@ -439,6 +456,10 @@ pub const Store = struct {
+             s.stats.covered_drops += 1;
+             return null;
+         }
++        if (s.policy.anchor_kind) |k| if (e.extra.kind == k) {
++            try s.drop(id);
++            return null;
++        };
+         if (s.disk) |d| if (d.accepts(e.pos)) {
+             const j = try s.beginPark(id) orelse return null;
+             if (!s.policy.async_io) _ = try s.settle(j);
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index cb3e2dd4..26802e6e 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -83,6 +83,7 @@ pub fn restoreRam(s: *Store, id: u32, slot: *Slot) !Bounded {
+         try slot.push(dst);
+     }
+     if (e.extra.origin) |o| slot.origin = .{ .key = o.key, .pages = @min(o.pages, full) };
++    try s.touchAnchors(id);
+     s.touch(id);
+     s.stats.hits_ram += 1;
+     return e.extra.bounded.?;
+

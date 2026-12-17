@@ -1,0 +1,735 @@
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..3c146330 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -330,6 +330,7 @@ pub const Batch = struct {
+         defer b.lap(&tk, &b.stats.keep_ns);
+         if (accepted >= p.n) return error.BadWindow;
+         const f = b.f;
++        if (f.expert_slab) |slab| slab.rollbackRejectedHeat(p.a, p.n, accepted);
+         if (b.sess) |x| try x.reserveAt(slot, p.ids[0 .. accepted + 1]);
+         var pt = WinProf.start(b.prof);
+         defer pt.endAs(.keep);
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index a9a261aa..c8267948 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -288,7 +288,7 @@ pub fn moe(e: *E, L: u32) !void {
+                 xg,          xu,          xd,              k2_g,            k2_u,            k2_d,        uids,
+                 ucount,      members,     z,               svh_g,           svh_u,           suh_d,       svh_d,
+                 y,           cw,          out,             ticket,          .{ .i = D },     .{ .i = I }, .{ .i = P },
+-                .{ .i = Et }, .{ .i = gu[0] }, .{ .i = gu[1] }, .{ .i = dn[0] }, .{ .i = dn[1] }, limit,
++                .{ .i = Et }, .{ .i = gu[0] }, .{ .i = gu[1] }, .{ .i = dn[0] }, .{ .i = dn[1] }, limit, x,
+             });
+             return;
+         }
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index 9a81a42e..87c8a14b 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -22,6 +22,8 @@ const Pack = @import("pack.zig").Pack;
+ const Config = @import("config.zig").Config;
+ const run = @import("run.zig");
+ const calls = @import("block_calls.zig");
++const wide = @import("block_wide.zig");
++const rg = @import("dsv41_kernels").ops.rg;
+ const exl3 = cuda.qlinear.block.experts;
+ 
+ const log = std.log.scoped(.dsv41_slab);
+@@ -480,11 +482,48 @@ pub const Slab = struct {
+     split_wts_host: []f32,
+     split_wts_dev: u64,
+     ticket_gu_miss_dev: u64 = 0,
+-    cold_prune_max: f32 = 0.0, // TF_DSV41_SLAB_PRUNE_MAX (0=off; e.g. 0.08 prunes cold experts <= 8% routed share)
+-    cold_prune_cov: f32 = 0.85, // TF_DSV41_SLAB_PRUNE_COV (min retained routed weight fraction per row, >= 3 experts)
++    cold_prune_max: f32 = 0.0, // TF_DSV41_SLAB_PRUNE_MAX (0=off; e.g. 0.12 prunes cold experts <= 12% routed share)
++    cold_prune_cov: f32 = 0.85, // TF_DSV41_SLAB_PRUNE_COV (min retained routed weight fraction per token, >= 3 experts)
+     dec_split_overlaps: u64 = 0,
+     dec_pruned_misses: u64 = 0,
+ 
++    // Cross-Layer L->L+1 Look-Ahead Router Prefetch (STBLarge steal #1, 100% lossless)
++    la_max: u32 = 0, // TF_DSV41_SLAB_LOOKAHEAD (0=off; default 3 predicted cold experts/layer)
++    la_stream: ?cuda.Stream = null,
++    la_ev: ?cuda.Event = null,
++    la_pick_host: []i32, // pinned DEVICEMAP [64 * 16]
++    la_pick_dev: u64 = 0,
++    la_wts_host: []f32, // pinned DEVICEMAP [64 * 16]
++    la_wts_dev: u64 = 0,
++    la_lg_dev: u64 = 0, // [64 * 384] f32 scratch
++    la_cnt_dev: u64 = 0, // [128] i32 scratch (self-cleaning)
++    la_gate_dev: []u64, // [num_layers] cached L{L}.moe.gate dev ptrs
++    la_bias_dev: []u64, // [num_layers] cached L{L}.moe.bias dev ptrs
++    la_weights_cached: bool = false,
++    la_aio: AioCtx,
++    la_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    la_cv: std.c.pthread_cond_t = .{},
++    la_done_cv: std.c.pthread_cond_t = .{},
++    la_stop: bool = false,
++    la_busy: bool = false,
++    la_done: std.atomic.Value(bool) = .init(true),
++    la_thread: ?std.Thread = null,
++    la_active: bool = false,
++    la_layer: u32 = none,
++    la_n: usize = 0,
++    la_experts: [8]u32 = @splat(0),
++    la_victims: [8]u32 = @splat(0),
++    la_reqs: [8]AioCtx.ReadReq = undefined,
++    la_issued: u64 = 0,
++    la_used: u64 = 0,
++
++    // Rejected-Draft LFU Heat Rollback (STBLarge steal #2: accept_heat, 100% lossless)
++    accept_heat: bool = true, // TF_DSV41_ACCEPT_HEAT (default 1)
++    win_picks: []i32, // [num_layers * max_graph_rows * 16]
++    win_rows: usize = 0,
++    win_slots: usize = 0,
++    dec_heat_rollbacks: u64 = 0,
++
+     // Persistent LFU hot-expert frequency table across restarts (`experts.freq`)
+     freq_path: [:0]u8,
+     global_freq: []u16, // [num_layers * num_experts]
+@@ -811,6 +850,50 @@ pub const Slab = struct {
+         errdefer _ = d.api.cuMemFree_v2(ticket_gu_miss_dev);
+         try d.check(d.api.cuMemsetD8_v2(ticket_gu_miss_dev, 0, split_ticket_bytes), "slab.ticket_zero");
+ 
++        // Cross-Layer L->L+1 Look-Ahead Router Prefetch buffers (tiny: ~100 KiB device + 8 KiB DEVICEMAP)
++        var lapick_raw: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(&lapick_raw, pick_len * @sizeOf(i32), cu_memhostregister_devicemap), "slab.lapick_alloc");
++        errdefer _ = d.api.cuMemFreeHost(lapick_raw);
++        var lapick_dev: u64 = 0;
++        try d.check(d.api.cuMemHostGetDevicePointer_v2(&lapick_dev, lapick_raw, 0), "slab.lapick_devptr");
++        const la_pick_host: []i32 = @as([*]i32, @ptrCast(@alignCast(lapick_raw.?)))[0..pick_len];
++
++        var lawts_raw: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(&lawts_raw, pick_len * @sizeOf(f32), cu_memhostregister_devicemap), "slab.lawts_alloc");
++        errdefer _ = d.api.cuMemFreeHost(lawts_raw);
++        var lawts_dev: u64 = 0;
++        try d.check(d.api.cuMemHostGetDevicePointer_v2(&lawts_dev, lawts_raw, 0), "slab.lawts_devptr");
++        const la_wts_host: []f32 = @as([*]f32, @ptrCast(@alignCast(lawts_raw.?)))[0..pick_len];
++
++        var la_lg_dev: u64 = 0;
++        try d.check(d.api.cuMemAlloc_v2(&la_lg_dev, max_graph_rows * @as(usize, num_experts) * @sizeOf(f32)), "slab.lalg_alloc");
++        errdefer _ = d.api.cuMemFree_v2(la_lg_dev);
++
++        var la_cnt_dev: u64 = 0;
++        try d.check(d.api.cuMemAlloc_v2(&la_cnt_dev, 128 * @sizeOf(i32)), "slab.lacnt_alloc");
++        errdefer _ = d.api.cuMemFree_v2(la_cnt_dev);
++        try d.check(d.api.cuMemsetD8_v2(la_cnt_dev, 0, 128 * @sizeOf(i32)), "slab.lacnt_zero");
++
++        const la_gate_dev = try gpa.alloc(u64, num_layers);
++        @memset(la_gate_dev, 0);
++        errdefer gpa.free(la_gate_dev);
++        const la_bias_dev = try gpa.alloc(u64, num_layers);
++        @memset(la_bias_dev, 0);
++        errdefer gpa.free(la_bias_dev);
++
++        const win_picks = try gpa.alloc(i32, @as(usize, num_layers) * pick_len);
++        @memset(win_picks, -1);
++        errdefer gpa.free(win_picks);
++
++        const la_max: u32 = @min(@as(u32, 8), @import("sys").environment.read(u32, "TF_DSV41_SLAB_LOOKAHEAD", 3) catch 3);
++        const accept_heat: bool = @import("sys").environment.read(bool, "TF_DSV41_ACCEPT_HEAT", true) catch true;
++        if (la_max > 0) {
++            log.info("expert_slab: cross-layer L->L+1 look-ahead router prefetch ON (max={d} experts/layer, 100% lossless)", .{la_max});
++        }
++        if (accept_heat) {
++            log.info("expert_slab: rejected-draft LFU heat rollback ON (TF_DSV41_ACCEPT_HEAT=1, 100% lossless)", .{});
++        }
++
+         s.* = .{
+             .gpa = gpa,
+             .io = io,
+@@ -847,25 +930,48 @@ pub const Slab = struct {
+             .ticket_gu_miss_dev = ticket_gu_miss_dev,
+             .cold_prune_max = cold_prune_max,
+             .cold_prune_cov = cold_prune_cov,
++            .la_max = la_max,
++            .la_pick_host = la_pick_host,
++            .la_pick_dev = lapick_dev,
++            .la_wts_host = la_wts_host,
++            .la_wts_dev = lawts_dev,
++            .la_lg_dev = la_lg_dev,
++            .la_cnt_dev = la_cnt_dev,
++            .la_gate_dev = la_gate_dev,
++            .la_bias_dev = la_bias_dev,
++            .la_aio = try AioCtx.init(gpa),
++            .accept_heat = accept_heat,
++            .win_picks = win_picks,
+             .freq_path = freq_path,
+             .global_freq = global_freq,
+             .dec_tp_valid = try gpa.alloc(bool, num_layers),
+         };
+         @memset(s.dec_tp_valid, false);
+         s.dec_ev = try cuda.Event.init(d, false);
++        s.la_stream = try cuda.Stream.initPriority(d, .highest);
++        s.la_ev = try cuda.Event.init(d, false);
+         s.pf[0].ev_gpu_done = try cuda.Event.init(d, false);
+         s.pf[1].ev_gpu_done = try cuda.Event.init(d, false);
+ 
+         // Pre-warm Pool A round-robin across all 40 layers so every layer starts with >= min_per_layer resident!
+         try s.warmPreload();
+ 
+-        // Start background prefill prefetch thread
++        // Start background prefill prefetch thread + decode L->L+1 look-ahead thread
+         s.pf_thread = try std.Thread.spawn(.{}, prefetchWorker, .{s});
++        s.la_thread = try std.Thread.spawn(.{}, lookaheadWorker, .{s});
+         return s;
+     }
+ 
+     pub fn deinit(s: *Slab) void {
++        s.drainLookahead();
+         s.saveFreq();
++        if (s.la_thread) |th| {
++            _ = std.c.pthread_mutex_lock(&s.la_mu);
++            s.la_stop = true;
++            _ = std.c.pthread_cond_broadcast(&s.la_cv);
++            _ = std.c.pthread_mutex_unlock(&s.la_mu);
++            th.join();
++        }
+         if (s.pf_thread) |th| {
+             _ = std.c.pthread_mutex_lock(&s.pf_mu);
+             s.pf_stop = true;
+@@ -873,14 +979,21 @@ pub const Slab = struct {
+             _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+             th.join();
+         }
++        if (s.la_ev) |*ev| ev.deinit();
++        if (s.la_stream) |*st| st.deinit();
+         if (s.dec_ev) |*ev| ev.deinit();
+         if (s.pf[0].ev_gpu_done) |*ev| ev.deinit();
+         if (s.pf[1].ev_gpu_done) |*ev| ev.deinit();
++        s.la_aio.deinit(s.gpa);
+         s.dec_aio.deinit(s.gpa);
+         s.pf_aio.deinit(s.gpa);
+         s.pool_b[1].deinit(s.gpa, s.d);
+         s.pool_b[0].deinit(s.gpa, s.d);
+         s.pool_a.deinit(s.gpa, s.d);
++        if (s.la_cnt_dev != 0) _ = s.d.api.cuMemFree_v2(s.la_cnt_dev);
++        if (s.la_lg_dev != 0) _ = s.d.api.cuMemFree_v2(s.la_lg_dev);
++        _ = s.d.api.cuMemFreeHost(@ptrCast(s.la_wts_host.ptr));
++        _ = s.d.api.cuMemFreeHost(@ptrCast(s.la_pick_host.ptr));
+         if (s.ticket_gu_miss_dev != 0) _ = s.d.api.cuMemFree_v2(s.ticket_gu_miss_dev);
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.split_wts_host.ptr));
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.split_pick_host.ptr));
+@@ -889,6 +1002,9 @@ pub const Slab = struct {
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.wts_host.ptr));
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.pick_host.ptr));
+         _ = linux.close(s.fd);
++        s.gpa.free(s.win_picks);
++        s.gpa.free(s.la_bias_dev);
++        s.gpa.free(s.la_gate_dev);
+         s.gpa.free(s.dec_tp_valid);
+         s.gpa.free(s.global_freq);
+         s.gpa.free(s.freq_path);
+@@ -1076,6 +1192,7 @@ pub const Slab = struct {
+     /// Decode hook: async DtoH of `pick` into pinned DEVICEMAP `pick_host`, low-latency spin-wait on cuEventQuery (~2 us),
+     /// O_DIRECT Linux AIO straight into Pool A on misses, and direct CPU writes into DEVICEMAP s.L{L}.ex.tp_{g,u,d}.
+     pub fn ensureDecode(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
++        s.drainLookahead();
+         const pick_t = c.args[0].arg.t;
+         const L: u32 = @intCast(c.args[4].arg.i);
+         const n_rows: usize = @intCast(c.args[5].arg.i);
+@@ -1270,6 +1387,7 @@ pub const Slab = struct {
+         const cw_dev = try r.tensorAddr(c.args[22].arg.t);
+         const out_dev = try r.tensorAddr(out_t);
+         const ticket_dev = try r.tensorAddr(c.args[24].arg.t);
++        const x_dev: u64 = if (c.args.len > 34) try r.tensorAddr(c.args[34].arg.t) else 0;
+ 
+         const o = r.kernels.experts(r.stream);
+         const down_kind: exl3.EpiKind = if (out_t.dt == .bf16) .dnb else .dn;
+@@ -1374,6 +1492,43 @@ pub const Slab = struct {
+             for (s.slots) |*m| m.freq >>= 1;
+         }
+ 
++        // 1a. Record per-position routed picks for STBLarge accept_heat rejected-draft LFU rollback
++        if (s.accept_heat and n_rows >= 2 and pick_count <= max_graph_rows * 16) {
++            if (L == 0) {
++                s.win_rows = n_rows;
++                s.win_slots = n_slots;
++            }
++            if (n_rows == s.win_rows and n_slots == s.win_slots) {
++                const off = @as(usize, L) * max_graph_rows * 16;
++                @memcpy(s.win_picks[off .. off + pick_count], s.pick_host[0..pick_count]);
++            }
++        }
++
++        // 1a-2. Commit any completed cross-layer look-ahead prefetch for this layer (0 ms instant Pool A hits!),
++        // or identify still-in-flight look-ahead experts for layer L so dec_aio never double-reads them!
++        var la_inflight_map: [512]i8 = @splat(-1); // index into s.la_experts if still in-flight for layer L
++        var la_waiting_for_L = false;
++        if (s.la_active) {
++            if (s.la_layer == L) {
++                if (s.la_done.load(.acquire)) {
++                    s.commitLookahead(cur_gen);
++                } else {
++                    la_waiting_for_L = true;
++                    for (0..s.la_n) |li| la_inflight_map[s.la_experts[li]] = @intCast(li);
++                }
++            } else {
++                // Stale prefetch from an earlier layer/round: drain and commit it cleanly
++                s.drainLookahead();
++            }
++        }
++
++        // 1a-3. Fire L+1 Look-Ahead Router GEMV on high-priority la_stream right now while x_L (w.out) is hot in L2!
++        // (~15 us GPU time; completely independent of L's x3ld_epi which only reads xg/xu and writes L.moe)
++        var la_router_launched = false;
++        if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16 and !la_waiting_for_L) {
++            la_router_launched = s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots);
++        }
++
+         // 1b. Optional Cache-Aware Cold-Expert Tail Pruning:
+         // Never drops RAM-resident experts, never drops shared expert, keeps >= 3 routed experts and >= cold_prune_cov weight,
+         // rescues any tentatively-pruned expert needed at higher weight by another row in the batch (free ride!),
+@@ -1415,7 +1570,7 @@ pub const Slab = struct {
+                         if (!(w > 0.0)) continue;
+                         routed_sum += w;
+                         routed_cnt += 1;
+-                        if (s.resident[L * s.num_experts + id] == none) {
++                        if (s.resident[L * s.num_experts + id] == none and la_inflight_map[id] < 0) {
+                             cold_q[n_cold_row] = q;
+                             cold_w[n_cold_row] = w;
+                             n_cold_row += 1;
+@@ -1556,7 +1711,13 @@ pub const Slab = struct {
+             const sl = s.resident[key];
+             if (sl != none) {
+                 s.slots[sl].pin_gen = cur_gen;
+-                if (s.slots[sl].freq < 64) s.slots[sl].freq += 1;
++                // Look-ahead hits entered Pool A at freq=1: confirm them to freq=3 and count la_used!
++                if (s.slots[sl].freq == 1 and s.la_layer == L) {
++                    s.slots[sl].freq = 3;
++                    s.la_used += 1;
++                } else if (s.slots[sl].freq < 64) {
++                    s.slots[sl].freq += 1;
++                }
+                 s.dec_hits += 1;
+                 // Refresh DEVICEMAP tp_{g,u,d}[id] for this hit right now (< 10 ns)
+                 const ent = s.entries[key];
+@@ -1627,14 +1788,19 @@ pub const Slab = struct {
+                 try o.x3ldEpi(g_hit_gu, .gu, 1, epi_gu_use);
+                 try o.x3ldEpi(g_hit_dn, down_kind, 1, epi_dn_use);
+             }
++            _ = r.d.api.cuStreamQuery(r.stream.handle);
++            // While L's MoE runs on GPU, wake background la_thread to stream L+1's predicted cold experts!
++            if (la_router_launched) s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
+             s.finishDecodeStats();
+             return;
+         }
+ 
+-        // Allocate Pool A victims for all misses (all hits are pinned with cur_gen, so victims are strictly disjoint from hits!)
++        // Allocate Pool A victims ONLY for misses NOT already being streamed by la_thread!
+         s.pf_loaded_gm_layer = .{ none, none };
+         const t0 = monotonicNs();
+-        for (misses[0..n_miss], 0..) |e, mi| {
++        var n_dec_reqs: usize = 0;
++        for (misses[0..n_miss]) |e| {
++            if (la_inflight_map[e] >= 0) continue; // already in-flight on la_thread into pre-allocated Pool A slot!
+             const key = L * s.num_experts + e;
+             const ent = s.entries[key];
+             const victim = s.pickVictim(cur_gen);
+@@ -1650,18 +1816,34 @@ pub const Slab = struct {
+             s.slots[victim] = .{ .key = key, .freq = 3, .pin_gen = cur_gen };
+             s.resident[key] = victim;
+             s.layer_resident[L] += 1;
+-            s.reqs_buf[mi] = .{
++            s.reqs_buf[n_dec_reqs] = .{
+                 .file_off = ent.file_off,
+                 .io_bytes = ent.io_bytes,
+                 .dst_host = s.pool_a.hostPtr(victim),
+             };
++            n_dec_reqs += 1;
+         }
+ 
+-        // Fast path B: 0 hits (all cold, rare) -> synchronous AIO + single launch
++        // Fast path B: 0 hits (all cold, rare) -> synchronous AIO + drain la_thread + single launch
+         if (n_hit == 0) {
+-            const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_miss]);
+-            s.dec_nvme_bytes += rd_bytes;
+-            s.dec_nvme_ns += monotonicNs() -| t0;
++            if (n_dec_reqs > 0) {
++                const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_dec_reqs]);
++                s.dec_nvme_bytes += rd_bytes;
++                s.dec_nvme_ns += monotonicNs() -| t0;
++            }
++            if (la_waiting_for_L) {
++                s.drainLookahead();
++                for (misses[0..n_miss]) |e| {
++                    if (la_inflight_map[e] >= 0) {
++                        const sl = s.resident[L * s.num_experts + e];
++                        if (sl != none) {
++                            s.slots[sl].pin_gen = cur_gen;
++                            s.slots[sl].freq = 3;
++                            s.la_used += 1;
++                        }
++                    }
++                }
++            }
+             for (misses[0..n_miss]) |e| {
+                 const key = L * s.num_experts + e;
+                 const ent = s.entries[key];
+@@ -1673,13 +1855,14 @@ pub const Slab = struct {
+             memBarrier();
+             try o.x3ldEpi(g_gu_orig, .gu, 1, epi_gu_use);
+             try o.x3ldEpi(g_dn_orig, down_kind, 1, epi_dn_use);
++            if (la_router_launched) s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
+             s.finishDecodeStats();
+             return;
+         }
+ 
+         // OVERLAP FAST PATH (n_hit > 0 and n_miss > 0):
+-        // Step 1: Fire non-blocking O_DIRECT Linux AIO for the cold experts immediately (~10 us)!
+-        var aio_st = try s.dec_aio.startAsync(s.fd, s.reqs_buf[0..n_miss]);
++        // Step 1: Fire non-blocking O_DIRECT Linux AIO for unpredicted cold experts immediately (~10 us)!
++        var aio_st: AioCtx.AsyncState = if (n_dec_reqs > 0) try s.dec_aio.startAsync(s.fd, s.reqs_buf[0..n_dec_reqs]) else undefined;
+ 
+         // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses) (~2 us)
+         const tp_stride: usize = @as(usize, s.num_experts) + 1;
+@@ -1758,9 +1941,28 @@ pub const Slab = struct {
+         _ = r.d.api.cuStreamQuery(r.stream.handle);
+ 
+         // Step 4: Reap cold-expert NVMe DMA completions on CPU (overlapped with Pass 1 executing on GPU!)
+-        const rd_bytes = try s.dec_aio.finishAsync(&aio_st);
+-        s.dec_nvme_bytes += rd_bytes;
+-        s.dec_nvme_ns += monotonicNs() -| t0;
++        if (n_dec_reqs > 0) {
++            const rd_bytes = try s.dec_aio.finishAsync(&aio_st);
++            s.dec_nvme_bytes += rd_bytes;
++            s.dec_nvme_ns += monotonicNs() -| t0;
++        }
++        if (la_waiting_for_L) {
++            s.drainLookahead();
++            for (misses[0..n_miss]) |e| {
++                if (la_inflight_map[e] >= 0) {
++                    const sl = s.resident[L * s.num_experts + e];
++                    if (sl != none) {
++                        s.slots[sl].pin_gen = cur_gen;
++                        s.slots[sl].freq = 3;
++                        s.la_used += 1;
++                    }
++                }
++            }
++            // Now that la_thread is free, kick L+1's look-ahead router on x_L before Pass 2 finishes!
++            if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16) {
++                la_router_launched = s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots);
++            }
++        }
+ 
+         // Update DEVICEMAP tp_{g,u,d}[e] ONLY for misses (strictly disjoint from Pass 1's hits -> zero data race!)
+         for (misses[0..n_miss]) |e| {
+@@ -1792,11 +1994,262 @@ pub const Slab = struct {
+ 
+         try o.x3ldEpi(g_miss_gu, .gu, 1, epi_gu_miss);
+         try o.x3ldEpi(g_miss_dn, down_kind, 1, epi_dn_use);
++        _ = r.d.api.cuStreamQuery(r.stream.handle);
++
++        // Step 6: Wake background la_thread for L+1 while Pass 2 + L+1 mHC + L+1 Attention execute on GPU!
++        if (la_router_launched) s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
+ 
+         s.dec_split_overlaps += 1;
+         s.finishDecodeStats();
+     }
+ 
++    // ---- STBLarge Steal #1: Cross-Layer L->L+1 Look-Ahead Router Prefetch (100% lossless) ----
++
++    fn lookaheadWorker(s: *Slab) void {
++        while (true) {
++            _ = std.c.pthread_mutex_lock(&s.la_mu);
++            while (!s.la_stop and !s.la_busy) {
++                _ = std.c.pthread_cond_wait(&s.la_cv, &s.la_mu);
++            }
++            if (s.la_stop) {
++                _ = std.c.pthread_mutex_unlock(&s.la_mu);
++                return;
++            }
++            const n = s.la_n;
++            _ = std.c.pthread_mutex_unlock(&s.la_mu);
++
++            if (n > 0) {
++                _ = s.la_aio.readAll(s.fd, s.la_reqs[0..n]) catch {};
++            }
++
++            _ = std.c.pthread_mutex_lock(&s.la_mu);
++            s.la_busy = false;
++            s.la_done.store(true, .release);
++            _ = std.c.pthread_cond_broadcast(&s.la_done_cv);
++            _ = std.c.pthread_mutex_unlock(&s.la_mu);
++        }
++    }
++
++    fn drainLookahead(s: *Slab) void {
++        if (!s.la_active) return;
++        _ = std.c.pthread_mutex_lock(&s.la_mu);
++        while (s.la_busy) {
++            _ = std.c.pthread_cond_wait(&s.la_done_cv, &s.la_mu);
++        }
++        _ = std.c.pthread_mutex_unlock(&s.la_mu);
++        s.commitLookahead(s.gen);
++    }
++
++    fn commitLookahead(s: *Slab, cur_gen: u64) void {
++        if (!s.la_active) return;
++        const L = s.la_layer;
++        for (0..s.la_n) |i| {
++            const e = s.la_experts[i];
++            const victim = s.la_victims[i];
++            const key = L * s.num_experts + e;
++            // Already evicted old_key when victim was reserved; now publish into s.resident[] at freq=1!
++            s.slots[victim] = .{ .key = key, .freq = 1, .pin_gen = cur_gen };
++            s.resident[key] = victim;
++            s.layer_resident[L] += 1;
++            s.dec_tp_valid[L] = false;
++        }
++        s.la_active = false;
++        s.la_n = 0;
++    }
++
++    fn cacheRouterWeights(s: *Slab, r: *const run.Runner) void {
++        if (s.la_weights_cached) return;
++        var nb: [64]u8 = undefined;
++        for (0..s.num_layers) |L| {
++            const gname = std.fmt.bufPrint(&nb, "L{d}.moe.gate", .{L}) catch continue;
++            if (r.weights.get(gname)) |gw| s.la_gate_dev[L] = gw.ptr;
++            const bname = std.fmt.bufPrint(&nb, "L{d}.moe.bias", .{L}) catch continue;
++            if (r.weights.get(bname)) |bw| s.la_bias_dev[L] = bw.ptr;
++        }
++        s.la_weights_cached = true;
++    }
++
++    fn startLookaheadRouter(s: *Slab, r: *run.Runner, next_L: u32, x_dev: u64, n_rows: usize, D: usize, n_slots: usize) bool {
++        if (s.la_active or next_L >= s.num_layers) return false;
++        s.cacheRouterWeights(r);
++        const w_dev = s.la_gate_dev[next_L];
++        const b_dev = s.la_bias_dev[next_L];
++        if (w_dev == 0 or b_dev == 0) return false;
++        const st = s.la_stream orelse return false;
++        const ev = s.la_ev orelse return false;
++
++        const rc = wide.routerCfg(@intCast(n_rows));
++        const a: rg.Args = .{
++            .x = x_dev,
++            .xs = @intCast(D),
++            .w = w_dev,
++            .bias = b_dev,
++            .pick = s.la_pick_dev,
++            .wts = s.la_wts_dev,
++            .lg = s.la_lg_dev,
++            .cnt = s.la_cnt_dev,
++            .R = @intCast(n_rows),
++            .E = @intCast(s.num_experts),
++            .K = @intCast(n_slots - 1),
++            .slots = @intCast(n_slots),
++            .select = 1,
++            .scale = 1.0,
++            .kit = 0,
++            .group = 0,
++        };
++        r.kernels.others(st).route(a, @intCast(rc[0]), @intCast(rc[1]), @intCast(rc[2]), n_rows * s.num_experts, 128) catch return false;
++        ev.record(st) catch return false;
++        _ = r.d.api.cuStreamQuery(st.handle);
++        return true;
++    }
++
++    fn dispatchLookaheadPrefetch(s: *Slab, next_L: u32, n_rows: usize, n_slots: usize, cur_gen: u64) void {
++        const ev = s.la_ev orelse return;
++        // Wait ~15-20 us for the tiny L+1 look-ahead router GEMV to finish writing DEVICEMAP la_pick/la_wts
++        while (true) {
++            const rc = s.d.api.cuEventQuery(ev.handle);
++            if (rc == 0) break;
++            if (rc != 600) return;
++            std.atomic.spinLoopHint();
++        }
++        memBarrier();
++
++        // Accumulate router score per predicted cold expert of next_L; skip tiny tail experts if pruning is active!
++        var cold_scores: [512]f32 = @splat(0.0);
++        var cold_ids: [128]u32 = undefined;
++        var n_cold: usize = 0;
++
++        for (0..n_rows) |row_i| {
++            const base_i = row_i * n_slots;
++            var row_sum: f32 = 0.0;
++            for (0..n_slots) |q| {
++                const raw = s.la_pick_host[base_i + q];
++                if (raw < 0) continue;
++                const id: u32 = @intCast(raw);
++                if (id >= s.num_experts) continue;
++                const w = s.la_wts_host[base_i + q];
++                if (w > 0.0) row_sum += w;
++            }
++            if (!(row_sum > 0.0)) continue;
++            for (0..n_slots) |q| {
++                const raw = s.la_pick_host[base_i + q];
++                if (raw < 0) continue;
++                const id: u32 = @intCast(raw);
++                if (id >= s.num_experts) continue;
++                if (s.resident[next_L * s.num_experts + id] != none) continue;
++                const rel = s.la_wts_host[base_i + q] / row_sum;
++                // Don't waste NVMe bandwidth prefetching tiny tail experts that cold-expert pruning will skip anyway
++                if (s.cold_prune_max > 0.0 and rel <= s.cold_prune_max) continue;
++                if (cold_scores[id] == 0.0 and n_cold < cold_ids.len) {
++                    cold_ids[n_cold] = id;
++                    n_cold += 1;
++                }
++                cold_scores[id] += rel;
++            }
++        }
++        if (n_cold == 0) return;
++
++        // Pick top-`la_max` highest-scoring predicted cold experts for next_L
++        const want = @min(n_cold, @as(usize, s.la_max));
++        var chosen_n: usize = 0;
++        for (0..want) |_| {
++            var best_i: usize = 0;
++            var best_sc: f32 = -1.0;
++            for (0..n_cold) |ci| {
++                const sc = cold_scores[cold_ids[ci]];
++                if (sc > best_sc) {
++                    best_sc = sc;
++                    best_i = ci;
++                }
++            }
++            if (!(best_sc > 0.0)) break;
++            const e = cold_ids[best_i];
++            cold_scores[e] = -1.0;
++
++            const victim = s.pickVictim(cur_gen);
++            const old_key = s.slots[victim].key;
++            if (old_key != none) {
++                const old_L = old_key / s.num_experts;
++                s.resident[old_key] = none;
++                s.layer_resident[old_L] -= 1;
++                s.dec_tp_valid[old_L] = false;
++                const old_half: u1 = @intCast(old_L & 1);
++                if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
++            }
++            // Reserve victim (pin_gen = cur_gen so nothing evicts it while la_thread fills it; key = none until commit)
++            s.slots[victim] = .{ .key = none, .freq = 1, .pin_gen = cur_gen };
++            const ent = s.entries[next_L * s.num_experts + e];
++            s.la_experts[chosen_n] = e;
++            s.la_victims[chosen_n] = victim;
++            s.la_reqs[chosen_n] = .{
++                .file_off = ent.file_off,
++                .io_bytes = ent.io_bytes,
++                .dst_host = s.pool_a.hostPtr(victim),
++            };
++            chosen_n += 1;
++        }
++        if (chosen_n == 0) return;
++
++        s.pf_loaded_gm_layer = .{ none, none };
++        s.la_layer = next_L;
++        s.la_n = chosen_n;
++        s.la_active = true;
++        s.la_issued += chosen_n;
++        s.la_done.store(false, .release);
++
++        _ = std.c.pthread_mutex_lock(&s.la_mu);
++        s.la_busy = true;
++        _ = std.c.pthread_cond_broadcast(&s.la_cv);
++        _ = std.c.pthread_mutex_unlock(&s.la_mu);
++    }
++
++    // ---- STBLarge Steal #2: Rejected-Draft LFU Heat Rollback (accept_heat.h, 100% lossless) ----
++
++    /// Rolls back LFU credit for experts routed ONLY by rejected speculative draft rows (past accepted + 1).
++    pub fn rollbackRejectedHeat(s: *Slab, row_start: usize, row_count: usize, accepted: usize) void {
++        if (!s.accept_heat or row_count < 2 or s.win_rows == 0 or s.win_slots == 0) return;
++        const first_throw = row_start + accepted + 2; // rows [row_start .. row_start+accepted+1] are kept + 1st rejected
++        const row_end = @min(row_start + row_count, s.win_rows);
++        if (first_throw >= row_end) return;
++
++        const n_slots = s.win_slots;
++        const stride = max_graph_rows * 16;
++        for (0..s.num_layers) |L_us| {
++            const L: u32 = @intCast(L_us);
++            const base = L_us * stride;
++            var kept_bits: [8]u64 = @splat(0);
++            for (row_start..first_throw) |r_i| {
++                for (0..n_slots) |q| {
++                    const raw = s.win_picks[base + r_i * n_slots + q];
++                    if (raw < 0) continue;
++                    const id: u32 = @intCast(raw);
++                    if (id < s.num_experts) kept_bits[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
++                }
++            }
++            var rolled_bits: [8]u64 = @splat(0);
++            for (first_throw..row_end) |r_i| {
++                for (0..n_slots) |q| {
++                    const raw = s.win_picks[base + r_i * n_slots + q];
++                    if (raw < 0) continue;
++                    const id: u32 = @intCast(raw);
++                    if (id >= s.num_experts) continue;
++                    const bit = @as(u64, 1) << @intCast(id & 63);
++                    if ((kept_bits[id >> 6] & bit) != 0) continue;
++                    if ((rolled_bits[id >> 6] & bit) != 0) continue;
++                    rolled_bits[id >> 6] |= bit;
++
++                    const key = L * s.num_experts + id;
++                    if (s.global_freq[key] > 0) s.global_freq[key] -= 1;
++                    const sl = s.resident[key];
++                    if (sl != none and s.slots[sl].freq > 1) {
++                        s.slots[sl].freq -= 1;
++                        s.dec_heat_rollbacks += 1;
++                    }
++                }
++            }
++        }
++    }
++
+     fn finishDecodeStats(s: *Slab) void {
+         s.dec_calls += 1;
+         if (s.dec_calls % 1600 == 0) s.saveFreq();
+@@ -1805,7 +2258,8 @@ pub const Slab = struct {
+             const hit_pct = if (tot > 0) 100.0 * @as(f64, @floatFromInt(s.dec_hits)) / @as(f64, @floatFromInt(tot)) else 0.0;
+             const avg_ms = if (s.dec_calls > 0) @as(f64, @floatFromInt(s.dec_nvme_ns)) / 1e6 / @as(f64, @floatFromInt(s.dec_calls)) else 0.0;
+             const gbps = if (s.dec_nvme_ns > 0) @as(f64, @floatFromInt(s.dec_nvme_bytes)) / @as(f64, @floatFromInt(s.dec_nvme_ns)) else 0.0;
+-            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d} pruned={d}", .{
++            const la_pct = if (s.la_issued > 0) 100.0 * @as(f64, @floatFromInt(s.la_used)) / @as(f64, @floatFromInt(s.la_issued)) else 0.0;
++            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d} pruned={d} la={d}/{d} ({d:.0}%) heat_rb={d}", .{
+                 s.dec_calls,
+                 hit_pct,
+                 s.dec_hits,
+@@ -1815,6 +2269,10 @@ pub const Slab = struct {
+                 gbps,
+                 s.dec_split_overlaps,
+                 s.dec_pruned_misses,
++                s.la_used,
++                s.la_issued,
++                la_pct,
++                s.dec_heat_rollbacks,
+             });
+         }
+     }
+@@ -1917,6 +2375,7 @@ pub const Slab = struct {
+     /// - For short/medium single segments (`pf_rows <= sparse_prefill_max_rows`), reads ONLY the picked cold experts.
+     /// - For long prompts (`pf_rows > sparse_prefill_max_rows`), uses the double-buffered Pool B L+1 background AIO ring.
+     pub fn ensurePrefillLayer(s: *Slab, r: *run.Runner, L: u32, next_L: ?u32, pf_pick_dev: u64, pf_pick_count: usize, pf_rows: usize) !void {
++        s.drainLookahead();
+         if (L >= s.num_layers) return;
+         const half: u1 = @intCast(L & 1);
+         const Et: usize = s.num_experts;
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 7b1c790f..e39bca66 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -387,6 +387,7 @@ pub const Forward = struct {
+     pub fn keep(f: *Forward, accepted: u32) !void {
+         const p = f.slot.pending orelse return error.BadWindow;
+         if (accepted >= p.n) return error.BadWindow;
++        if (f.expert_slab) |slab| slab.rollbackRejectedHeat(0, p.n, accepted);
+         if (f.sess) |x| if (x.reserve) |reserve| try reserve(x.ptr, f.ids[0 .. accepted + 1]);
+         try f.engramCheck(); // a gated window whose rows failed: its picks are not committed
+         if (f.leads()) try f.link.?.send(&.{ op_keep, accepted });
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 26bec886..ffedc011 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -178,6 +178,8 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_SLAB_PRUNE_MAX", .scope = .dsv41, .kind = .real, .forms = "0.0..0.35 (max relative routed share of a cold NVMe expert to prune; 0 = off)" },
+             .{ .name = "TF_DSV41_SLAB_PRUNE_COV", .scope = .dsv41, .kind = .real, .forms = "0.50..1.00 (min retained routed weight fraction per token after cold pruning; default 0.85)" },
++            .{ .name = "TF_DSV41_SLAB_LOOKAHEAD", .scope = .dsv41, .kind = .u32, .max = 8, .forms = "0..8 (cross-layer L->L+1 look-ahead router prefetch count; default 3)" },
++            .{ .name = "TF_DSV41_ACCEPT_HEAT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (roll back LFU heat for rejected draft rows; default 1)" },
+ .{ .name = "TF_DSV41_EXPERT_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a positive GiB budget for the NVMe expert slab cache" },
+             .{ .name = "TF_DSV41_EXPERT_PACK", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a directory path for experts.nvme and experts.idx" },
+         };
+

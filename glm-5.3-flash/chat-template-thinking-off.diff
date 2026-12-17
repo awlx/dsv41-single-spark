@@ -1,0 +1,30 @@
+--- a/chat_template.jinja
++++ b/chat_template.jinja
+@@ -1,5 +1,6 @@
+ [gMASK]<sop>
+-{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}
++{%- set thinking_off = (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and reasoning_effort == 'none') -%}
++{%- set effective_reasoning_effort = none if thinking_off else (reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max') -%}
+ {%- if effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}
+ {%- if tools -%}
+ {%- macro tool_to_json(tool) -%}
+@@ -56,7 +57,11 @@
+                 {{- item.text }}
+             {%- elif item is string -%}
+                 {{- item }}
+-            {%- elif item is mapping and item.type in ['image', 'image_url', 'video', 'video_url', 'audio', 'audio_url', 'input_audio'] -%}
++            {%- elif item is mapping and item.type in ['image', 'image_url'] -%}
++                {{- '<|begin_of_image|><|image|><|end_of_image|>' -}}
++            {%- elif item is mapping and item.type in ['video', 'video_url'] -%}
++                {{- '<|begin_of_video|><|video|><|end_of_video|>' -}}
++            {%- elif item is mapping and item.type in ['audio', 'audio_url', 'input_audio'] -%}
+                 {%- set media_type = item.type | replace('_url', '') | replace('input_', '') -%}
+                 {{- "<reminder>You are unable to process this " ~ media_type ~ " because you don't have multi-modal input ability. Try different methods.</reminder>" }}
+             {%- endif -%}
+@@ -206,5 +211,5 @@
+ {%- endif -%}
+ {%- endfor -%}
+ {%- if add_generation_prompt -%}
+-    <|assistant|>{{- '<think>' -}}
++    <|assistant|>{{- '<think></think>' if thinking_off else '<think>' -}}
+ {%- endif -%}

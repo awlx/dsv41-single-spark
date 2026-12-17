@@ -1,0 +1,156 @@
+From fd8ec48be49fc58d33e1a87ae81f32a5d268fe62 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:16:21 +0100
+Subject: [PATCH 03/18] 0003a: Mia 0022 DFlash2 BM32/64/128 + vectorized attn
+
+---
+ zig/kernels/cuda/glm_dflash.cu        | 14 ++++++++---
+ zig/src/families/glm/cuda_q4.zig      | 35 ++++++++++++++++++++++-----
+ zig/src/families/glm/dflash_block.zig |  4 +--
+ 3 files changed, 42 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_dflash.cu b/zig/kernels/cuda/glm_dflash.cu
+index 3d06def9e..0484c19ea 100644
+--- a/zig/kernels/cuda/glm_dflash.cu
++++ b/zig/kernels/cuda/glm_dflash.cu
+@@ -200,10 +200,13 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[4][4], m[4], l[4], acc[4][4];
+     for (int h = 0; h < 4; ++h) {
+-        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
++        const uint2 qv2 = *reinterpret_cast<const uint2*>(q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4);
++        const __nv_bfloat16* qh = reinterpret_cast<const __nv_bfloat16*>(&qv2);
++#pragma unroll
+         for (int i = 0; i < 4; ++i) qv[h][i] = bf(qh[i]) * scale;
+         m[h] = -INFINITY;
+         l[h] = 0.f;
++#pragma unroll
+         for (int i = 0; i < 4; ++i) acc[h][i] = 0.f;
+     }
+     const __nv_bfloat16* K = ringK(rings[s], layer);
+@@ -219,10 +222,15 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+             kr = kb + rb * KVW + kh * HD + lane * 4;
+             vr = vb + rb * KVW + kh * HD + lane * 4;
+         }
++        const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(kr));
++        const uint2 vv2 = __ldg(reinterpret_cast<const uint2*>(vr));
++        const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv2);
++        const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv2);
+         float kf[4], vf[4];
++#pragma unroll
+         for (int i = 0; i < 4; ++i) {
+-            kf[i] = bf(kr[i]);
+-            vf[i] = bf(vr[i]);
++            kf[i] = bf(kp[i]);
++            vf[i] = bf(vp[i]);
+         }
+         for (int h = 0; h < 4; ++h) {
+             float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
+diff --git a/zig/src/families/glm/cuda_q4.zig b/zig/src/families/glm/cuda_q4.zig
+index 36c6eb582..12ff8fb01 100644
+--- a/zig/src/families/glm/cuda_q4.zig
++++ b/zig/src/families/glm/cuda_q4.zig
+@@ -4,9 +4,15 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const cuda_pdl = @import("cuda_pdl.zig");
+ 
+-/// qmm_group.cu's tile-2 instantiation (LaneTile<64, 16, 64, 1, 4, 8>, bf16 out), as zig/kernels/cuda exports it.
++/// qmm_group.cu's row-bucket instantiations (BM=16, 32, 64, 128, bf16 out), as zig/kernels/cuda exports them.
+ const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
++const verify32_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
++const verify64_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
++const verify128_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+ const group_smem: u32 = 35328; // LaneTile<64, 16, 64, 1, 4, 8>::SMEM
++const verify32_smem: u32 = 32640; // LaneTile<64, 32, 64, 1, 4, 5>::SMEM
++const verify64_smem: u32 = 43008; // LaneTile<64, 64, 64, 1, 4, 4>::SMEM
++const verify128_smem: u32 = 57600; // LaneTile<64, 128, 64, 1, 4, 3>::SMEM
+ 
+ /// qmm_group.cu's Part and Parts, passed by value: four projections at most, one used here.
+ const Part = extern struct { w: u64, scales: u64, biases: u64, out: u64, n: c_int, npad: c_int, sk: c_int, tiles: c_int, first: c_int };
+@@ -21,6 +27,9 @@ pub const Q4 = struct { w: u64, s: u64, b: u64, n: usize, k: usize, npad: usize
+ 
+ pub const Kernels = struct {
+     group: cuda.Function,
++    group32: cuda.Function,
++    group64: cuda.Function,
++    group128: cuda.Function,
+     pack_dense: cuda.Function,
+     transpose: cuda.Function,
+     gb10: bool, // qmm_group_cuda's programmatic dependent launch: on for GB10 (sm_121)
+@@ -29,11 +38,17 @@ pub const Kernels = struct {
+     pub fn load(group: cuda.Module, ops: cuda.Module, ctx: *const cuda.Context) !Kernels {
+         const k: Kernels = .{
+             .group = try group.function(group_symbol),
++            .group32 = try group.function(verify32_symbol),
++            .group64 = try group.function(verify64_symbol),
++            .group128 = try group.function(verify128_symbol),
+             .pack_dense = try ops.function("tf_pack_dense"),
+             .transpose = try ops.function("tf_transpose_pad16"),
+             .gb10 = try ctx.attribute(.compute_capability_major) == 12 and try ctx.attribute(.compute_capability_minor) == 1,
+         };
+         try k.group.allowDynamicShared(group_smem);
++        try k.group32.allowDynamicShared(verify32_smem);
++        try k.group64.allowDynamicShared(verify64_smem);
++        try k.group128.allowDynamicShared(verify128_smem);
+         return k;
+     }
+ };
+@@ -77,15 +92,23 @@ pub fn pack(ks: *const Kernels, stream: cuda.Stream, words: u64, scales: u64, bi
+     }
+ }
+ 
+-/// qmm.matmul of a Q4 (tile 2, up to 16 rows): x bf16 (`ldx` apart), group sums xs fp32 [rows][k/64] -> out bf16.
++/// qmm.matmul of a Q4 (up to 128 rows in one pass: BM=16, 32, 64, 128): x bf16 (`ldx` apart), xs fp32 -> out bf16.
+ pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u64, q: Q4, out: u64, rows: usize) !void {
+-    if (rows == 0 or rows > 16) return error.WindowTooWide;
++    if (rows == 0 or rows > 128) return error.WindowTooWide;
+     const sk = splitK(q.n, q.k);
+     const tiles = (q.n + 63) / 64;
+     var parts: Parts = std.mem.zeroes(Parts);
+     parts.count = 1;
+     parts.p[0] = .{ .w = q.w, .scales = q.s, .biases = q.b, .out = out, .n = @intCast(q.n), .npad = @intCast(q.npad), .sk = @intCast(sk), .tiles = @intCast(tiles), .first = 0 };
+-    const rows_t = (rows + 15) / 16;
++    const f, const smem: u32 = if (rows <= 16)
++        .{ ks.group, group_smem }
++    else if (rows <= 32)
++        .{ ks.group32, verify32_smem }
++    else if (rows <= 64)
++        .{ ks.group64, verify64_smem }
++    else
++        .{ ks.group128, verify128_smem };
++    const rows_t: usize = 1;
+     const clusters = rows_t * tiles; // one part: a cluster is the sk K slices of one column tile
+     var a: cuda.Args = .{};
+     a.add(x);
+@@ -95,11 +118,11 @@ pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u
+     const cfg: cuda.Config = .{
+         .grid = .{ .x = @intCast(clusters * sk) },
+         .block = .{ .x = 128 },
+-        .shared = group_smem,
++        .shared = smem,
+         .cluster = if (sk > 1) .{ .x = @intCast(sk) } else null,
+         .pdl = ks.gb10 and cuda_pdl.on(),
+     };
+-    try cuda.launch.launch(ks.group, cfg, stream, &a);
++    try cuda.launch.launch(f, cfg, stream, &a);
+ }
+ 
+ test "the draft head's shape takes one K slice; npad rounds to 128s" {
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index f970057d5..ed73de020 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -31,8 +31,8 @@ fn lin(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wi
+             a.add(dr.gs);
+             try go(dr.k.gsum, .{ .x = @intCast(m) }, 128, e, &a);
+             var r0: usize = 0;
+-            while (r0 < m) : (r0 += 16) {
+-                const rows = @min(16, m - r0);
++            while (r0 < m) : (r0 += 128) {
++                const rows = @min(128, m - r0);
+                 try q4.matmul(&e.m.q4, e.stream, x + r0 * q.k * 2, q.k, dr.gs + r0 * (q.k / 64) * 4, q, out + r0 * q.n * 2, rows);
+             }
+         },
+-- 
+2.56.1
+

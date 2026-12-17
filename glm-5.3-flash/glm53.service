@@ -1,0 +1,18 @@
+# systemd user unit: ~/.config/systemd/user/glm53.service
+# systemctl --user daemon-reload && systemctl --user enable --now glm53 && loginctl enable-linger "$USER"
+[Unit]
+Description=GLM-5.3-Flash on TensorFold (one GB10)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=HOST=127.0.0.1 PORT=8888
+ExecStartPre=/bin/sh -c 'until /usr/bin/nvidia-smi >/dev/null 2>&1; do sleep 2; done'
+ExecStart=%h/glm53/run-glm.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

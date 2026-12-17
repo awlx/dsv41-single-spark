@@ -1,0 +1,21 @@
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw + Native Vision + Zero-Copy NVMe Expert Slab on DGX Spark
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=10min
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tf-dsv41
+Environment=HOST=127.0.0.1 PORT=8000
+ExecStartPre=/bin/sh -c 'until /usr/bin/nvidia-smi >/dev/null 2>&1; do sleep 2; done'
+ExecStart=%h/tf-dsv41/serve-dsv41.sh
+StandardOutput=append:%h/tf-dsv41/serve.log
+StandardError=inherit
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=default.target

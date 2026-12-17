@@ -1,0 +1,361 @@
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 7e5fdf56..b1cdff3d 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -93,7 +93,7 @@ pub const Batch = struct {
+         const r = f.runner;
+         // graphs as the one-slot forward's default (served: on unless TF_DSV41_GRAPHS=0; the gates' drivers: off)
+         var s = try graphs.Settings.fromEnvOr(f.graphs_default);
+-        if (f.layer_hash != null or f.expert_slab != null) s.on = false;
++        if (f.layer_hash != null) s.on = false;
+         var tab = try Table.init(r.d, cap);
+         errdefer if (!assembled) tab.deinit();
+         const pend = try gpa.alloc(?Pend, ss.n);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index b62a8f37..9318c7eb 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -411,6 +411,7 @@ pub const Model = struct {
+             const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
++        if (m.expert_slab) |sl| try sl.bindDecodeTpTables(&m.runner);
+         tr.step("forms", cuda.usage(false));
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index 7c86c8ca..385a1185 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -33,6 +33,27 @@ const aio_depth: u32 = 512;
+ const sparse_prefill_max_rows: usize = 1024; // prompts <= 1024 rows fetch ONLY picked misses instead of all cold experts
+ const chunk_target_bytes: usize = 2 << 30; // 2 GiB mmap + cuMemHostRegister chunks
+ const cu_memhostregister_devicemap: c_uint = 0x02;
++const max_graph_rows: usize = 64;
++
++const HostFn = *const fn (?*anyopaque) callconv(.c) void;
++const LaunchHostFuncFn = *const fn (cuda.abi.Stream, HostFn, ?*anyopaque) callconv(.c) cuda.abi.Result;
++
++const HostArgs = struct {
++    slab: *Slab = undefined,
++    layer: u32 = 0,
++    pick_count: u32 = 0,
++};
++
++fn monotonicNs() u64 {
++    var ts: linux.timespec = undefined;
++    _ = linux.clock_gettime(.MONOTONIC, &ts);
++    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
++}
++
++fn memBarrier() void {
++    var v: u32 = 0;
++    _ = @atomicRmw(u32, &v, .Xchg, 1, .seq_cst);
++}
+ 
+ pub const Header = extern struct {
+     magic: [8]u8 = magic.*,
+@@ -338,14 +359,22 @@ pub const Slab = struct {
+     pf_reuses: u64 = 0,
+ 
+     // Reusable host scratch buffers (zero per-step allocations)
+-    pick_host: []i32, // max decode window picks (64 * 16)
++    pick_host: []i32, // pinned DEVICEMAP decode window picks (64 * 16)
+     pf_pick_host: []i32, // sparse prefill picks (sparse_prefill_max_rows * 8)
+-    tp_shadow: []u64, // [3 * num_experts] reusable host pointer table buffer
++    tp_shadow: []u64, // [3 * num_experts] reusable host pointer table buffer (prefill)
+     reqs_buf: []AioCtx.ReadReq,
+     seen_bits: []u64, // bitset for deduping experts in a layer
+ 
++    // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} + CUDA Graph Host Node support
++    dec_tp_host: [*]u64, // [num_layers * 3 * (num_experts + 1)]
++    dec_tp_dev: u64,
++    dec_tp_bound: bool = false,
++    host_args: []HostArgs, // [num_layers * (max_graph_rows + 1)] stable callback args for captured graphs
++    cuda_lib: std.DynLib,
++    launch_host_func: LaunchHostFuncFn,
++
+     // Persistent LFU hot-expert frequency table across restarts (`experts.freq`)
+-    freq_path: []u8,
++    freq_path: [:0]u8,
+     global_freq: []u16, // [num_layers * num_experts]
+ 
+     // Per-layer dirty tracking for decode tp_{g,u,d} tables
+@@ -589,7 +618,10 @@ pub const Slab = struct {
+         @memset(cold0, none);
+         const cold1 = try gpa.alloc(u32, num_experts);
+         @memset(cold1, none);
+-        const freq_path = try std.fs.path.join(gpa, &.{ pack_dir, "experts.freq" });
++        const freq_path_raw = try std.fs.path.join(gpa, &.{ pack_dir, "experts.freq" });
++        defer gpa.free(freq_path_raw);
++        const freq_path = try gpa.allocSentinel(u8, freq_path_raw.len, 0);
++        @memcpy(freq_path, freq_path_raw);
+         const global_freq = try gpa.alloc(u16, total_ex);
+         @memset(global_freq, 0);
+         if (std.Io.Dir.cwd().readFileAlloc(io, freq_path, gpa, .limited(4 << 20))) |fb| {
+@@ -600,6 +632,32 @@ pub const Slab = struct {
+             }
+         } else |_| {}
+ 
++        // Load cuLaunchHostFunc for native CUDA Graph Host Node capture
++        var cuda_lib = try std.DynLib.open("libcuda.so.1");
++        errdefer cuda_lib.close();
++        const launch_host_func = cuda_lib.lookup(LaunchHostFuncFn, "cuLaunchHostFunc") orelse return error.MissingCuLaunchHostFunc;
++
++        // Pinned DEVICEMAP decode pick buffer (zero driver staging copies; capturable in CUDA graphs)
++        const pick_len: usize = max_graph_rows * 16;
++        var pick_raw: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(&pick_raw, pick_len * @sizeOf(i32), cu_memhostregister_devicemap), "slab.pick_alloc");
++        errdefer _ = d.api.cuMemFreeHost(pick_raw);
++        const pick_host: []i32 = @as([*]i32, @ptrCast(@alignCast(pick_raw.?)))[0..pick_len];
++
++        // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} (CPU writes visible to GPU graph nodes!)
++        const tp_stride: usize = @as(usize, num_experts) + 1;
++        const tp_total_elems: usize = @as(usize, num_layers) * 3 * tp_stride;
++        var tp_raw: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(&tp_raw, tp_total_elems * @sizeOf(u64), cu_memhostregister_devicemap), "slab.tp_alloc");
++        errdefer _ = d.api.cuMemFreeHost(tp_raw);
++        var tp_dev: u64 = 0;
++        try d.check(d.api.cuMemHostGetDevicePointer_v2(&tp_dev, tp_raw, 0), "slab.tp_devptr");
++        const dec_tp_host: [*]u64 = @ptrCast(@alignCast(tp_raw.?));
++        @memset(dec_tp_host[0..tp_total_elems], 0);
++
++        const host_args = try gpa.alloc(HostArgs, @as(usize, num_layers) * (max_graph_rows + 1));
++        @memset(host_args, .{});
++
+         s.* = .{
+             .gpa = gpa,
+             .io = io,
+@@ -619,11 +677,16 @@ pub const Slab = struct {
+             .pf = .{ .{ .cold_slot = cold0 }, .{ .cold_slot = cold1 } },
+             .dec_aio = try AioCtx.init(gpa),
+             .pf_aio = try AioCtx.init(gpa),
+-            .pick_host = try gpa.alloc(i32, 64 * 16),
++            .pick_host = pick_host,
+             .pf_pick_host = try gpa.alloc(i32, sparse_prefill_max_rows * 8),
+             .tp_shadow = try gpa.alloc(u64, 3 * num_experts),
+             .reqs_buf = try gpa.alloc(AioCtx.ReadReq, num_experts),
+             .seen_bits = try gpa.alloc(u64, (num_experts + 63) / 64),
++            .dec_tp_host = dec_tp_host,
++            .dec_tp_dev = tp_dev,
++            .host_args = host_args,
++            .cuda_lib = cuda_lib,
++            .launch_host_func = launch_host_func,
+             .freq_path = freq_path,
+             .global_freq = global_freq,
+             .dec_tp_valid = try gpa.alloc(bool, num_layers),
+@@ -656,7 +719,11 @@ pub const Slab = struct {
+         s.pool_b[1].deinit(s.gpa, s.d);
+         s.pool_b[0].deinit(s.gpa, s.d);
+         s.pool_a.deinit(s.gpa, s.d);
++        _ = s.d.api.cuMemFreeHost(@ptrCast(s.dec_tp_host));
++        _ = s.d.api.cuMemFreeHost(@ptrCast(s.pick_host.ptr));
++        s.cuda_lib.close();
+         _ = linux.close(s.fd);
++        s.gpa.free(s.host_args);
+         s.gpa.free(s.dec_tp_valid);
+         s.gpa.free(s.global_freq);
+         s.gpa.free(s.freq_path);
+@@ -664,7 +731,6 @@ pub const Slab = struct {
+         s.gpa.free(s.reqs_buf);
+         s.gpa.free(s.tp_shadow);
+         s.gpa.free(s.pf_pick_host);
+-        s.gpa.free(s.pick_host);
+         s.gpa.free(s.pf[1].cold_slot);
+         s.gpa.free(s.pf[0].cold_slot);
+         s.gpa.free(s.layer_resident);
+@@ -675,8 +741,56 @@ pub const Slab = struct {
+         gpa.destroy(s);
+     }
+ 
++    /// Thread-safe raw POSIX save of `experts.freq` (safe to invoke from CUDA Graph Host Node callback thread).
+     fn saveFreq(s: *Slab) void {
+-        std.Io.Dir.cwd().writeFile(s.io, .{ .sub_path = s.freq_path, .data = std.mem.sliceAsBytes(s.global_freq) }) catch {};
++        const fd_rc = linux.open(s.freq_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
++        const fd_i: isize = @bitCast(fd_rc);
++        if (fd_i < 0) return;
++        const ffd: linux.fd_t = @intCast(fd_i);
++        defer _ = linux.close(ffd);
++        const bytes = std.mem.sliceAsBytes(s.global_freq);
++        var off: usize = 0;
++        while (off < bytes.len) {
++            const wr: isize = @bitCast(linux.write(ffd, bytes[off..].ptr, bytes.len - off));
++            if (wr <= 0) break;
++            off += @intCast(wr);
++        }
++    }
++
++    inline fn decTpHost(s: *const Slab, L: u32, proj: usize) []u64 {
++        const stride: usize = @as(usize, s.num_experts) + 1;
++        const base = (@as(usize, L) * 3 + proj) * stride;
++        return s.dec_tp_host[base .. base + stride];
++    }
++
++    inline fn decTpDev(s: *const Slab, L: u32, proj: usize) u64 {
++        const stride: usize = @as(usize, s.num_experts) + 1;
++        return s.dec_tp_dev + (@as(usize, L) * 3 + proj) * stride * @sizeOf(u64);
++    }
++
++    /// Rebind Runner's s.L{L}.ex.tp_{g,u,d} roles to zero-copy DEVICEMAP memory after forms.build() completes.
++    pub fn bindDecodeTpTables(s: *Slab, r: *run.Runner) !void {
++        const stride: usize = @as(usize, s.num_experts) + 1;
++        const bytes = stride * @sizeOf(u64);
++        const names = [_][]const u8{ "tp_g", "tp_u", "tp_d" };
++        var nb: [64]u8 = undefined;
++        var rebound: usize = 0;
++        for (0..s.num_layers) |L_us| {
++            const L: u32 = @intCast(L_us);
++            for (names, 0..) |nm, pi| {
++                const role = try std.fmt.bufPrint(&nb, "s.L{d}.ex.{s}", .{ L, nm });
++                if (r.addrs.getPtr(role)) |addr_ptr| {
++                    const dst = s.decTpHost(L, pi);
++                    try r.d.check(r.d.api.cuMemcpyDtoH_v2(dst.ptr, addr_ptr.*, bytes), "slab.bind_tp_copy");
++                    addr_ptr.* = s.decTpDev(L, pi);
++                    rebound += 1;
++                }
++            }
++            s.dec_tp_valid[L] = true;
++        }
++        memBarrier();
++        s.dec_tp_bound = true;
++        log.info("expert_slab: rebound {d} decode pointer tables to zero-copy DEVICEMAP (CUDA Graph Host Nodes ready)", .{rebound});
+     }
+ 
+     fn warmPreload(s: *Slab) !void {
+@@ -708,7 +822,8 @@ pub const Slab = struct {
+             for (order[0..want]) |e| {
+                 const key = L * s.num_experts + e;
+                 const ent = s.entries[key];
+-                const init_freq: u16 = @max(@as(u16, 1), @min(@as(u16, 64), layer_freqs[e]));
++                // Cap boot LFU priority to 4 so newly-active topics adapt within a single request instead of thrashing.
++                const init_freq: u16 = if (layer_freqs[e] == 0) 1 else @min(@as(u16, 4), @max(@as(u16, 1), layer_freqs[e] >> 4));
+                 s.slots[slot] = .{ .key = key, .freq = init_freq, .pin_gen = 0 };
+                 s.resident[key] = slot;
+                 s.layer_resident[L] += 1;
+@@ -790,12 +905,10 @@ pub const Slab = struct {
+         return best_slot;
+     }
+ 
+-    /// Decode hook: read `pick`, ensure every picked routed expert < Et is resident in Pool A, update s.L{L}.ex.tp_{g,u,d}.
++    /// Decode hook: enqueue async DtoH of `pick` into pinned DEVICEMAP `pick_host` + a CUDA Host Node callback.
++    /// Captures natively into CUDA Graphs (TF_DSV41_GRAPHS=1) AND runs async without stream.synchronize() eagerly!
+     pub fn ensureDecode(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
+         const pick_t = c.args[0].arg.t;
+-        const tp_g_t = c.args[1].arg.t;
+-        const tp_u_t = c.args[2].arg.t;
+-        const tp_d_t = c.args[3].arg.t;
+         const L: u32 = @intCast(c.args[4].arg.i);
+         const n_rows: usize = @intCast(c.args[5].arg.i);
+         const n_slots: usize = @intCast(c.args[6].arg.i);
+@@ -805,12 +918,27 @@ pub const Slab = struct {
+         const pick_bytes = pick_count * @sizeOf(i32);
+         const pick_dev = try r.tensorAddr(pick_t);
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(s.pick_host.ptr, pick_dev, pick_bytes, r.stream.handle), "slab.pick_dtoh");
+-        try r.stream.synchronize();
++
++        const row_slot = @min(n_rows, max_graph_rows);
++        const ha = &s.host_args[@as(usize, L) * (max_graph_rows + 1) + row_slot];
++        ha.* = .{ .slab = s, .layer = L, .pick_count = @intCast(pick_count) };
++        try r.d.check(s.launch_host_func(r.stream.handle, ensureDecodeHostCb, ha), "slab.cuLaunchHostFunc");
++    }
++
++    /// CUDA Graph Host Node callback: ZERO CUDA API calls! Reads pinned `pick_host`, runs O_DIRECT Linux AIO
++    /// directly into Pool A DEVICEMAP pages on misses, and writes updated s.L{L}.ex.tp_{g,u,d} directly via CPU stores.
++    fn ensureDecodeHostCb(ud: ?*anyopaque) callconv(.c) void {
++        const ha: *const HostArgs = @ptrCast(@alignCast(ud orelse return));
++        const s = ha.slab;
++        const L = ha.layer;
++        const pick_count: usize = ha.pick_count;
++
++        memBarrier();
+ 
+         s.gen += 1;
+         const cur_gen = s.gen;
+-        if ((cur_gen & 4095) == 0) {
+-            // Periodic LFU aging so topic shifts adapt rapidly
++        if ((cur_gen & 1023) == 0) {
++            // Fast periodic LFU aging (~every 25 rounds) so topic shifts warm Pool A within 1 request.
+             for (s.slots) |*m| m.freq >>= 1;
+         }
+ 
+@@ -842,7 +970,7 @@ pub const Slab = struct {
+             const sl = s.resident[key];
+             if (sl != none) {
+                 s.slots[sl].pin_gen = cur_gen;
+-                if (s.slots[sl].freq < std.math.maxInt(u16)) s.slots[sl].freq += 1;
++                if (s.slots[sl].freq < 32) s.slots[sl].freq += 1;
+                 s.dec_hits += 1;
+             } else {
+                 misses[n_misses] = e;
+@@ -854,7 +982,7 @@ pub const Slab = struct {
+         // Allocate slots and issue one batched O_DIRECT AIO read for all misses
+         if (n_misses > 0) {
+             s.pf_loaded_gm_layer = .{ none, none };
+-            const t0 = std.Io.Clock.awake.now(s.io).toNanoseconds();
++            const t0 = monotonicNs();
+             for (misses[0..n_misses], 0..) |e, mi| {
+                 const key = L * s.num_experts + e;
+                 const ent = s.entries[key];
+@@ -869,7 +997,8 @@ pub const Slab = struct {
+                     const old_half: u1 = @intCast(old_L & 1);
+                     if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
+                 }
+-                s.slots[victim] = .{ .key = key, .freq = 2, .pin_gen = cur_gen };
++                // Admission protection (freq=4): newly-active topic experts survive clock sweeps!
++                s.slots[victim] = .{ .key = key, .freq = 4, .pin_gen = cur_gen };
+                 s.resident[key] = victim;
+                 s.layer_resident[L] += 1;
+                 s.reqs_buf[mi] = .{
+@@ -878,19 +1007,19 @@ pub const Slab = struct {
+                     .dst_host = s.pool_a.hostPtr(victim),
+                 };
+             }
+-            const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_misses]);
++            const rd_bytes = s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_misses]) catch 0;
+             s.dec_nvme_bytes += rd_bytes;
+-            s.dec_nvme_ns += @intCast(@max(0, std.Io.Clock.awake.now(s.io).toNanoseconds() - t0));
++            s.dec_nvme_ns += monotonicNs() -| t0;
+             s.dec_tp_valid[L] = false;
+         }
+ 
+-        // Refresh s.L{L}.ex.tp_{g,u,d}[0..Et] if anything changed (only 9 KiB HtoDAsync, < 1 us!)
+-        if (!s.dec_tp_valid[L]) {
++        // Refresh DEVICEMAP s.L{L}.ex.tp_{g,u,d}[0..Et] directly via CPU stores (0 CUDA API calls, < 0.5 us!)
++        if (!s.dec_tp_valid[L] and s.dec_tp_bound) {
+             const Et: usize = s.num_experts;
+             const fallback = s.pool_a.devPtr(0);
+-            const tg = s.tp_shadow[0..Et];
+-            const tu = s.tp_shadow[Et .. 2 * Et];
+-            const td = s.tp_shadow[2 * Et .. 3 * Et];
++            const tg = s.decTpHost(L, 0);
++            const tu = s.decTpHost(L, 1);
++            const td = s.decTpHost(L, 2);
+             for (0..Et) |e| {
+                 const key = L * s.num_experts + @as(u32, @intCast(e));
+                 const ent = s.entries[key];
+@@ -900,10 +1029,7 @@ pub const Slab = struct {
+                 tu[e] = base + ent.w3_off;
+                 td[e] = base + ent.w2_off;
+             }
+-            const bytes = Et * @sizeOf(u64);
+-            try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(try r.tensorAddr(tp_g_t), tg.ptr, bytes, r.stream.handle), "slab.tp_g");
+-            try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(try r.tensorAddr(tp_u_t), tu.ptr, bytes, r.stream.handle), "slab.tp_u");
+-            try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(try r.tensorAddr(tp_d_t), td.ptr, bytes, r.stream.handle), "slab.tp_d");
++            memBarrier();
+             s.dec_tp_valid[L] = true;
+         }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 13207bf4..c6e25ff4 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -35,7 +35,7 @@ pub fn graphState(f: *Forward) !?*Graphed {
+     if (!f.graphs_read) {
+         f.graphs_read = true;
+         const s = try graphs.Settings.fromEnvOr(f.graphs_default);
+-        if (s.on and f.planned_rows > 0 and f.expert_slab == null) {
++        if (s.on and f.planned_rows > 0) {
+             const g = try f.gpa.create(Graphed);
+             errdefer f.gpa.destroy(g);
+             try g.init(f, s);
+

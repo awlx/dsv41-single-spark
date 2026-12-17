@@ -1,0 +1,45 @@
+From 6de25aaa7d829b709269de90b6d13ad0d2df6728 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:23:11 +0100
+Subject: [PATCH 06/18] Fix const slice and q4.Kernels test fields
+
+---
+ zig/src/families/glm/cuda_mtp_load.zig      | 6 +++---
+ zig/src/families/glm/cuda_mtp_load_test.zig | 2 +-
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_mtp_load.zig b/zig/src/families/glm/cuda_mtp_load.zig
+index 361eb679e..80cb708f6 100644
+--- a/zig/src/families/glm/cuda_mtp_load.zig
++++ b/zig/src/families/glm/cuda_mtp_load.zig
+@@ -72,11 +72,11 @@ pub fn draft(L: anytype, head_ck: *core.Checkpoint) !@import("cuda_tfq3.zig").Dr
+ fn exl3HeadRows(L: anytype, ew: cuda.exl3.Weight, n: usize, k: usize) !cuda.DeviceBuffer {
+     const r = L.tools.mul1 orelse return error.FormatNotLoaded;
+     const chunk: usize = 128;
+-    var eye_h = try L.gpa.alloc(u16, chunk * k);
++    const eye_h = try L.gpa.alloc(u16, chunk * k);
+     defer L.gpa.free(eye_h);
+-    var out_h = try L.gpa.alloc(u16, chunk * n);
++    const out_h = try L.gpa.alloc(u16, chunk * n);
+     defer L.gpa.free(out_h);
+-    var trans_h = try L.gpa.alloc(u16, n * k);
++    const trans_h = try L.gpa.alloc(u16, n * k);
+     defer L.gpa.free(trans_h);
+     var eye_d = try cuda.DeviceBuffer.alloc(L.d, chunk * k * 2);
+     defer eye_d.free();
+diff --git a/zig/src/families/glm/cuda_mtp_load_test.zig b/zig/src/families/glm/cuda_mtp_load_test.zig
+index 5e707150b..14eef272f 100644
+--- a/zig/src/families/glm/cuda_mtp_load_test.zig
++++ b/zig/src/families/glm/cuda_mtp_load_test.zig
+@@ -95,7 +95,7 @@ test "MTP widened head and quantizer scratch drain before free on launch, wait,
+         var d = Fake.driver();
+         const f: cuda.Function = .{ .d = &d, .handle = null };
+         const qk: quant.Kernels = .{ .amax = f, .nvfp4 = f, .q4 = f };
+-        const tk: q4.Kernels = .{ .group = f, .pack_dense = f, .transpose = f, .gb10 = false };
++        const tk: q4.Kernels = .{ .group = f, .group32 = f, .group64 = f, .group128 = f, .pack_dense = f, .transpose = f, .gb10 = false };
+         var fail = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+         const allocator = if (phase == 3) fail.allocator() else gpa;
+         var share: @import("cuda_shard.zig").Share = undefined;
+-- 
+2.56.1
+

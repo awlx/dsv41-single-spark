@@ -1,0 +1,1100 @@
+From fb97dc0d8d8863524d3d38aca4563e2c43150d33 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:07:52 +0100
+Subject: [PATCH 17/18] glm: Mia chunks_64_fp8 (+direct), vectorized
+ absorb_q/expand_v decode, EXL3 PDL
+
+---
+ zig/kernels/cuda/common/mla.cuh      | 702 +++++++++++++++++++++++++++
+ zig/kernels/cuda/glm_glue_attn.cuh   |  14 +
+ zig/kernels/cuda/glm_glue_latent.cuh |  87 ++++
+ zig/src/cuda/exl3_experts.zig        |   8 +-
+ zig/src/cuda/exl3_prompt.zig         |  42 +-
+ zig/src/families/glm/cuda_glue.zig   |   8 +
+ zig/src/families/glm/cuda_latent.zig |  14 +-
+ 7 files changed, 849 insertions(+), 26 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index aa15901c4..3a1704c7a 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -236,6 +236,708 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+     }
+ }
+ 
++
++// 64-head FP8 paged MLA chunk kernel (512 threads = 2 warp-groups of 8 warps, KT=16, 95.3 KiB SMEM).
++// Reads and FP8-dequantizes each KV key ONCE for all 64 heads, with cp.async raw-FP8 prefetch overlapped with MMA!
++__device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                    const int* pos, const int* tok, const int* cnt, float* po, float* pm, float* pl,
++                                    int64_t rows, int64_t heads, int64_t w, float scale, int sparse, const int* pt,
++                                    int64_t pstep) {
++  constexpr int HB = 64, KT64 = 16, MT = 2, KW = LW;
++  extern __shared__ __align__(16) unsigned char smem[];
++  __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);              // 64 * 512 * 2 = 65536 B
++  __nv_bfloat16* kvs = qs + HB * KW;                                      // 16 * 512 * 2 = 16384 B
++  unsigned char* kv8 = reinterpret_cast<unsigned char*>(kvs + KT64 * KW); // 16 * 512     =  8192 B (async FP8 buf)
++  float* qkp = reinterpret_cast<float*>(kv8 + KT64 * KW);                 // 64 * 16 * 4  =  4096 B (disjoint with ps!)
++  __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(qkp);              // 64 * 16 * 2  =  2048 B
++  float* red = qkp + HB * KT64;                                           // 64 * 2 * 4   =   512 B
++  float* stat = red + HB * 2;                                             // 2 * 64 * 4   =   512 B
++  float* ksc = stat + HB * 2;                                             // 16 * 4       =    64 B
++  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
++  const int wg = warp >> 3, lw = warp & 7;  // wg in 0..1 (32 heads each), lw in 0..7 (8 warps per group)
++  const int kg = lw & 1, hh = (lw >> 1) & 1, ks = lw >> 2;  // all 16 warps active in QK^T (ks=0: k 0..255, ks=1: k 256..511)
++  const int64_t r = blockIdx.x, h0 = (int64_t)blockIdx.y * HB, c = blockIdx.z;
++  const int64_t n = sparse ? cnt[r] : 0, limit = sparse ? 0 : (int64_t)pos[0] + r;
++  const int64_t start = c * CH;
++  const bool live = sparse ? start < n : start <= limit;
++  const unsigned char* codes8 = lc;
++  const float* scales8 = scales;
++  if (pt && !sparse && live) {
++    const int64_t page = (int64_t)pt[c] * pstep;
++    codes8 += page - start * LW;
++    scales8 = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page) - start;
++  }
++  auto narrow16 = [](int row, int u) { return row * KT64 + ((u ^ (row & 1)) << 3); };
++  auto prefetch_kv8 = [&](int tile) {
++    const int64_t first = start + tile * KT64;
++    const int key = t >> 5;
++    const int col16 = t & 31;
++    const int64_t ki = first + key;
++    const bool ok = sparse ? ki < n : ki <= limit;
++    int64_t page = 0;
++    int code_row = 0;
++    if (col16 == 0) {
++      if (ok) {
++        const int64_t src = sparse ? (int64_t)tok[r * w + ki] : ki;
++        if (sparse && pt) {
++          const int s = (int)src;
++          page = (int64_t)pt[s >> 9] * pstep;
++          code_row = s & (CH - 1);
++          ksc[key] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + code_row * 4);
++        } else {
++          code_row = (int)src;
++          ksc[key] = scales8[src];
++        }
++      } else {
++        ksc[key] = 0.0f;
++      }
++    }
++    const unsigned p_lo = __shfl_sync(0xffffffffu, (unsigned)(page & 0xffffffffu), 0);
++    const unsigned p_hi = __shfl_sync(0xffffffffu, (unsigned)((uint64_t)page >> 32), 0);
++    page = (int64_t)(((uint64_t)p_hi << 32) | p_lo);
++    code_row = __shfl_sync(0xffffffffu, code_row, 0);
++    cp16(kv8 + key * KW + col16 * 16, codes8 + page + (int64_t)code_row * LW + col16 * 16, ok);
++    commit();
++  };
++  auto dequant_kv = [&]() {
++    const int key = t >> 5;
++    const int col16 = t & 31;
++    const float row_scale = ksc[key];
++    const uint4 raw4 = *reinterpret_cast<const uint4*>(kv8 + key * KW + col16 * 16);
++    const uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
++#pragma unroll
++    for (int half = 0; half < 2; ++half) {
++      uint4 out_vec;
++      __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
++      const uint32_t w0 = words[half * 2], w1 = words[half * 2 + 1];
++      const uint16_t pairs[4] = {
++          static_cast<uint16_t>(w0 & 0xffffu), static_cast<uint16_t>(w0 >> 16),
++          static_cast<uint16_t>(w1 & 0xffffu), static_cast<uint16_t>(w1 >> 16),
++      };
++#pragma unroll
++      for (int p = 0; p < 4; ++p) {
++        const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
++        out2[p] = __floats2bfloat162_rn(__fmul_rn(v.x, row_scale), __fmul_rn(v.y, row_scale));
++      }
++      *reinterpret_cast<uint4*>(kvs + wide(key, col16 * 2 + half)) = out_vec;
++    }
++  };
++  float m[MT][2], l[MT][2], o[MT][8][4];
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int e = 0; e < 2; ++e) m[i][e] = -INFINITY, l[i][e] = 0.0f;
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < 8; ++j)
++#pragma unroll
++      for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
++  const int64_t end_k = sparse ? n : (limit + 1);
++  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
++  const int tiles_live = live ? (int)((chunk_end - start + KT64 - 1) / KT64) : 0;
++  if (tiles_live > 0) {
++    for (int idx = t; idx < HB * (KW / 8); idx += 512) {
++      const int hd = idx / (KW / 8), u = idx % (KW / 8);
++      const bool ok = h0 + hd < heads;
++      cp16(qs + wide<KW>(hd, u), qa + (r * heads + (ok ? h0 + hd : 0)) * KW + u * 8, ok);
++    }
++    commit();
++    prefetch_kv8(0);
++    wait<0>();
++    __syncwarp();
++    dequant_kv();
++  }
++  for (int tile = 0; tile < tiles_live; ++tile) {
++    __syncthreads();
++    if (tile + 1 < tiles_live) prefetch_kv8(tile + 1);
++    const int64_t first = start + tile * KT64;
++    // QK^T: all 16 warps active! Each warp computes 16 heads x 8 keys over half of LW (256 dims).
++    const int h16 = wg * 32 + hh * 16;
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    const int k_start = ks * (KW / 2);
++#pragma unroll 4
++    for (int kk = 0; kk < KW / 2; kk += 32) {
++      const int k_at = k_start + kk;
++      uint32_t a0[4], a1[4], b[4];
++      ldm4<false>(a0, qs + wide<KW>(h16 + (lane & 15), (k_at >> 3) + (lane >> 4)));
++      ldm4<false>(a1, qs + wide<KW>(h16 + (lane & 15), ((k_at + 16) >> 3) + (lane >> 4)));
++      ldm4<false>(b, kvs + wide<KW>(kg * 8 + (lane & 7), (k_at >> 3) + (lane >> 3)));
++      glm_router::mma16816(acc, a0, b);
++      glm_router::mma16816(acc, a1, b + 2);
++    }
++    if (ks == 1) {
++      const int col = kg * 8 + q * 2;
++      qkp[(h16 + g) * KT64 + col] = acc[0];
++      qkp[(h16 + g) * KT64 + col + 1] = acc[1];
++      qkp[(h16 + 8 + g) * KT64 + col] = acc[2];
++      qkp[(h16 + 8 + g) * KT64 + col + 1] = acc[3];
++    }
++    __syncthreads();
++    float sc[4];
++    if (ks == 0) {
++      const int col = kg * 8 + q * 2;
++      acc[0] += qkp[(h16 + g) * KT64 + col];
++      acc[1] += qkp[(h16 + g) * KT64 + col + 1];
++      acc[2] += qkp[(h16 + 8 + g) * KT64 + col];
++      acc[3] += qkp[(h16 + 8 + g) * KT64 + col + 1];
++      for (int e = 0; e < 2; ++e) {
++        const int64_t ki = first + kg * 8 + q * 2 + e;
++        const bool ok = sparse ? ki < n : ki <= limit;
++        sc[e] = ok ? __fmul_rn(acc[e], scale) : -INFINITY;
++        sc[e + 2] = ok ? __fmul_rn(acc[e + 2], scale) : -INFINITY;
++      }
++      for (int hf = 0; hf < 2; ++hf) {
++        const float mx = quad_max(fmaxf(sc[hf * 2], sc[hf * 2 + 1]));
++        if (q == 0) red[(h16 + hf * 8 + g) * 2 + kg] = mx;
++      }
++    }
++    __syncthreads();
++    if (t < HB) {
++      stat[t] = fmaxf(red[t * 2], red[t * 2 + 1]);
++    }
++    __syncthreads();
++    float alpha[MT][2];
++    for (int i = 0; i < MT; ++i)
++      for (int hf = 0; hf < 2; ++hf) {
++        const int hr = wg * 32 + i * 16 + hf * 8 + g;
++        const float tm = stat[hr];
++        const bool active = tm != -INFINITY;
++        const float nm = active ? fmaxf(m[i][hf], tm) : m[i][hf];
++        alpha[i][hf] = active ? (m[i][hf] == -INFINITY ? 0.0f : glm_triton::exp_approx(m[i][hf] - nm)) : 1.0f;
++        if (ks == 0 && i == hh) {
++          float p[2];
++          for (int e = 0; e < 2; ++e) {
++            const int64_t ki = first + kg * 8 + q * 2 + e;
++            const bool ok = sparse ? ki < n : ki <= limit;
++            p[e] = active && ok ? glm_triton::exp_approx(sc[hf * 2 + e] - nm) : 0.0f;
++          }
++          const int col = kg * 8 + q * 2;
++          *reinterpret_cast<__nv_bfloat162*>(ps + narrow16(hr, col >> 3) + (col & 7)) = __floats2bfloat162_rn(p[0], p[1]);
++          const float s = quad_sum(p[0] + p[1]);
++          if (q == 0) red[hr * 2 + kg] = s;
++        }
++        m[i][hf] = nm;
++      }
++    __syncthreads();
++    if (t < HB) {
++      stat[HB + t] = red[t * 2] + red[t * 2 + 1];
++    }
++    for (int i = 0; i < MT; ++i)
++      for (int j = 0; j < 8; ++j)
++        for (int e = 0; e < 4; ++e) o[i][j][e] = __fmul_rn(o[i][j][e], alpha[i][e / 2]);
++    // PV: all 16 warps active! wg=0 computes heads 0..31, wg=1 computes heads 32..63; lw in 0..7 covers 64 cols each.
++    {
++      uint32_t a[MT][4];
++      for (int i = 0; i < MT; ++i) ldm4<false>(a[i], ps + narrow16(wg * 32 + i * 16 + (lane & 15), (lane >> 4)));
++#pragma unroll
++      for (int j = 0; j < 8; j += 2) {
++        uint32_t b[4];
++        ldm4<true>(b, kvs + wide<KW>(lane & 15, ((lw * 64 + j * 8) >> 3) + (lane >> 4)));
++        for (int i = 0; i < MT; ++i) {
++          glm_router::mma16816(o[i][j], a[i], b);
++          glm_router::mma16816(o[i][j + 1], a[i], b + 2);
++        }
++      }
++    }
++    __syncthreads();
++    for (int i = 0; i < MT; ++i)
++      for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + wg * 32 + i * 16 + hf * 8 + g]);
++    if (tile + 1 < tiles_live) {
++      wait<0>();
++      __syncwarp();
++      dequant_kv();
++    }
++  }
++  for (int i = 0; i < MT; ++i)
++    for (int e = 0; e < 4; ++e) {
++      const int64_t hd = h0 + wg * 32 + i * 16 + g + (e / 2) * 8;
++      if (hd >= heads) continue;
++      const int64_t base = (c * rows + r) * heads + hd;
++      for (int j = 0; j < 8; ++j) po[base * LW + lw * 64 + j * 8 + q * 2 + e % 2] = o[i][j][e];
++      if (lw == 0 && q == 0 && e % 2 == 0) {
++        pm[base] = m[i][e / 2];
++        pl[base] = l[i][e / 2];
++      }
++    }
++}
++
++// Async KT=16 packed-FP8 paged small-row MLA (256 threads):
++// HB=16 -> 44,352 B SMEM (2 CTAs/SM on GB10!), HB=32 -> 59,712 B SMEM; all 8 warps active in QK^T & PV, 16B cp.async FP8.
++template <int HB>
++constexpr int chunks_fp8_kt16_smem() {
++  static_assert(HB == 16 || HB == 32);
++  constexpr int QKP_FLOATS = (HB == 16) ? (3 * 16 * 16) : (32 * 16);
++  return (HB * LW + 16 * LW) * 2 + 16 * LW + (QKP_FLOATS + HB * 2 + HB * 2 + 16) * 4;
++}
++
++template <int HB>
++__device__ void chunks_fp8_paged_kt16(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                      const int* pos, const int* tok, const int* cnt, float* po, float* pm, float* pl,
++                                      int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                                      const int* pt, int64_t pstep) {
++  static_assert(HB == 16 || HB == 32);
++  constexpr int KT16 = 16, MT = HB / 16, KW = LW;
++  constexpr int QKP_FLOATS = (HB == 16) ? (3 * 16 * 16) : (32 * 16);
++  extern __shared__ __align__(16) unsigned char smem[];
++  __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
++  __nv_bfloat16* kvs = qs + HB * KW;
++  unsigned char* kv8 = reinterpret_cast<unsigned char*>(kvs + KT16 * KW);
++  float* qkp = reinterpret_cast<float*>(kv8 + KT16 * KW);
++  __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(qkp);
++  float* red = qkp + QKP_FLOATS;
++  float* stat = red + HB * 2;
++  float* ksc = stat + HB * 2;
++
++  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
++  // QK^T mapping:
++  // HB=16 (MT=1): 8 warps = 2 key-tiles (kg = warp & 1) x 4 K-splits (ks = warp >> 1, 128 cols each)
++  // HB=32 (MT=2): 8 warps = 2 key-tiles (kg = warp & 1) x 2 head-tiles (hh = (warp>>1)&1) x 2 K-splits (ks = warp>>2, 256 cols)
++  const int kg = warp & 1;
++  const int hh = (HB == 16) ? 0 : ((warp >> 1) & 1);
++  const int ks = (HB == 16) ? (warp >> 1) : (warp >> 2);
++  constexpr int K_SPLITS = (HB == 16) ? 4 : 2;
++  constexpr int K_CHUNK = KW / K_SPLITS;
++  const int64_t r = blockIdx.x, h0 = (int64_t)blockIdx.y * HB, c = blockIdx.z;
++  const int64_t n = sparse ? cnt[r] : 0, limit = sparse ? 0 : (int64_t)pos[0] + r;
++  const int64_t start = c * CH;
++  const bool live = sparse ? start < n : start <= limit;
++  const unsigned char* codes8 = lc;
++  const float* scales8 = scales;
++  if (pt && !sparse && live) {
++    const int64_t page = (int64_t)pt[c] * pstep;
++    codes8 += page - start * LW;
++    scales8 = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page) - start;
++  }
++  auto narrow16 = [](int row, int u) { return row * KT16 + ((u ^ (row & 1)) << 3); };
++  auto prefetch_kv8 = [&](int tile) {
++    const int64_t first = start + tile * KT16;
++    const int base_key = warp * 2;
++#pragma unroll
++    for (int dk = 0; dk < 2; ++dk) {
++      const int key = base_key + dk;
++      const int64_t ki = first + key;
++      const bool ok = sparse ? ki < n : ki <= limit;
++      int64_t page = 0;
++      int code_row = 0;
++      if (lane == 0) {
++        if (ok) {
++          const int64_t src = sparse ? (int64_t)tok[r * w + ki] : ki;
++          if (sparse && pt) {
++            const int s = (int)src;
++            page = (int64_t)pt[s >> 9] * pstep;
++            code_row = s & (CH - 1);
++            ksc[key] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + code_row * 4);
++          } else {
++            code_row = (int)src;
++            ksc[key] = scales8[src];
++          }
++        } else {
++          ksc[key] = 0.0f;
++        }
++      }
++      const unsigned p_lo = __shfl_sync(0xffffffffu, (unsigned)(page & 0xffffffffu), 0);
++      const unsigned p_hi = __shfl_sync(0xffffffffu, (unsigned)((uint64_t)page >> 32), 0);
++      page = (int64_t)(((uint64_t)p_hi << 32) | p_lo);
++      code_row = __shfl_sync(0xffffffffu, code_row, 0);
++      cp16(kv8 + key * KW + lane * 16, codes8 + page + (int64_t)code_row * LW + lane * 16, ok);
++    }
++    commit();
++  };
++  auto dequant_kv = [&]() {
++    const int base_key = warp * 2;
++#pragma unroll
++    for (int dk = 0; dk < 2; ++dk) {
++      const int key = base_key + dk;
++      const float row_scale = ksc[key];
++      const uint4 raw4 = *reinterpret_cast<const uint4*>(kv8 + key * KW + lane * 16);
++      const uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
++#pragma unroll
++      for (int half = 0; half < 2; ++half) {
++        uint4 out_vec;
++        __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
++        const uint32_t w0 = words[half * 2], w1 = words[half * 2 + 1];
++        const uint16_t pairs[4] = {
++            static_cast<uint16_t>(w0 & 0xffffu), static_cast<uint16_t>(w0 >> 16),
++            static_cast<uint16_t>(w1 & 0xffffu), static_cast<uint16_t>(w1 >> 16),
++        };
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
++          out2[p] = __floats2bfloat162_rn(__fmul_rn(v.x, row_scale), __fmul_rn(v.y, row_scale));
++        }
++        *reinterpret_cast<uint4*>(kvs + wide(key, lane * 2 + half)) = out_vec;
++      }
++    }
++  };
++  float m[MT][2], l[MT][2], o[MT][8][4];
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int e = 0; e < 2; ++e) m[i][e] = -INFINITY, l[i][e] = 0.0f;
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < 8; ++j)
++#pragma unroll
++      for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
++  const int64_t end_k = sparse ? n : (limit + 1);
++  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
++  const int tiles_live = live ? (int)((chunk_end - start + KT16 - 1) / KT16) : 0;
++  if (tiles_live > 0) {
++    for (int idx = t; idx < HB * (KW / 8); idx += 256) {
++      const int hd = idx / (KW / 8), u = idx % (KW / 8);
++      const bool ok = h0 + hd < heads;
++      cp16(qs + wide<KW>(hd, u), qa + (r * heads + (ok ? h0 + hd : 0)) * KW + u * 8, ok);
++    }
++    commit();
++    prefetch_kv8(0);
++    wait<0>();
++    __syncwarp();
++    dequant_kv();
++  }
++  for (int tile = 0; tile < tiles_live; ++tile) {
++    __syncthreads();
++    if (tile + 1 < tiles_live) prefetch_kv8(tile + 1);
++    const int64_t first = start + tile * KT16;
++    const int h16 = hh * 16;
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    const int k_start = ks * K_CHUNK;
++#pragma unroll 4
++    for (int kk = 0; kk < K_CHUNK; kk += 32) {
++      const int k_at = k_start + kk;
++      uint32_t a0[4], a1[4], b[4];
++      ldm4<false>(a0, qs + wide<KW>(h16 + (lane & 15), (k_at >> 3) + (lane >> 4)));
++      ldm4<false>(a1, qs + wide<KW>(h16 + (lane & 15), ((k_at + 16) >> 3) + (lane >> 4)));
++      ldm4<false>(b, kvs + wide<KW>(kg * 8 + (lane & 7), (k_at >> 3) + (lane >> 3)));
++      glm_router::mma16816(acc, a0, b);
++      glm_router::mma16816(acc, a1, b + 2);
++    }
++    if constexpr (HB == 16) {
++      const int col = kg * 8 + q * 2;
++      if (ks > 0) {
++        float* dstp = qkp + (ks - 1) * 256;
++        dstp[g * KT16 + col] = acc[0];
++        dstp[g * KT16 + col + 1] = acc[1];
++        dstp[(8 + g) * KT16 + col] = acc[2];
++        dstp[(8 + g) * KT16 + col + 1] = acc[3];
++      }
++    } else {
++      if (ks == 1) {
++        const int col = kg * 8 + q * 2;
++        qkp[(h16 + g) * KT16 + col] = acc[0];
++        qkp[(h16 + g) * KT16 + col + 1] = acc[1];
++        qkp[(h16 + 8 + g) * KT16 + col] = acc[2];
++        qkp[(h16 + 8 + g) * KT16 + col + 1] = acc[3];
++      }
++    }
++    __syncthreads();
++    float sc[4];
++    if (ks == 0) {
++      const int col = kg * 8 + q * 2;
++      if constexpr (HB == 16) {
++#pragma unroll
++        for (int kp = 1; kp < 4; ++kp) {
++          const float* srcp = qkp + (kp - 1) * 256;
++          acc[0] += srcp[g * KT16 + col];
++          acc[1] += srcp[g * KT16 + col + 1];
++          acc[2] += srcp[(8 + g) * KT16 + col];
++          acc[3] += srcp[(8 + g) * KT16 + col + 1];
++        }
++      } else {
++        acc[0] += qkp[(h16 + g) * KT16 + col];
++        acc[1] += qkp[(h16 + g) * KT16 + col + 1];
++        acc[2] += qkp[(h16 + 8 + g) * KT16 + col];
++        acc[3] += qkp[(h16 + 8 + g) * KT16 + col + 1];
++      }
++      for (int e = 0; e < 2; ++e) {
++        const int64_t ki = first + kg * 8 + q * 2 + e;
++        const bool ok = sparse ? ki < n : ki <= limit;
++        sc[e] = ok ? __fmul_rn(acc[e], scale) : -INFINITY;
++        sc[e + 2] = ok ? __fmul_rn(acc[e + 2], scale) : -INFINITY;
++      }
++      for (int hf = 0; hf < 2; ++hf) {
++        const float mx = quad_max(fmaxf(sc[hf * 2], sc[hf * 2 + 1]));
++        if (q == 0) red[(h16 + hf * 8 + g) * 2 + kg] = mx;
++      }
++    }
++    __syncthreads();
++    if (t < HB) stat[t] = fmaxf(red[t * 2], red[t * 2 + 1]);
++    __syncthreads();
++    float alpha[MT][2];
++    for (int i = 0; i < MT; ++i)
++      for (int hf = 0; hf < 2; ++hf) {
++        const int hr = i * 16 + hf * 8 + g;
++        const float tm = stat[hr];
++        const bool active = tm != -INFINITY;
++        const float nm = active ? fmaxf(m[i][hf], tm) : m[i][hf];
++        alpha[i][hf] = active ? (m[i][hf] == -INFINITY ? 0.0f : glm_triton::exp_approx(m[i][hf] - nm)) : 1.0f;
++        if (ks == 0 && i == hh) {
++          float p[2];
++          for (int e = 0; e < 2; ++e) {
++            const int64_t ki = first + kg * 8 + q * 2 + e;
++            const bool ok = sparse ? ki < n : ki <= limit;
++            p[e] = active && ok ? glm_triton::exp_approx(sc[hf * 2 + e] - nm) : 0.0f;
++          }
++          const int col = kg * 8 + q * 2;
++          *reinterpret_cast<__nv_bfloat162*>(ps + narrow16(hr, col >> 3) + (col & 7)) = __floats2bfloat162_rn(p[0], p[1]);
++          const float s = quad_sum(p[0] + p[1]);
++          if (q == 0) red[hr * 2 + kg] = s;
++        }
++        m[i][hf] = nm;
++      }
++    __syncthreads();
++    if (t < HB) stat[HB + t] = red[t * 2] + red[t * 2 + 1];
++    for (int i = 0; i < MT; ++i)
++      for (int j = 0; j < 8; ++j)
++        for (int e = 0; e < 4; ++e) o[i][j][e] = __fmul_rn(o[i][j][e], alpha[i][e / 2]);
++    // PV: all 8 warps active! Each warp covers 64 cols (8 tiles of 8 cols) across all MT head-tiles.
++    {
++      uint32_t a[MT][4];
++      for (int i = 0; i < MT; ++i) ldm4<false>(a[i], ps + narrow16(i * 16 + (lane & 15), (lane >> 4)));
++#pragma unroll
++      for (int j = 0; j < 8; j += 2) {
++        uint32_t b[4];
++        ldm4<true>(b, kvs + wide<KW>(lane & 15, ((warp * 64 + j * 8) >> 3) + (lane >> 4)));
++        for (int i = 0; i < MT; ++i) {
++          glm_router::mma16816(o[i][j], a[i], b);
++          glm_router::mma16816(o[i][j + 1], a[i], b + 2);
++        }
++      }
++    }
++    __syncthreads();
++    for (int i = 0; i < MT; ++i)
++      for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + i * 16 + hf * 8 + g]);
++    if (tile + 1 < tiles_live) {
++      wait<0>();
++      __syncwarp();
++      dequant_kv();
++    }
++  }
++  for (int i = 0; i < MT; ++i)
++    for (int e = 0; e < 4; ++e) {
++      const int64_t hd = h0 + i * 16 + g + (e / 2) * 8;
++      if (hd >= heads) continue;
++      const int64_t base = (c * rows + r) * heads + hd;
++      for (int j = 0; j < 8; ++j) po[base * LW + warp * 64 + j * 8 + q * 2 + e % 2] = o[i][j][e];
++      if (warp == 0 && q == 0 && e % 2 == 0) {
++        pm[base] = m[i][e / 2];
++        pl[base] = l[i][e / 2];
++      }
++    }
++}
++
++// Single-pass 64-head FP8 paged MLA for prefill (rows >= 64): loops over ALL keys for row r, writes BF16 directly
++// to ol (eliminates FP32 po partials, tf_glm_merge, and repeated qa reads), with overlapped cp.async FP8 prefetch.
++__device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                           const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
++                                           int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                                           const int* pt, int64_t pstep) {
++  constexpr int HB = 64, KT64 = 16, MT = 2, KW = LW;
++  extern __shared__ __align__(16) unsigned char smem[];
++  __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
++  __nv_bfloat16* kvs = qs + HB * KW;
++  unsigned char* kv8 = reinterpret_cast<unsigned char*>(kvs + KT64 * KW);
++  float* qkp = reinterpret_cast<float*>(kv8 + KT64 * KW);
++  __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(qkp);
++  float* red = qkp + HB * KT64;
++  float* stat = red + HB * 2;
++  float* ksc = stat + HB * 2;
++  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
++  const int wg = warp >> 3, lw = warp & 7;
++  const int kg = lw & 1, hh = (lw >> 1) & 1, ks = lw >> 2;
++  // Reverse row order for dense causal attention so the longest rows launch first and fill the tail wave evenly.
++  const int64_t r = sparse ? (int64_t)blockIdx.x : (rows - 1 - (int64_t)blockIdx.x);
++  const int64_t n = sparse ? (int64_t)cnt[r] : ((int64_t)pos[0] + r + 1);
++  if (n <= 0) return;  // sparse count-0 rows stay untouched (dense pass already wrote them)
++  const int64_t tiles = (n + KT64 - 1) / KT64;
++  auto narrow16 = [](int row, int u) { return row * KT64 + ((u ^ (row & 1)) << 3); };
++  auto prefetch_kv8 = [&](int64_t tile) {
++    const int64_t first = tile * KT64;
++    const int key = t >> 5;
++    const int col16 = t & 31;
++    const int64_t ki = first + key;
++    const bool ok = ki < n;
++    int64_t page = 0;
++    int row = 0;
++    if (col16 == 0) {
++      if (ok) {
++        const int s = sparse ? tok[r * w + ki] : (int)ki;
++        if (pt) {
++          page = (int64_t)pt[s >> 9] * pstep;
++          row = s & (CH - 1);
++          ksc[key] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4);
++        } else {
++          page = 0;
++          row = s;
++          ksc[key] = scales[s];
++        }
++      } else {
++        ksc[key] = 0.0f;
++      }
++    }
++    const unsigned p_lo = __shfl_sync(0xffffffffu, (unsigned)(page & 0xffffffffu), 0);
++    const unsigned p_hi = __shfl_sync(0xffffffffu, (unsigned)((uint64_t)page >> 32), 0);
++    page = (int64_t)(((uint64_t)p_hi << 32) | p_lo);
++    row = __shfl_sync(0xffffffffu, row, 0);
++    cp16(kv8 + key * KW + col16 * 16, lc + page + (int64_t)row * LW + col16 * 16, ok);
++    commit();
++  };
++  auto dequant_kv = [&]() {
++    const int key = t >> 5;
++    const int col16 = t & 31;
++    const float row_scale = ksc[key];
++    const uint4 raw4 = *reinterpret_cast<const uint4*>(kv8 + key * KW + col16 * 16);
++    const uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
++#pragma unroll
++    for (int half = 0; half < 2; ++half) {
++      uint4 out_vec;
++      __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
++      const uint32_t w0 = words[half * 2], w1 = words[half * 2 + 1];
++      const uint16_t pairs[4] = {
++          static_cast<uint16_t>(w0 & 0xffffu), static_cast<uint16_t>(w0 >> 16),
++          static_cast<uint16_t>(w1 & 0xffffu), static_cast<uint16_t>(w1 >> 16),
++      };
++#pragma unroll
++      for (int p = 0; p < 4; ++p) {
++        const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
++        out2[p] = __floats2bfloat162_rn(__fmul_rn(v.x, row_scale), __fmul_rn(v.y, row_scale));
++      }
++      *reinterpret_cast<uint4*>(kvs + wide(key, col16 * 2 + half)) = out_vec;
++    }
++  };
++  float m[MT][2], l[MT][2], o[MT][8][4];
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int e = 0; e < 2; ++e) m[i][e] = -INFINITY, l[i][e] = 0.0f;
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < 8; ++j)
++#pragma unroll
++      for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
++  for (int idx = t; idx < HB * (KW / 8); idx += 512) {
++    const int hd = idx / (KW / 8), u = idx % (KW / 8);
++    cp16(qs + wide<KW>(hd, u), qa + (r * heads + hd) * KW + u * 8, true);
++  }
++  commit();
++  prefetch_kv8(0);
++  wait<0>();
++  __syncwarp();
++  dequant_kv();
++  for (int64_t tile = 0; tile < tiles; ++tile) {
++    __syncthreads();
++    if (tile + 1 < tiles) prefetch_kv8(tile + 1);
++    const int64_t first = tile * KT64;
++    const int h16 = wg * 32 + hh * 16;
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    const int k_start = ks * (KW / 2);
++#pragma unroll 4
++    for (int kk = 0; kk < KW / 2; kk += 32) {
++      const int k_at = k_start + kk;
++      uint32_t a0[4], a1[4], b[4];
++      ldm4<false>(a0, qs + wide<KW>(h16 + (lane & 15), (k_at >> 3) + (lane >> 4)));
++      ldm4<false>(a1, qs + wide<KW>(h16 + (lane & 15), ((k_at + 16) >> 3) + (lane >> 4)));
++      ldm4<false>(b, kvs + wide<KW>(kg * 8 + (lane & 7), (k_at >> 3) + (lane >> 3)));
++      glm_router::mma16816(acc, a0, b);
++      glm_router::mma16816(acc, a1, b + 2);
++    }
++    if (ks == 1) {
++      const int col = kg * 8 + q * 2;
++      qkp[(h16 + g) * KT64 + col] = acc[0];
++      qkp[(h16 + g) * KT64 + col + 1] = acc[1];
++      qkp[(h16 + 8 + g) * KT64 + col] = acc[2];
++      qkp[(h16 + 8 + g) * KT64 + col + 1] = acc[3];
++    }
++    __syncthreads();
++    float sc[4];
++    if (ks == 0) {
++      const int col = kg * 8 + q * 2;
++      acc[0] += qkp[(h16 + g) * KT64 + col];
++      acc[1] += qkp[(h16 + g) * KT64 + col + 1];
++      acc[2] += qkp[(h16 + 8 + g) * KT64 + col];
++      acc[3] += qkp[(h16 + 8 + g) * KT64 + col + 1];
++      for (int e = 0; e < 2; ++e) {
++        const int64_t ki = first + kg * 8 + q * 2 + e;
++        const bool ok = ki < n;
++        sc[e] = ok ? __fmul_rn(acc[e], scale) : -INFINITY;
++        sc[e + 2] = ok ? __fmul_rn(acc[e + 2], scale) : -INFINITY;
++      }
++      for (int hf = 0; hf < 2; ++hf) {
++        const float mx = quad_max(fmaxf(sc[hf * 2], sc[hf * 2 + 1]));
++        if (q == 0) red[(h16 + hf * 8 + g) * 2 + kg] = mx;
++      }
++    }
++    __syncthreads();
++    // All warps read red[hr*2..hr*2+1]; ks==0 writes disjoint stat[hr*2+kg] -> saves 1 full 512-thread barrier/tile.
++    float alpha[MT][2];
++    for (int i = 0; i < MT; ++i)
++      for (int hf = 0; hf < 2; ++hf) {
++        const int hr = wg * 32 + i * 16 + hf * 8 + g;
++        const float tm = fmaxf(red[hr * 2], red[hr * 2 + 1]);
++        const bool active = tm != -INFINITY;
++        const float nm = active ? fmaxf(m[i][hf], tm) : m[i][hf];
++        alpha[i][hf] = active ? (m[i][hf] == -INFINITY ? 0.0f : glm_triton::exp_approx(m[i][hf] - nm)) : 1.0f;
++        if (ks == 0 && i == hh) {
++          float p[2];
++          for (int e = 0; e < 2; ++e) {
++            const int64_t ki = first + kg * 8 + q * 2 + e;
++            const bool ok = ki < n;
++            p[e] = active && ok ? glm_triton::exp_approx(sc[hf * 2 + e] - nm) : 0.0f;
++          }
++          const int col = kg * 8 + q * 2;
++          *reinterpret_cast<__nv_bfloat162*>(ps + narrow16(hr, col >> 3) + (col & 7)) = __floats2bfloat162_rn(p[0], p[1]);
++          const float s = quad_sum(p[0] + p[1]);
++          if (q == 0) stat[hr * 2 + kg] = s;
++        }
++        m[i][hf] = nm;
++      }
++    __syncthreads();
++    for (int i = 0; i < MT; ++i)
++      for (int hf = 0; hf < 2; ++hf) {
++        const int hr = wg * 32 + i * 16 + hf * 8 + g;
++        l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[hr * 2] + stat[hr * 2 + 1]);
++      }
++    for (int i = 0; i < MT; ++i)
++      for (int j = 0; j < 8; ++j)
++        for (int e = 0; e < 4; ++e) o[i][j][e] = __fmul_rn(o[i][j][e], alpha[i][e / 2]);
++    {
++      uint32_t a[MT][4];
++      for (int i = 0; i < MT; ++i) ldm4<false>(a[i], ps + narrow16(wg * 32 + i * 16 + (lane & 15), (lane >> 4)));
++#pragma unroll
++      for (int j = 0; j < 8; j += 2) {
++        uint32_t b[4];
++        ldm4<true>(b, kvs + wide<KW>(lane & 15, ((lw * 64 + j * 8) >> 3) + (lane >> 4)));
++        for (int i = 0; i < MT; ++i) {
++          glm_router::mma16816(o[i][j], a[i], b);
++          glm_router::mma16816(o[i][j + 1], a[i], b + 2);
++        }
++      }
++    }
++    if (tile + 1 < tiles) {
++      __syncthreads();
++      wait<0>();
++      __syncwarp();
++      dequant_kv();
++    }
++  }
++  for (int i = 0; i < MT; ++i) {
++    const float l0 = l[i][0], l1 = l[i][1];
++    const int64_t hd0 = wg * 32 + i * 16 + g, hd1 = hd0 + 8;
++    __nv_bfloat16* dst0 = ol + (r * heads + hd0) * LW + lw * 64;
++    __nv_bfloat16* dst1 = ol + (r * heads + hd1) * LW + lw * 64;
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      *reinterpret_cast<__nv_bfloat162*>(dst0 + j * 8 + q * 2) =
++          __floats2bfloat162_rn(glm_triton::div_full(o[i][j][0], l0), glm_triton::div_full(o[i][j][1], l0));
++      *reinterpret_cast<__nv_bfloat162*>(dst1 + j * 8 + q * 2) =
++          __floats2bfloat162_rn(glm_triton::div_full(o[i][j][2], l1), glm_triton::div_full(o[i][j][3], l1));
++    }
++  }
++}
++
++// Sparse / decode chunked attention: one warp per key tile...
+ }  // namespace glm_attn
+ 
+ // Ling-3.1's forms on the latent: per-rank merge, a sink merge, q absorb and v expand at D-wide heads, rope, head gate.
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 48433be8a..cb31bc60a 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -42,6 +42,20 @@ extern "C" __global__ void __launch_bounds__(256)
+   glm_attn::chunks_wide<32, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt,
+                                  po, pm, pl, rows, heads, w, scale, sparse, nullptr, 0, scales);
+ }
++extern "C" __global__ void __launch_bounds__(512)
++    tf_glm_chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
++                               const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
++                               int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
++  glm_pdl::enter();
++  glm_attn::chunks_64_fp8_paged(qa, lc, scales, pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, pt, pstep);
++}
++extern "C" __global__ void __launch_bounds__(512)
++    tf_glm_chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                      const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol, int64_t rows,
++                                      int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
++  glm_pdl::enter();
++  glm_attn::chunks_64_fp8_paged_direct(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
++}
+ 
+ // latent._merge, block (row, head), 128 threads: chunks merged in order, o / l by div.full; skips sparse count-0 rows.
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index ba228f248..14662ff66 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -100,3 +100,90 @@ extern "C" __global__ void __launch_bounds__(512)
+   __shared__ float red[16];
+   tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + at * 512, scales + at, red);
+ }
++
++// Vectorized decode variants of absorb_q and expand_v: identical FMA order, 8x fewer global load instructions (uint4).
++extern "C" __global__ void __launch_bounds__(128)
++    tf_glm_absorb_q_vec(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
++                        __nv_bfloat16* __restrict__ qa, int64_t rows, int64_t heads, int64_t rb) {
++  glm_pdl::enter();
++  constexpr int D = 256, LW = 512;
++  __shared__ float smem[128];
++  const int t = threadIdx.x, k0 = t >> 2, nq = t & 3, warp = t >> 5;
++  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 32 + nq * 8, r0 = blockIdx.z * rb;
++  float w[8][8];
++#pragma unroll
++  for (int rep = 0; rep < 8; ++rep) {
++    const uint4* ptr = reinterpret_cast<const uint4*>(wk + (h * D + k0 + 32 * rep) * LW + n0);
++    uint4 u;
++    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ptr));
++    const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);
++  }
++  for (int64_t r = r0; r < r0 + rb && r < rows; ++r) {
++    float qv[8];
++#pragma unroll
++    for (int rep = 0; rep < 8; ++rep) qv[rep] = bf(q[(r * heads + h) * D + k0 + 32 * rep]);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      float a = fmul(w[1][j], qv[1]);
++      a = __fmaf_rn(w[0][j], qv[0], a);
++#pragma unroll
++      for (int rep = 2; rep < 8; ++rep) a = __fmaf_rn(w[rep][j], qv[rep], a);
++#pragma unroll
++      for (int o = 16; o >= 4; o >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, o);
++      if ((t & 28) == 0) smem[(nq * 8 + j) * 4 + warp] = a;
++    }
++    __syncthreads();
++    float v = smem[t];
++    v = v + __shfl_xor_sync(0xffffffffu, v, 2);
++    v = v + __shfl_xor_sync(0xffffffffu, v, 1);
++    if ((t & 3) == 0) qa[(r * heads + h) * LW + (int64_t)blockIdx.y * 32 + t / 4] = __float2bfloat16_rn(v);
++    __syncthreads();
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_glm_expand_v_vec(const __nv_bfloat16* __restrict__ ol, const __nv_bfloat16* __restrict__ wv,
++                        __nv_bfloat16* __restrict__ out, int64_t rows, int64_t heads, int64_t rb) {
++  glm_pdl::enter();
++  constexpr int DV = 256, LW = 512;
++  __shared__ float smem[32];
++  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, kb = (warp & 1) * 256 + lane * 8, nb = warp >> 1;
++  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 16, r0 = blockIdx.z * rb;
++  float w[8][8];
++#pragma unroll
++  for (int rep = 0; rep < 8; ++rep) {
++    const uint4* ptr = reinterpret_cast<const uint4*>(wv + (h * DV + n0 + nb + 2 * rep) * LW + kb);
++    uint4 u;
++    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ptr));
++    const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);
++  }
++  for (int64_t r = r0; r < r0 + rb && r < rows; ++r) {
++    const uint4 ou = *reinterpret_cast<const uint4*>(ol + (r * heads + h) * LW + kb);
++    const __nv_bfloat16* op = reinterpret_cast<const __nv_bfloat16*>(&ou);
++    float o[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) o[j] = bf(op[j]);
++#pragma unroll
++    for (int rep = 0; rep < 8; ++rep) {
++      float a = fmul(w[rep][1], o[1]);
++      a = __fmaf_rn(w[rep][0], o[0], a);
++#pragma unroll
++      for (int j = 2; j < 8; ++j) a = __fmaf_rn(w[rep][j], o[j], a);
++#pragma unroll
++      for (int s = 16; s > 0; s >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, s);
++      if (lane == 0) smem[(nb + 2 * rep) * 2 + (warp & 1)] = a;
++    }
++    __syncthreads();
++    if (t < 32) {
++      float v = smem[t];
++      v = v + __shfl_xor_sync(0xffffffffu, v, 1);
++      if ((t & 1) == 0) out[(r * heads + h) * DV + n0 + t / 2] = __float2bfloat16_rn(v);
++    }
++    __syncthreads();
++  }
++}
++
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index cd2316d0d..6b3e711ae 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -153,6 +153,7 @@ pub const Experts = struct {
+     grouped_mul1_k5_m8: Function = undefined,
+     grouped_mul1_k5_down: Function = undefined,
+     grouped_mul1_k5_m8_down: Function = undefined,
++    pdl: bool = false,
+     gateup: Function,
+     down_combine: Function,
+     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
+@@ -193,6 +194,7 @@ pub const Experts = struct {
+         e.grouped_mul1_k5_m8 = try e.mod.function("tf_exl3_grouped_2_k5_m8");
+         e.grouped_mul1_k5_down = try e.mod.function("tf_exl3_grouped_2_k5_down");
+         e.grouped_mul1_k5_m8_down = try e.mod.function("tf_exl3_grouped_2_k5_m8_down");
++        e.pdl = true;
+         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
+         e.wide = try e.mod.function("tf_exl3_grouped_wide_2");
+         e.capped = try e.mod.function("tf_exl3_gateup_capped");
+@@ -312,7 +314,7 @@ pub const Experts = struct {
+         } else null;
+         if (gu_fixed) |f| {
+             g.add(@as(i32, 1));
+-            try launch_.launch(f, .{ .grid = .{ .x = @intCast(w / cols), .y = @intCast(2 * g_sk * mtu), .z = @intCast(nx) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++            try launch_.launch(f, .{ .grid = .{ .x = @intCast(w / cols), .y = @intCast(2 * g_sk * mtu), .z = @intCast(nx) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &g);
+         } else {
+             try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+         }
+@@ -366,7 +368,7 @@ pub const Experts = struct {
+             dn.add(if (ey != 0) ey else sc.y);
+             dn.add(i32d(slots));
+             dn.add(@as(i32, 0));
+-            return launch_.launch(f, .{ .grid = .{ .x = @intCast(d / cols), .y = @intCast(nx), .z = @intCast(mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++            return launch_.launch(f, .{ .grid = .{ .x = @intCast(d / cols), .y = @intCast(nx), .z = @intCast(mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
+         }
+         const dn_fixed: ?Function = if (!wide and l.codebook == .mul1) switch (ws.d) {
+             4 => if (m8) e.grouped_mul1_k4_m8 else e.grouped_mul1_k4,
+@@ -375,7 +377,7 @@ pub const Experts = struct {
+         } else null;
+         if (dn_fixed) |f| {
+             dn.add(@as(i32, 1));
+-            try launch_.launch(f, .{ .grid = .{ .x = @intCast(d / cols), .y = @intCast(d_sk * mtu), .z = @intCast(nx) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++            try launch_.launch(f, .{ .grid = .{ .x = @intCast(d / cols), .y = @intCast(d_sk * mtu), .z = @intCast(nx) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
+         } else {
+             try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+         }
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index b34971138..cd66620dd 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -73,13 +73,13 @@ pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize) !Scratch {
+     _ = std.math.add(u64, base, total) catch return error.Exl3Shape;
+     return .{ .xg = base, .xu = if (l.shared_input) base else base + ns[0], .xd = base + ns[0] + ns[1], .rows = rows, .slots = slots };
+ }
+-fn go(f: Function, s: Stream, grid: [3]usize, threads: u32, values: anytype) !void {
+-    try goSmem(f, s, grid, threads, 0, values);
++fn go(f: Function, s: Stream, grid: [3]usize, threads: u32, pdl: bool, values: anytype) !void {
++    try goSmem(f, s, grid, threads, 0, pdl, values);
+ }
+-fn goSmem(f: Function, s: Stream, grid: [3]usize, threads: u32, shared: u32, values: anytype) !void {
++fn goSmem(f: Function, s: Stream, grid: [3]usize, threads: u32, shared: u32, pdl: bool, values: anytype) !void {
+     var args: launch.Args = .{};
+     inline for (values) |v| args.add(v);
+-    try launch.launch(f, .{ .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = threads }, .shared = shared }, s, &args);
++    try launch.launch(f, .{ .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = threads }, .shared = shared, .pdl = pdl }, s, &args);
+ }
+ fn i(n: usize) i32 {
+     return @intCast(n);
+@@ -157,10 +157,10 @@ pub const Kernels = struct {
+         const use_nsx = l.codebook == .mul1 and w.gu == 5 and (w.d == 4 or w.d == 5) and !l.shared_input and skip_shared and
+             sc.slots >= 2 and sc.slots - 1 <= 8 and (l.dims & 127) == 0 and (l.width & 63) == 0 and l.act_mode == 0;
+         if (use_nsx) {
+-            try go(k.invert_members, s, .{ items, 1, 1 }, 64, .{ p.items, p.counts, p.members, p.rank });
+-            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
++            try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
++            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
+         } else if (l.shared_input) {
+-            try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
++            try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
+         } else {
+             var args: launch.Args = .{};
+             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
+@@ -169,19 +169,19 @@ pub const Kernels = struct {
+         const contig_xd: i32 = if (use_nsx) 1 else 0;
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
+         if (use_nsx) {
+-            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
++            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+         } else {
+             const gu_mask = if (builtMul1(w.gu)) @as(u32, 1) << @as(u5, @intCast(w.gu)) else l.mixed_gu;
+             for (k.gateup_mul1_m, mul1_widths) |f, k2| {
+                 const smem: u32 = if (k2 == 4 or k2 == 5) 49152 else 0;
+-                if (gu_mask & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, gu ++ .{l.gate_k2});
++                if (gu_mask & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, e.pdl, gu ++ .{l.gate_k2});
+             }
+         }
+         const groups: usize = if (rows > 1024) 2 else 1;
+         const cb_per_g: usize = (l.dims / 128) / groups;
+         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
+         const dn_atomic_fn = if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1;
+-        try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
++        try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+     }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+     pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
+@@ -199,10 +199,10 @@ pub const Kernels = struct {
+         const use_nsx = l.codebook == .mul1 and w.gu == 5 and (w.d == 4 or w.d == 5) and !l.shared_input and skip_shared and
+             sc.slots >= 2 and sc.slots - 1 <= 8 and (l.dims & 127) == 0 and (l.width & 63) == 0 and l.act_mode == 0;
+         if (use_nsx) {
+-            try go(k.invert_members, s, .{ items, 1, 1 }, 64, .{ p.items, p.counts, p.members, p.rank });
+-            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
++            try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
++            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
+         } else if (l.shared_input) {
+-            try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
++            try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
+         } else {
+             var args: launch.Args = .{};
+             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
+@@ -211,34 +211,34 @@ pub const Kernels = struct {
+         const contig_xd: i32 = if (use_nsx) 1 else 0;
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
+         if (use_nsx) {
+-            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
++            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+         } else if (l.codebook == .mul1) {
+             const gu_mask = if (builtMul1(w.gu)) @as(u32, 1) << @as(u5, @intCast(w.gu)) else l.mixed_gu;
+             for (k.gateup_mul1_m, mul1_widths) |f, k2| {
+                 const smem: u32 = if (k2 == 4 or k2 == 5) 49152 else 0;
+-                if (gu_mask & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, gu ++ .{l.gate_k2});
++                if (gu_mask & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, e.pdl, gu ++ .{l.gate_k2});
+             }
+         } else if (built(w.gu)) {
+-            try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu);
++            try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, e.pdl, gu);
+         } else for (k.gateup_m, mixed_widths) |f, k2| { // a launch a width the layer has
+             const smem: u32 = if (k2 == 4) 49152 else 0;
+-            if (l.mixed_gu & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, gu ++ .{l.gate_k2});
++            if (l.mixed_gu & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, e.pdl, gu ++ .{l.gate_k2});
+         }
+         const dn = .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id };
+         if (l.codebook == .mul1) {
+             if ((w.d == 4 or w.d == 5) and (l.width & 63) == 0) {
+                 const f = if (w.d == 5) k.down_k5_m1_mul1 else k.down_k4_m1_mul1;
+-                try go(f, s, .{ l.dims / 128, items, 1 }, 256, dn ++ .{contig_xd});
++                try go(f, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, dn ++ .{contig_xd});
+             } else {
+                 const dn_mask = if (builtMul1(w.d)) @as(u32, 1) << @as(u5, @intCast(w.d)) else l.mixed_d;
+                 for (k.down_mul1_m, mul1_widths) |f, k2| {
+-                    if (dn_mask & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, dn ++ .{l.down_k2});
++                    if (dn_mask & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, dn ++ .{l.down_k2});
+                 }
+             }
+         } else if (built(w.d)) {
+-            try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, dn);
++            try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, dn);
+         } else for (k.down_m, mixed_widths) |f, k2| {
+-            if (l.mixed_d & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, dn ++ .{l.down_k2});
++            if (l.mixed_d & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, dn ++ .{l.down_k2});
+         }
+     }
+ };
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 95fccf8a7..6672e8b1b 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -66,6 +66,8 @@ pub const Kernels = struct {
+     hc_finish_f32w: cuda.Function,
+     absorb_q: cuda.Function,
+     expand_v: cuda.Function,
++    absorb_q_vec: cuda.Function,
++    expand_v_vec: cuda.Function,
+     latent_mma_kn: cuda.Function,
+     latent_mma_nk: cuda.Function,
+     lat_write: cuda.Function,
+@@ -88,6 +90,8 @@ pub const Kernels = struct {
+     chunks_32: cuda.Function,
+     chunks_16_fp8: cuda.Function,
+     chunks_32_fp8: cuda.Function,
++    chunks_64_fp8_paged: cuda.Function,
++    chunks_64_fp8_paged_direct: cuda.Function,
+     merge: cuda.Function,
+     scores: cuda.Function,
+ 
+@@ -100,12 +104,16 @@ pub const Kernels = struct {
+         try k.chunks_32.allowDynamicShared(chunksSmem(32));
+         try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
+         try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
++        try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
++        try k.chunks_64_fp8_paged_direct.allowDynamicShared(chunks64_fp8_smem);
+         try k.latent_mma_kn.allowDynamicShared(latent_mma_smem[0]);
+         try k.latent_mma_nk.allowDynamicShared(latent_mma_smem[1]);
+         return k;
+     }
+ };
+ 
++pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512) * 2 + 16 * 512 + (64 * 16 + 64 * 2 + 2 * 64 + 16) * 4;
++
+ pub const latent_mma_smem = [2]u32{ 3 * (128 * 40 + 32 * 136) * 2, 3 * (128 * 40 + 128 * 40) * 2 };
+ 
+ /// An element-wise kernel's launch: a block of 256 columns, `rows` x the blocks to cover `d`.
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 26b4fce9d..cc8239747 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -59,7 +59,7 @@ pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, ro
+     }
+     if (d != 256 or lw != 512) return error.LatentShape;
+     if (mmaRows(set, rows, .{ q, wk, out })) return headsMma(set.glue.latent_mma_kn, glue.latent_mma_smem[0], stream, q, heads * d, wk, out, heads * lw, rows, heads, lw, d);
+-    try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
++    try rowBlocks(set.glue.absorb_q_vec, stream, q, wk, out, rows, heads, lw / 32);
+ }
+ 
+ var absorb_mma_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
+@@ -108,7 +108,7 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
+ pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
+     if (dv != 256 or lw != 512) return error.LatentShape;
+     if (mmaRows(set, rows, .{ ol, wv, out })) return headsMma(set.glue.latent_mma_nk, glue.latent_mma_smem[1], stream, ol, heads * lw, wv, out, heads * dv, rows, heads, dv, lw);
+-    try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
++    try rowBlocks(set.glue.expand_v_vec, stream, ol, wv, out, rows, heads, dv / 16);
+ }
+ 
+ /// A latent cache holds BF16 rows, or E4M3 rows followed by one FP32 scale per row.
+@@ -147,6 +147,11 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
+ }
+ 
+ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
++    if (scales != 0 and t.pt == 0 and lw == latent_width and heads == 64 and nch == 1) {
++        var a: cuda.Args = .{};
++        inline for (.{ qa, cache, scales, pos, @as(u64, 0), @as(u64, 0), out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, 0), scale, @as(c_int, 0), @as(u64, 0), @as(i64, 0) }) |v| a.add(v);
++        return cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
++    }
+     try chunks(set, stream, qa, cache, scales, t, pos, 0, 0, p, rows, heads, lw, nch, 0, scale, hb, false);
+     try merge(set, stream, p, out, dummy, rows, heads, lw, nch, false);
+ }
+@@ -161,6 +166,11 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+         const on: cuda.mla.On = .{ .pt = t.pt, .ps = t.ps, .tokens = tokens, .counts = counts, .w = w, .sparse = sparse };
+         return (try roped(set)).chunksOn(stream, qa, cache, pos, on, .{ .po = p.po, .pm = p.pm, .pl = p.pl }, rows, heads, nch, scale);
+     }
++    if (scales != 0 and heads == 64) {
++        var a: cuda.Args = .{};
++        inline for (.{ qa, cache, scales, pos, tokens, counts, p.po, p.pm, p.pl, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), @as(u64, 0), @as(i64, 0) }) |v| a.add(v);
++        return cuda_pdl.launch(set.glue.chunks_64_fp8_paged, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = @intCast(nch) }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
++    }
+     const f = switch (hb) {
+         heads_tile => if (scales == 0) set.glue.chunks_16 else set.glue.chunks_16_fp8,
+         heads_tile_wide => if (scales == 0) set.glue.chunks_32 else set.glue.chunks_32_fp8,
+-- 
+2.56.1
+

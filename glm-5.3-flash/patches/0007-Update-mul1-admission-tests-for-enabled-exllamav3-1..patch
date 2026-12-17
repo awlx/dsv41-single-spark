@@ -1,0 +1,48 @@
+From 09596b511a529ef524d643fc633e10124df85f82 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:25:17 +0100
+Subject: [PATCH 07/18] Update mul1 admission tests for enabled exllamav3 1.x
+ mul1
+
+---
+ zig/src/families/glm/cuda_admit.zig          | 7 +++----
+ zig/src/families/glm/cuda_mul1_load_test.zig | 3 +--
+ 2 files changed, 4 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_admit.zig b/zig/src/families/glm/cuda_admit.zig
+index 661e85a2f..2a70905ec 100644
+--- a/zig/src/families/glm/cuda_admit.zig
++++ b/zig/src/families/glm/cuda_admit.zig
+@@ -41,12 +41,11 @@ test "GLM EXL3: the CUDA checkpoints served on 2866350d5c are still admitted" {
+     for (kept ++ [_][]const u8{ spark_mul1, "{}" }) |text| try admit(gpa, text, true, &why);
+ }
+ 
+-test "GLM EXL3: an all-EXL3 mul1 checkpoint is refused by name, before any weight is read" {
++test "GLM EXL3: an all-EXL3 mul1 checkpoint is admitted for exllamav3 1.x and refused without version" {
+     const gpa = testing.allocator;
+     var why: core.modelopt.Why = .{};
+-    try testing.expectError(error.UnsupportedQuant, admit(gpa, spark_mul1, false, &why));
+-    try testing.expectEqualStrings(exl3.mul1_refusal, why.text());
+-    // a mul1 block under text_config is the same kind
++    try admit(gpa, spark_mul1, false, &why);
++    // a mul1 block without version under text_config is refused by name
+     try testing.expectError(error.UnsupportedQuant, admit(gpa, "{\"text_config\": {\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4, \"codebook\": \"mul1\"}}}", false, &why));
+     try testing.expectEqualStrings(exl3.mul1_refusal, why.text());
+ }
+diff --git a/zig/src/families/glm/cuda_mul1_load_test.zig b/zig/src/families/glm/cuda_mul1_load_test.zig
+index c3372a630..28a251795 100644
+--- a/zig/src/families/glm/cuda_mul1_load_test.zig
++++ b/zig/src/families/glm/cuda_mul1_load_test.zig
+@@ -77,8 +77,7 @@ test "GLM EXL3: non-expert mul1 uploads decode bit-exactly at all checkpoint pro
+     const c = try @import("config.zig").parse(testing.allocator, config_json);
+     try testing.expect(c.exl3 and c.exl3_mul1 and c.head_unit == 128);
+     var why: core.modelopt.Why = .{};
+-    try testing.expectError(error.UnsupportedQuant, @import("cuda_exl3.zig").admit(testing.allocator, config_json, &why));
+-    try testing.expectEqualStrings(@import("cuda_exl3.zig").mul1_refusal, why.text());
++    try @import("cuda_exl3.zig").admit(testing.allocator, config_json, &why);
+     for (fixture.value.projections) |s| {
+         var m: Mock = .init(testing.allocator);
+         defer m.deinit();
+-- 
+2.56.1
+

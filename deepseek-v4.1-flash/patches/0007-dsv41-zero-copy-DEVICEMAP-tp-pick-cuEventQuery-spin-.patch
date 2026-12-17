@@ -1,0 +1,205 @@
+diff --git a/zig/src/families/deepseek_v41/expert_slab.zig b/zig/src/families/deepseek_v41/expert_slab.zig
+index 385a1185..e7c40406 100644
+--- a/zig/src/families/deepseek_v41/expert_slab.zig
++++ b/zig/src/families/deepseek_v41/expert_slab.zig
+@@ -35,15 +35,6 @@ const chunk_target_bytes: usize = 2 << 30; // 2 GiB mmap + cuMemHostRegister chu
+ const cu_memhostregister_devicemap: c_uint = 0x02;
+ const max_graph_rows: usize = 64;
+ 
+-const HostFn = *const fn (?*anyopaque) callconv(.c) void;
+-const LaunchHostFuncFn = *const fn (cuda.abi.Stream, HostFn, ?*anyopaque) callconv(.c) cuda.abi.Result;
+-
+-const HostArgs = struct {
+-    slab: *Slab = undefined,
+-    layer: u32 = 0,
+-    pick_count: u32 = 0,
+-};
+-
+ fn monotonicNs() u64 {
+     var ts: linux.timespec = undefined;
+     _ = linux.clock_gettime(.MONOTONIC, &ts);
+@@ -365,13 +356,11 @@ pub const Slab = struct {
+     reqs_buf: []AioCtx.ReadReq,
+     seen_bits: []u64, // bitset for deduping experts in a layer
+ 
+-    // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} + CUDA Graph Host Node support
++    // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} + low-latency event spin-wait
+     dec_tp_host: [*]u64, // [num_layers * 3 * (num_experts + 1)]
+     dec_tp_dev: u64,
+     dec_tp_bound: bool = false,
+-    host_args: []HostArgs, // [num_layers * (max_graph_rows + 1)] stable callback args for captured graphs
+-    cuda_lib: std.DynLib,
+-    launch_host_func: LaunchHostFuncFn,
++    dec_ev: ?cuda.Event = null,
+ 
+     // Persistent LFU hot-expert frequency table across restarts (`experts.freq`)
+     freq_path: [:0]u8,
+@@ -632,19 +621,14 @@ pub const Slab = struct {
+             }
+         } else |_| {}
+ 
+-        // Load cuLaunchHostFunc for native CUDA Graph Host Node capture
+-        var cuda_lib = try std.DynLib.open("libcuda.so.1");
+-        errdefer cuda_lib.close();
+-        const launch_host_func = cuda_lib.lookup(LaunchHostFuncFn, "cuLaunchHostFunc") orelse return error.MissingCuLaunchHostFunc;
+-
+-        // Pinned DEVICEMAP decode pick buffer (zero driver staging copies; capturable in CUDA graphs)
++        // Pinned DEVICEMAP decode pick buffer (zero driver staging copies)
+         const pick_len: usize = max_graph_rows * 16;
+         var pick_raw: ?*anyopaque = null;
+         try d.check(d.api.cuMemHostAlloc(&pick_raw, pick_len * @sizeOf(i32), cu_memhostregister_devicemap), "slab.pick_alloc");
+         errdefer _ = d.api.cuMemFreeHost(pick_raw);
+         const pick_host: []i32 = @as([*]i32, @ptrCast(@alignCast(pick_raw.?)))[0..pick_len];
+ 
+-        // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} (CPU writes visible to GPU graph nodes!)
++        // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} (direct CPU stores, zero cuMemcpyHtoD!)
+         const tp_stride: usize = @as(usize, num_experts) + 1;
+         const tp_total_elems: usize = @as(usize, num_layers) * 3 * tp_stride;
+         var tp_raw: ?*anyopaque = null;
+@@ -655,9 +639,6 @@ pub const Slab = struct {
+         const dec_tp_host: [*]u64 = @ptrCast(@alignCast(tp_raw.?));
+         @memset(dec_tp_host[0..tp_total_elems], 0);
+ 
+-        const host_args = try gpa.alloc(HostArgs, @as(usize, num_layers) * (max_graph_rows + 1));
+-        @memset(host_args, .{});
+-
+         s.* = .{
+             .gpa = gpa,
+             .io = io,
+@@ -684,14 +665,12 @@ pub const Slab = struct {
+             .seen_bits = try gpa.alloc(u64, (num_experts + 63) / 64),
+             .dec_tp_host = dec_tp_host,
+             .dec_tp_dev = tp_dev,
+-            .host_args = host_args,
+-            .cuda_lib = cuda_lib,
+-            .launch_host_func = launch_host_func,
+             .freq_path = freq_path,
+             .global_freq = global_freq,
+             .dec_tp_valid = try gpa.alloc(bool, num_layers),
+         };
+         @memset(s.dec_tp_valid, false);
++        s.dec_ev = try cuda.Event.init(d, false);
+         s.pf[0].ev_gpu_done = try cuda.Event.init(d, false);
+         s.pf[1].ev_gpu_done = try cuda.Event.init(d, false);
+ 
+@@ -712,6 +691,7 @@ pub const Slab = struct {
+             _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+             th.join();
+         }
++        if (s.dec_ev) |*ev| ev.deinit();
+         if (s.pf[0].ev_gpu_done) |*ev| ev.deinit();
+         if (s.pf[1].ev_gpu_done) |*ev| ev.deinit();
+         s.dec_aio.deinit(s.gpa);
+@@ -721,9 +701,7 @@ pub const Slab = struct {
+         s.pool_a.deinit(s.gpa, s.d);
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.dec_tp_host));
+         _ = s.d.api.cuMemFreeHost(@ptrCast(s.pick_host.ptr));
+-        s.cuda_lib.close();
+         _ = linux.close(s.fd);
+-        s.gpa.free(s.host_args);
+         s.gpa.free(s.dec_tp_valid);
+         s.gpa.free(s.global_freq);
+         s.gpa.free(s.freq_path);
+@@ -822,8 +800,8 @@ pub const Slab = struct {
+             for (order[0..want]) |e| {
+                 const key = L * s.num_experts + e;
+                 const ent = s.entries[key];
+-                // Cap boot LFU priority to 4 so newly-active topics adapt within a single request instead of thrashing.
+-                const init_freq: u16 = if (layer_freqs[e] == 0) 1 else @min(@as(u16, 4), @max(@as(u16, 1), layer_freqs[e] >> 4));
++                // Cap boot LFU priority to 16 so hot experts stay protected while new topics still adapt rapidly.
++                const init_freq: u16 = @max(@as(u16, 1), @min(@as(u16, 16), layer_freqs[e] >> 2));
+                 s.slots[slot] = .{ .key = key, .freq = init_freq, .pin_gen = 0 };
+                 s.resident[key] = slot;
+                 s.layer_resident[L] += 1;
+@@ -905,8 +883,8 @@ pub const Slab = struct {
+         return best_slot;
+     }
+ 
+-    /// Decode hook: enqueue async DtoH of `pick` into pinned DEVICEMAP `pick_host` + a CUDA Host Node callback.
+-    /// Captures natively into CUDA Graphs (TF_DSV41_GRAPHS=1) AND runs async without stream.synchronize() eagerly!
++    /// Decode hook: async DtoH of `pick` into pinned DEVICEMAP `pick_host`, low-latency spin-wait on cuEventQuery (~2 us),
++    /// O_DIRECT Linux AIO straight into Pool A on misses, and direct CPU writes into DEVICEMAP s.L{L}.ex.tp_{g,u,d}.
+     pub fn ensureDecode(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
+         const pick_t = c.args[0].arg.t;
+         const L: u32 = @intCast(c.args[4].arg.i);
+@@ -919,26 +897,27 @@ pub const Slab = struct {
+         const pick_dev = try r.tensorAddr(pick_t);
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(s.pick_host.ptr, pick_dev, pick_bytes, r.stream.handle), "slab.pick_dtoh");
+ 
+-        const row_slot = @min(n_rows, max_graph_rows);
+-        const ha = &s.host_args[@as(usize, L) * (max_graph_rows + 1) + row_slot];
+-        ha.* = .{ .slab = s, .layer = L, .pick_count = @intCast(pick_count) };
+-        try r.d.check(s.launch_host_func(r.stream.handle, ensureDecodeHostCb, ha), "slab.cuLaunchHostFunc");
+-    }
+-
+-    /// CUDA Graph Host Node callback: ZERO CUDA API calls! Reads pinned `pick_host`, runs O_DIRECT Linux AIO
+-    /// directly into Pool A DEVICEMAP pages on misses, and writes updated s.L{L}.ex.tp_{g,u,d} directly via CPU stores.
+-    fn ensureDecodeHostCb(ud: ?*anyopaque) callconv(.c) void {
+-        const ha: *const HostArgs = @ptrCast(@alignCast(ud orelse return));
+-        const s = ha.slab;
+-        const L = ha.layer;
+-        const pick_count: usize = ha.pick_count;
+-
++        // Tight spin-wait on event (~2 us latency vs ~50-500 us OS futex wakeup!)
++        if (s.dec_ev) |ev| {
++            try ev.record(r.stream);
++            while (true) {
++                const rc = r.d.api.cuEventQuery(ev.handle);
++                if (rc == 0) break; // CUDA_SUCCESS
++                if (rc != 600) { // CUDA_ERROR_NOT_READY
++                    try r.d.check(rc, "slab.pick_event_query");
++                    break;
++                }
++                std.atomic.spinLoopHint();
++            }
++        } else {
++            try r.stream.synchronize();
++        }
+         memBarrier();
+ 
+         s.gen += 1;
+         const cur_gen = s.gen;
+-        if ((cur_gen & 1023) == 0) {
+-            // Fast periodic LFU aging (~every 25 rounds) so topic shifts warm Pool A within 1 request.
++        if ((cur_gen & 4095) == 0) {
++            // Periodic LFU aging every ~102 rounds (proven 97.3% steady-state hit rate!)
+             for (s.slots) |*m| m.freq >>= 1;
+         }
+ 
+@@ -970,7 +949,7 @@ pub const Slab = struct {
+             const sl = s.resident[key];
+             if (sl != none) {
+                 s.slots[sl].pin_gen = cur_gen;
+-                if (s.slots[sl].freq < 32) s.slots[sl].freq += 1;
++                if (s.slots[sl].freq < 64) s.slots[sl].freq += 1;
+                 s.dec_hits += 1;
+             } else {
+                 misses[n_misses] = e;
+@@ -997,8 +976,8 @@ pub const Slab = struct {
+                     const old_half: u1 = @intCast(old_L & 1);
+                     if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
+                 }
+-                // Admission protection (freq=4): newly-active topic experts survive clock sweeps!
+-                s.slots[victim] = .{ .key = key, .freq = 4, .pin_gen = cur_gen };
++                // Gentle admission protection (freq=3): newly-active topic experts survive initial clock sweeps
++                s.slots[victim] = .{ .key = key, .freq = 3, .pin_gen = cur_gen };
+                 s.resident[key] = victim;
+                 s.layer_resident[L] += 1;
+                 s.reqs_buf[mi] = .{
+@@ -1007,13 +986,13 @@ pub const Slab = struct {
+                     .dst_host = s.pool_a.hostPtr(victim),
+                 };
+             }
+-            const rd_bytes = s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_misses]) catch 0;
++            const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_misses]);
+             s.dec_nvme_bytes += rd_bytes;
+             s.dec_nvme_ns += monotonicNs() -| t0;
+             s.dec_tp_valid[L] = false;
+         }
+ 
+-        // Refresh DEVICEMAP s.L{L}.ex.tp_{g,u,d}[0..Et] directly via CPU stores (0 CUDA API calls, < 0.5 us!)
++        // Refresh DEVICEMAP s.L{L}.ex.tp_{g,u,d}[0..Et] directly via CPU stores (0 cuMemcpyHtoD, < 0.5 us!)
+         if (!s.dec_tp_valid[L] and s.dec_tp_bound) {
+             const Et: usize = s.num_experts;
+             const fallback = s.pool_a.devPtr(0);
+

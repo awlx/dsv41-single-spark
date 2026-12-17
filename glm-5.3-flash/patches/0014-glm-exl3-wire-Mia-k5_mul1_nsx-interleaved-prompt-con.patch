@@ -1,0 +1,83 @@
+From f363c562e942855ab534ebc06a41e8bc42995cce Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:14:20 +0100
+Subject: [PATCH 14/18] glm exl3: wire Mia k5_mul1_nsx interleaved prompt +
+ contig_xd + skip_shared
+
+---
+ zig/src/cuda/exl3_prompt.zig | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index aad590327..37ad867f1 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -94,6 +94,9 @@ pub const Kernels = struct {
+     down_m: [3]Function,
+     gateup_mul1_m: [5]Function, // mul1 widths at 2, 2.5, 3, 3.5 and 4 bits
+     down_mul1_m: [5]Function,
++    gateup_k5_mul1_nsx: Function,
++    invert_members: Function,
++    rot_in_interleaved: Function,
+     down_k4_m1_mul1: Function,
+     down_k5_m1_mul1: Function,
+     pub fn resolve(mod: Module) !Kernels {
+@@ -121,6 +124,9 @@ pub const Kernels = struct {
+                 try mod.function("tf_exl3_prompt_down_mul1_m6"), try mod.function("tf_exl3_prompt_down_mul1_m7"),
+                 try mod.function("tf_exl3_prompt_down_mul1_m8"),
+             },
++            .gateup_k5_mul1_nsx = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx"),
++            .invert_members = try mod.function("tf_exl3_prompt_invert_members"),
++            .rot_in_interleaved = try mod.function("tf_exl3_prompt_rot_in_interleaved"),
+             .down_k4_m1_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_mul1"),
+             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
+         };
+@@ -130,21 +136,31 @@ pub const Kernels = struct {
+         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
+         _ = try bytes(l, rows, sc.slots);
+         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
+-        const count = l.experts + @intFromBool(skip != null);
++        const skip_shared = skip != null and skip.? == l.experts;
++        const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
+         const skip_id: i32 = if (skip) |id| i(id) else -1;
+         const pairs = rows * sc.slots;
++        const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
+         const w = widths(l);
+-        try router.route(s, picks, pairs, count, tile, p);
+-        if (l.shared_input) {
++        try router.route(s, picks, pairs, route_count, tile, p);
++        const items = grouped.maxItems(routed_pairs, route_count, tile);
++        const use_nsx = l.codebook == .mul1 and w.gu == 5 and (w.d == 4 or w.d == 5) and !l.shared_input and skip_shared and
++            sc.slots >= 2 and sc.slots - 1 <= 8 and (l.dims & 127) == 0 and (l.width & 63) == 0 and l.act_mode == 0;
++        if (use_nsx) {
++            try go(k.invert_members, s, .{ items, 1, 1 }, 64, .{ p.items, p.counts, p.members, p.rank });
++            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
++        } else if (l.shared_input) {
+             try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
+         } else {
+             var args: launch.Args = .{};
+             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
+             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
+         }
+-        const items = grouped.maxItems(pairs, count, tile);
++        const contig_xd: i32 = if (use_nsx) 1 else 0;
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
+-        if (l.codebook == .mul1) {
++        if (use_nsx) {
++            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
++        } else if (l.codebook == .mul1) {
+             const gu_mask = if (builtMul1(w.gu)) @as(u32, 1) << @as(u5, @intCast(w.gu)) else l.mixed_gu;
+             for (k.gateup_mul1_m, mul1_widths) |f, k2| {
+                 const smem: u32 = if (k2 == 4 or k2 == 5) 49152 else 0;
+@@ -160,7 +176,7 @@ pub const Kernels = struct {
+         if (l.codebook == .mul1) {
+             if ((w.d == 4 or w.d == 5) and (l.width & 63) == 0) {
+                 const f = if (w.d == 5) k.down_k5_m1_mul1 else k.down_k4_m1_mul1;
+-                try go(f, s, .{ l.dims / 128, items, 1 }, 256, dn ++ .{@as(i32, 0)});
++                try go(f, s, .{ l.dims / 128, items, 1 }, 256, dn ++ .{contig_xd});
+             } else {
+                 const dn_mask = if (builtMul1(w.d)) @as(u32, 1) << @as(u5, @intCast(w.d)) else l.mixed_d;
+                 for (k.down_mul1_m, mul1_widths) |f, k2| {
+-- 
+2.56.1
+

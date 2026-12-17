@@ -1,0 +1,197 @@
+From eb661c3df5f632b97b8b0d69fce26768560edb24 Mon Sep 17 00:00:00 2001
+From: Annika Wickert <awlx@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:28:08 +0100
+Subject: [PATCH 15/18] glm exl3: atomic Q16 routed prompt down-projection
+ (skips 9-slot ey DRAM traffic)
+
+---
+ zig/kernels/cuda/glm_glue_rows.cuh | 19 +++++++++++
+ zig/src/cuda/exl3_prompt.zig       | 52 ++++++++++++++++++++++++++++++
+ zig/src/families/glm/cuda_exl3.zig | 15 +++++++++
+ zig/src/families/glm/cuda_moe.zig  | 14 ++++++--
+ 4 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_rows.cuh b/zig/kernels/cuda/glm_glue_rows.cuh
+index cd434475f..cb5120af3 100644
+--- a/zig/kernels/cuda/glm_glue_rows.cuh
++++ b/zig/kernels/cuda/glm_glue_rows.cuh
+@@ -150,6 +150,7 @@ extern "C" __global__ void tf_glm_combine(
+ }
+ 
+ // tf_glm_combine with the last slot apart (#3570): y [rows][slots - 1][d], tail [rows][d], fp32; its fmas in order.
++// When slots == 0, y is Q16 int32 [rows][d] from atomic routed down-projection, summed with tail [rows][d] fp32.
+ extern "C" __global__ void tf_glm_combine_tail(
+         const float* y, const float* tail, const float* wts, float* out, int64_t d, int slots) {
+   glm_pdl::enter();
+@@ -157,6 +158,24 @@ extern "C" __global__ void tf_glm_combine_tail(
+   if (c >= d) return;
+   const int64_t r = blockIdx.x;
+   float a[8] = {};
++  if (slots == 0) {
++    glm_glue::ld8(tail + r * d + c, a);
++    const int4 q0 = *reinterpret_cast<const int4*>(reinterpret_cast<const int*>(y) + r * d + c);
++    const int4 q1 = *reinterpret_cast<const int4*>(reinterpret_cast<const int*>(y) + r * d + c + 4);
++    constexpr float INV_SCALE = 1.0f / 65536.0f;
++    a[0] += static_cast<float>(q0.x) * INV_SCALE;
++    a[1] += static_cast<float>(q0.y) * INV_SCALE;
++    a[2] += static_cast<float>(q0.z) * INV_SCALE;
++    a[3] += static_cast<float>(q0.w) * INV_SCALE;
++    a[4] += static_cast<float>(q1.x) * INV_SCALE;
++    a[5] += static_cast<float>(q1.y) * INV_SCALE;
++    a[6] += static_cast<float>(q1.z) * INV_SCALE;
++    a[7] += static_cast<float>(q1.w) * INV_SCALE;
++    float* o = out + r * d + c;
++    *reinterpret_cast<float4*>(o) = make_float4(a[0], a[1], a[2], a[3]);
++    *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
++    return;
++  }
+   for (int k = 0; k < slots; ++k) {
+     float v[8];
+     if (k + 1 < slots)
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index 37ad867f1..b34971138 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -99,6 +99,8 @@ pub const Kernels = struct {
+     rot_in_interleaved: Function,
+     down_k4_m1_mul1: Function,
+     down_k5_m1_mul1: Function,
++    down_k4_m1_atomic_mul1: Function,
++    down_k5_m1_atomic_mul1: Function,
+     pub fn resolve(mod: Module) !Kernels {
+         const gu_m4 = try mod.function("tf_exl3_prompt_gu_m4");
+         try gu_m4.allowDynamicShared(49152);
+@@ -129,8 +131,58 @@ pub const Kernels = struct {
+             .rot_in_interleaved = try mod.function("tf_exl3_prompt_rot_in_interleaved"),
+             .down_k4_m1_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_mul1"),
+             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
++            .down_k4_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_atomic_mul1"),
++            .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
+         };
+     }
++
++    pub fn canAtomicSy(l: ex.Layer) bool {
++        if (!eligible(l)) return false;
++        const w = widths(l);
++        return l.codebook == .mul1 and (w.d == 4 or w.d == 5) and (l.width & 63) == 0 and (l.dims / 128) % 4 == 0;
++    }
++
++    pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize, zero_sy: bool) !void {
++        if (!canAtomicSy(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
++        _ = try bytes(l, rows, sc.slots);
++        if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
++        const skip_shared = skip != null and skip.? == l.experts;
++        const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
++        const skip_id: i32 = if (skip) |id| i(id) else -1;
++        const pairs = rows * sc.slots;
++        const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
++        const w = widths(l);
++        try router.route(s, picks, pairs, route_count, tile, p);
++        const items = grouped.maxItems(routed_pairs, route_count, tile);
++        const use_nsx = l.codebook == .mul1 and w.gu == 5 and (w.d == 4 or w.d == 5) and !l.shared_input and skip_shared and
++            sc.slots >= 2 and sc.slots - 1 <= 8 and (l.dims & 127) == 0 and (l.width & 63) == 0 and l.act_mode == 0;
++        if (use_nsx) {
++            try go(k.invert_members, s, .{ items, 1, 1 }, 64, .{ p.items, p.counts, p.members, p.rank });
++            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
++        } else if (l.shared_input) {
++            try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
++        } else {
++            var args: launch.Args = .{};
++            inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
++            try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
++        }
++        const contig_xd: i32 = if (use_nsx) 1 else 0;
++        const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
++        if (use_nsx) {
++            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
++        } else {
++            const gu_mask = if (builtMul1(w.gu)) @as(u32, 1) << @as(u5, @intCast(w.gu)) else l.mixed_gu;
++            for (k.gateup_mul1_m, mul1_widths) |f, k2| {
++                const smem: u32 = if (k2 == 4 or k2 == 5) 49152 else 0;
++                if (gu_mask & @as(u32, 1) << k2 != 0) try goSmem(f, s, .{ l.width / 128, items, 1 }, 256, smem, gu ++ .{l.gate_k2});
++            }
++        }
++        const groups: usize = if (rows > 1024) 2 else 1;
++        const cb_per_g: usize = (l.dims / 128) / groups;
++        if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
++        const dn_atomic_fn = if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1;
++        try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
++    }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+     pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
+         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 2a40b8e46..4fe4d4c23 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -326,6 +326,21 @@ fn copyRows(stream: cuda.Stream, dst: u64, dpitch: usize, src: u64, spitch: usiz
+     const m: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = spitch, .dst = dst, .dst_pitch = dpitch, .width = width, .height = height };
+     try stream.d.check(stream.d.api.cuMemcpy2DAsync_v2(&m, stream.handle), what);
+ }
++pub fn canAtomicSy(w: Experts, count: usize, dims: usize, width: usize, limit: f32) bool {
++    return dims % 256 == 0 and width % 128 == 0 and common.prompt.Kernels.canAtomicSy(layer(w, count, dims, width, limit));
++}
++
++pub fn runAtomicSy(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, wts: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, sy: u64, zero_sy: bool) !void {
++    if (slots != top_k + 1) return error.UnsupportedTopK;
++    const l = layer(w, count, dims, width, limit);
++    const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
++    var at: usize = 0;
++    while (at < rows) : (at += prompt_rows) {
++        const n: usize = @min(prompt_rows, rows - at);
++        try k.prompt.runAtomicSy(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, wts + at * slots * 4, n, scratch, plan_buf, sy + at * dims * 4, count, zero_sy);
++    }
++}
++
+ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
+     _ = xd;
+     if (slots != top_k + 1) return error.UnsupportedTopK;
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index 2ee041260..0870fa9fb 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -75,6 +75,11 @@ pub fn prepare(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_
+     try glue.select(k.set, stream, s.mlog, l.bias, pick, s.wts, rows, l.top_k, l.count, l.scale, l.norm, flat_picks);
+ }
+ 
++fn atomicPrompt(l: Layer, rows: usize, prompt: bool) bool {
++    const w = l.exl3 orelse return false;
++    return prompt and rows >= 128 and exl3.canAtomicSy(w, l.count, l.routed.dims, l.routed.width, l.routed.limit);
++}
++
+ /// The block up to its fill: the router, the top-k pick, the plan and the routed experts into the slot rows.
+ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
+     const d = l.routed.dims;
+@@ -87,6 +92,7 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     if (k.prof) |p| p.mark(stream, .router);
+     defer if (k.prof) |p| p.mark(stream, .routed);
+     if (flat) return exl3.runDirect(k.exl3, stream, l.exl3.?, s.x3, x, x_stride, rows, l.count, d, l.routed.width, l.routed.limit);
++    if (atomicPrompt(l, rows, prompt)) return exl3.runAtomicSy(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, s.pick, s.wts, slots, rows, l.count, d, l.routed.width, l.routed.limit, s.ey, true);
+     if (l.exl3) |w| return exl3.run(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact);
+     if (l.tfq5) |tl| {
+         const tk = k.tfq5 orelse return error.FormatNotLoaded;
+@@ -121,8 +127,8 @@ pub fn shared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_s
+     const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null;
+     const eb: usize = if (bf16_slots) 2 else 4;
+     try project(k, stream, l, s, x, x_stride, lo, hi);
+-    if (direct(k, l, hi, prompt)) {
+-        if (lo != 0) return error.BadWindow;
++    if (direct(k, l, hi, prompt) or atomicPrompt(l, hi, prompt)) {
++        if (lo != 0 and direct(k, l, hi, prompt)) return error.BadWindow;
+         return;
+     }
+     var a: cuda.Args = .{};
+@@ -143,6 +149,10 @@ pub fn project(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_
+ 
+ /// The already-filled slot rows, summed in slot order into out fp32 (any range, same bits).
+ pub fn combine(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
++    if (atomicPrompt(l, hi, prompt)) {
++        const d = l.routed.dims;
++        return glue.combineTail(k.set, stream, s.ey + lo * d * 4, s.sy + lo * d * 4, s.wts + lo * (l.top_k + 1) * 4, out, hi - lo, d, 0);
++    }
+     const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null;
+     const eb: usize = if (bf16_slots) 2 else 4;
+     try glue.combine(k.set, stream, s.ey + lo * (l.top_k + 1) * l.routed.dims * eb, !bf16_slots, s.wts + lo * (l.top_k + 1) * 4, out, hi - lo, l.routed.dims, l.top_k + 1);
+-- 
+2.56.1
+
