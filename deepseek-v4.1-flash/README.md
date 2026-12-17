@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash-1214 (EXL3 2.9 bpw) on one DGX Spark with TensorFold
 
 This guide sets up **DeepSeek-V4.1-Flash-1214** (763B MoE) on **one** NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified
-memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold) with 22 modular patches (`0001`–`0022`).
+memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold) with 26 modular patches (`0001`–`0026`).
 Backbone routed experts are served through a zero-copy unified-memory LFU/LRU NVMe slab cache (`O_DIRECT` Linux AIO)
 with GPU+NVMe hit/miss overlap, while the external 189 GiB Engram tables stream from NVMe via `io_uring`.
 
@@ -19,13 +19,13 @@ Read this first:
 |---|---|
 | Target model | `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (EXL3 `mul1`, 2.92 bpw avg, 199 GiB, 41 shards, 0.00985 KL) |
 | External Engram | `model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors` from `deepseek-ai/DeepSeek-V4.1-Flash-1214` (packed to 189 GiB on NVMe) |
-| Engine | `ashhart/TensorFold` @ `daf2383523218288dd4b77584db144568b1f9b25` + 22 patches (`0001`–`0022`) |
+| Engine | `ashhart/TensorFold` @ `daf2383523218288dd4b77584db144568b1f9b25` + 26 patches (`0001`–`0026`) |
 | API | OpenAI + Anthropic compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/models`, `/metrics` |
-| Streams & KV | 4 concurrent slots × 262,144 context (1M shared compressed KV pool = 1.75 GiB, 100% offloaded to 2,044 MiB display carveout when `spark-attic` is running) + 1 GiB RAM LCP prefix cache |
-| Expert slab cache | 88 GiB budget with display carveout (86 GiB without): 82.0 GiB Pool A (6,637 / 15,360 routed experts, 43.2% resident, persisted LFU `experts.freq`, ~95–96% steady-state decode hit rate) + 6.0 GiB double-buffered Pool B for Layer-Major `M=8` prefill |
-| Decode (1 request, 512 tok, T=0, thinking off) | **27.4 tok/s** code mean (peak **47.2 tok/s**), **17.3 tok/s** prose mean (peak **19.4 tok/s**) |
-| Cold prefill (Layer-Major `M=8`) | 2K: **126** · 8K: **467** · 16K: **840** · 32K: **1,159** · 64K: **1,284 tok/s** (51.2 s TTFT) |
-| Concurrent (512-tok essays, end-to-end) | 1 slot: **16.4** · 2 slots: **23.9** (12.0/req) · 4 slots: **35.4 tok/s** (9.0/req) |
+| Streams & KV | 4 concurrent slots × 262,144 context (1M shared compressed KV pool = 1.75 GiB + 253 MiB extra buffers = 2,043/2,044 MiB in display carveout when `spark-attic` is running) + VMM paged RoPE + 1 GiB RAM LCP prefix cache |
+| Expert slab cache | 89.0 GiB budget with display carveout (86 GiB without): 83.1 GiB Pool A (6,722 / 15,360 routed experts, 43.8% resident, persisted LFU `experts.freq`, ~96–97% steady-state decode hit rate, 1.10 ms/layer) + 5.9 GiB double-buffered Pool B for Layer-Major `M=8` prefill |
+| Decode (1 request, 512 tok, T=0, thinking off) | **27.5 tok/s** code mean (peak **47.9 tok/s**), **17.8 tok/s** prose mean (peak **20.4 tok/s**) |
+| Cold prefill (Layer-Major `M=8`) | 2K: **120** · 8K: **457** · 16K: **828** · 32K: **1,177** · 64K: **1,244–1,284 tok/s** (51–53 s TTFT) |
+| Concurrent (512-tok essays, end-to-end) | 1 slot: **16.8** · 2 slots: **24.1** (12.1/req) · 4 slots: **35.5 tok/s** (9.0/req) |
 | Quality (BenchLoop v0.2.3, 81 tasks, thinking on) | **Quality 85.7** (`instructfollow` 94.5, `coding` 93.8, `toolcall` 90.0, `reasonmath` 77.0, `dataextract` 73.3) in 40.1 min (96.0% LFU hit, 1.55 ms/layer) |
 | Multimodal & tools | Native vision tower (up to 8 images/req, `bias_vl`), parallel tool calling, grounding markers (`0073`), xgrammar structured output, thinking |
 
@@ -49,6 +49,8 @@ Read this first:
 | `0015`–`0017` | Split hit/miss MoE GPU+NVMe overlap + early parallel L1/L14 Engram prefetch, warm-preload LFU aging/grace tuning, `SharedFeedbackLost` fix, `pfdense` K10 wave fill, short-ctx indexer skip, 4-warp `rot_in` |
 | `0018`–`0019` | GPU EMC, native CUDA `draft_chain`, exact Tier-1/2 BF16 nucleus sampling, Markov rescue, `TCP_NODELAY`/SSE, CED mHC await, bounded program caches, Anthropic budget, cut-tool-call withholding |
 | `0020`–`0022` | Shared-first uids, cache-aware cold-expert tail pruning with weight renorm & free-ride rescue, optional STBLarge L->L+1 look-ahead & `accept_heat` toggles |
+| `0023` | Bank-conflict-free SMEM XOR reduction + `float2`/`float4` vectorization in `x3ld_epi.cu` & `dense3.cu`, plus opt-in `TF_DSV41_NON_BOS_GUARD` (masks 22 `1214` BOS-spine experts for `pos > 0`; `pos == 0` untouched) |
+| `0024`–`0026` | Single-Spark RAM pack (carveout extra +253 MiB, `expert_rows=64`, temp arenas + `malloc_trim`, 64 MiB `L.ix.stream` + alias, lazy Markov host mirror, VMM paged RoPE with Layer-Major range mapping) + `sm_121` FP8 E4M3 routed MoE prefill (`0101`), `K2=5/6` fixed-width `x3gm3`, `L2::128B`, `e4m3x2` `pfdense`, `NW=4` narrow router, `x3ld_epi` trims, L20 identity candidates |
 | `generate-assets-tp1.sh` | Self-contained TP=1 generator for `engram-token-map.bin`, `rope.bin`, `sigs.json`, `needs.json`, and all 150 `sm_121` Triton AOT cubins (`aot/`) |
 | `pfdense-table.json` | Tuned `sm_121` `pfdense` dispatch table |
 | `serve-dsv41.sh` | Portable start script with measured TP=1 settings |
@@ -56,7 +58,7 @@ Read this first:
 
 ## 4. Build
 
-Apply all 22 patches in order to `ashhart/TensorFold` commit **`daf2383523218288dd4b77584db144568b1f9b25`**:
+Apply all 26 patches in order to `ashhart/TensorFold` commit **`daf2383523218288dd4b77584db144568b1f9b25`**:
 
 ```bash
 export ROOT="$HOME/tf-dsv41"
@@ -166,26 +168,26 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: applicatio
 
 ## 7. Measured results (one DGX Spark, GB10, 128 GB)
 
-Measured with `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (199 GiB + 189 GiB Engram), 88 GiB slab budget
-(1.75 GiB KV pool offloaded to 2,044 MiB display carveout via `spark-attic`), `TF_DSV41_SLAB_PRUNE_MAX=0.12`,
-`TF_DSV41_SLAB_PRUNE_COV=0.80`, `TF_DSV41_EXPERT_TOPP=0.85`, DSpark drafts on:
+Measured with `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (199 GiB + 189 GiB Engram), 89.0 GiB slab budget
+(1.75 GiB KV pool + 253 MiB extra buffers = 2,043/2,044 MiB in display carveout via `spark-attic`), `TF_DSV41_NON_BOS_GUARD=1`,
+`TF_DSV41_SLAB_PRUNE_MAX=0.12`, `TF_DSV41_SLAB_PRUNE_COV=0.80`, `TF_DSV41_EXPERT_TOPP=0.85`, DSpark drafts on:
 
 ### Decode (one request, 512 tokens, `temperature=0`, mean of 3 runs, thinking off)
 
 | Workload | Mean tok/s | Peak warm tok/s |
 |---|---:|---:|
-| Code | **27.4 tok/s** | **47.2 tok/s** |
-| Prose | **17.3 tok/s** | **19.4 tok/s** |
+| Code | **27.5 tok/s** | **47.9 tok/s** |
+| Prose | **17.8 tok/s** | **20.4 tok/s** |
 
 ### Cold prefill (unique text, no cache hit, Layer-Major `M=8`)
 
 | Prompt length | First token (TTFT) | Prefill tok/s |
 |---|---:|---:|
-| 2K (`2,077` tok) | 16.5 s | 126 tok/s |
-| 8K (`8,244` tok) | 17.6 s | 467 tok/s |
-| 16K (`16,516` tok) | 19.7 s | 840 tok/s |
-| 32K (`33,032` tok) | 28.5 s | 1,159 tok/s |
-| 64K (`65,699` tok) | **51.2 s** | **1,284 tok/s** |
+| 2K (`2,052` tok) | 17.1 s | 120 tok/s |
+| 8K (`8,228` tok) | 18.0 s | 457 tok/s |
+| 16K (`16,591` tok) | 20.0 s | 828 tok/s |
+| 32K (`32,838` tok) | 27.9 s | 1,177 tok/s |
+| 64K (`65,743` tok) | **52.8 s** | **1,244 tok/s** |
 
 Warm follow-up turns resume 98%+ of the prompt from the RAM LCP prefix cache in ~2 s.
 
@@ -193,9 +195,9 @@ Warm follow-up turns resume 98%+ of the prompt from the RAM LCP prefix cache in 
 
 | Streams | Total tok/s | Per request |
 |---|---:|---:|
-| 1 | 16.4 tok/s | 16.4 tok/s |
-| 2 | 23.9 tok/s | 12.0 tok/s |
-| 4 | **35.4 tok/s** | 9.0 tok/s |
+| 1 | 16.8 tok/s | 16.8 tok/s |
+| 2 | 24.1 tok/s | 12.1 tok/s |
+| 4 | **35.5 tok/s** | 9.0 tok/s |
 
 ### Quality (BenchLoop v0.2.3, 81 tasks, thinking on)
 
@@ -207,7 +209,10 @@ Warm follow-up turns resume 98%+ of the prompt from the RAM LCP prefix cache in 
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `TF_DSV41_EXPERT_CACHE_GIB` | `86` (`88` with display carveout) | Unified-memory budget for Pool A (LFU hot experts) + Pool B (double-buffered prefill ring) |
+| `TF_DSV41_EXPERT_CACHE_GIB` | `86` (`89.0` with display carveout) | Unified-memory budget for Pool A (LFU hot experts) + Pool B (double-buffered prefill ring) |
+| `TF_DSV41_NON_BOS_GUARD` | `1` | Masks 22 `1214` BOS-spine experts across 19 layers for `pos > 0` (`pos == 0` bitwise untouched) |
+| `TF_DSV41_PAGED_ROPE`, `TF_DSV41_STREAM_BUDGET_MIB` | `1`, `64` | VMM-backed sparse FP32 RoPE + 64 MiB `L.ix.stream` (aliased with `L.ix.scores`) |
+| `TF_DSV41_GM_FP8`, `TF_DSV41_GM_V3_FIXED` | `1`, `1` | `sm_121` FP8 E4M3 Tensor Core routed MoE prefill + direct `K2=5/6` `x3gm3` |
 | `TF_DSV41_SLAB_PRUNE_MAX`, `TF_DSV41_SLAB_PRUNE_COV` | `0.12`, `0.80` | Cache-aware cold-expert tail pruning with weight renormalization and free-ride rescue |
 | `TF_DSV41_SLAB_LOOKAHEAD`, `TF_DSV41_ACCEPT_HEAT` | `0`, `0` | Optional L->L+1 look-ahead prefetch and rejected-draft LFU rollback (A/B fastest off at ~95–96% hit rate) |
 | `TF_DSV41_EXPERT_TOPP` | `0.85` | Routed expert top-p cutoff |
@@ -230,6 +235,6 @@ Warm follow-up turns resume 98%+ of the prompt from the RAM LCP prefix cache in 
 ## 10. Credits and licenses
 
 - Engine: [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (Apache-2.0). Patches are derived work under the same license.
-- Kernel, vision, sampling, and `io_uring` Engram ports from [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks).
+- Kernel, vision, sampling, RAM-pack, and `io_uring` Engram ports from [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks), and [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark).
 - Triton AOT & RoPE generator scripts from [jayleaton/deepseek-v41-tensorfold-spark](https://github.com/jayleaton/deepseek-v41-tensorfold-spark).
 - Model: `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT) and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (MIT, ExLlamaV3 by turboderp).

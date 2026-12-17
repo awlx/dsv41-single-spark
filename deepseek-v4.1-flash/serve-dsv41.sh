@@ -35,15 +35,16 @@ if [[ -S /run/spark-attic/attic.sock && -r /etc/spark-attic/key && "${TF_CUDA_CA
   export TF_CUDA_CARVEOUT_SOCKET=/run/spark-attic/attic.sock
   export TF_CUDA_CARVEOUT_KEY_FILE=/etc/spark-attic/key
   export TF_CUDA_CARVEOUT_MIB="${TF_CUDA_CARVEOUT_MIB:-2044}"
-  export TF_DSV41_EXPERT_CACHE_GIB="${TF_DSV41_EXPERT_CACHE_GIB:-88}"
+  export TF_DSV41_EXPERT_CACHE_GIB="${TF_DSV41_EXPERT_CACHE_GIB:-89.0}"
 else
   export TF_DSV41_EXPERT_CACHE_GIB="${TF_DSV41_EXPERT_CACHE_GIB:-86}"
 fi
 export TF_DSV41_EXPERT_PACK="${TF_DSV41_EXPERT_PACK:-$ROOT/experts-1214-2.9bpw}"
 
-# Cache-aware cold-expert tail pruning + optional look-ahead / accept_heat toggles
+# Cache-aware cold-expert tail pruning + 1214 non-BOS spine guard + optional look-ahead / accept_heat toggles
 export TF_DSV41_SLAB_PRUNE_MAX="${TF_DSV41_SLAB_PRUNE_MAX:-0.12}"
 export TF_DSV41_SLAB_PRUNE_COV="${TF_DSV41_SLAB_PRUNE_COV:-0.80}"
+export TF_DSV41_NON_BOS_GUARD="${TF_DSV41_NON_BOS_GUARD:-1}"
 export TF_DSV41_SLAB_LOOKAHEAD="${TF_DSV41_SLAB_LOOKAHEAD:-0}"
 export TF_DSV41_ACCEPT_HEAT="${TF_DSV41_ACCEPT_HEAT:-0}"
 
@@ -53,6 +54,9 @@ export TF_DSV41_SLOTS="${TF_DSV41_SLOTS:-4}"
 export TF_DSV41_POOL_TOKENS="${TF_DSV41_POOL_TOKENS:-1048576}"
 export TF_DSV41_ROWS_CAP="${TF_DSV41_ROWS_CAP:-64}"
 export TF_DSV41_INDEX_BUDGET_MIB=64
+export TF_DSV41_STREAM_BUDGET_MIB="${TF_DSV41_STREAM_BUDGET_MIB:-64}"
+export TF_DSV41_PAGED_ROPE="${TF_DSV41_PAGED_ROPE:-1}"
+export TF_DSV41_PAGED_ROPE_MIB="${TF_DSV41_PAGED_ROPE_MIB:-64}"
 export TF_DSV41_SESSIONS=1
 export TF_DSV41_SESSION_SLOTS=1
 export TF_DSV41_SESSION_RAM_MIB=1024
@@ -83,6 +87,9 @@ export TF_DSV41_ROUTER_GROUP_ROT=1
 export TF_DSV41_MHC_PFDEC=17
 export TF_DSV41_INDEX_BOUND=1
 export TF_DSV41_SHORT_IDX_SKIP="${TF_DSV41_SHORT_IDX_SKIP:-1}"
+export TF_DSV41_L20_ID_CAND="${TF_DSV41_L20_ID_CAND:-1}"
+export TF_DSV41_X3LD_GRIDZ="${TF_DSV41_X3LD_GRIDZ:-1}"
+export TF_DSV41_RG_NARROW4="${TF_DSV41_RG_NARROW4:-15}"
 export TF_DSV41_EXPERT_TOPP="${TF_DSV41_EXPERT_TOPP:-0.85}"
 
 # GPU-graphed DSpark + native CUDA draft_chain + NVMe-overhead-aware depth pricing + Lookup/Prediction drafts
@@ -136,6 +143,8 @@ export TF_DSV41_PF_DENSE_FP8=1
 export TF_DSV41_PF_DENSE_TABLE="${TF_DSV41_PF_DENSE_TABLE:-$TF_DSV41_ASSETS/pfdense-table.json}"
 export TF_DSV41_GM_V2=1
 export TF_DSV41_GM_V3=1
+export TF_DSV41_GM_V3_FIXED="${TF_DSV41_GM_V3_FIXED:-1}"
+export TF_DSV41_GM_FP8="${TF_DSV41_GM_FP8:-1}"
 
 # Native Vision tower + bias_vl + structured output / tool grammar + thinking
 export TF_DSV41_IMAGES="${TF_DSV41_IMAGES:-native}"
@@ -154,6 +163,6 @@ exec "${ROOT}/bin/tensorfold-dsv41" serve \
   --host "${HOST}" \
   --port "${PORT}" \
   --context "${TF_DSV41_CONTEXT}" \
-  --max-tokens 65536 \
+  --max-tokens 262144 \
   --metrics-open \
   --no-update-check

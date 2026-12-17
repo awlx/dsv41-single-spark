@@ -1,0 +1,319 @@
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 922e7a60..0c7aa540 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -157,6 +157,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+         if (m0 + 16 >= M) pdl_trigger();                     // the last pass's weights are read
+ 
+         // -- x3seg's statements from here on (single-pass for M <= 12, two-pass for M > 12; exact warp/split-K order) --
++        const int g_xor = (g & 3) << 3;
+         if (R <= RH) {
+             __syncthreads();
+             if (on) {
+@@ -165,7 +166,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                     for (int i = 0; i < 8; ++i)
+ #pragma unroll
+                         for (int h = 0; h < 2; ++h) {
+-                            const int col = i * 16 + h * 8 + 2 * t;
++                            const int col = (i * 16 + h * 8 + 2 * t) ^ g_xor;
+                             *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
+                                 make_float2(acc[i][h][0], acc[i][h][1]);
+                         }
+@@ -175,7 +176,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                     for (int i = 0; i < 8; ++i)
+ #pragma unroll
+                         for (int h = 0; h < 2; ++h) {
+-                            const int col = i * 16 + h * 8 + 2 * t;
++                            const int col = (i * 16 + h * 8 + 2 * t) ^ g_xor;
+                             *reinterpret_cast<float2*>(red + (warp * RH + g + 8) * 128 + col) =
+                                 make_float2(acc[i][h][2], acc[i][h][3]);
+                         }
+@@ -185,11 +186,12 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+ 
+             if (SK == 1) {
+                 for (int r = warp; r < R; r += WK) {
++                    const int rc = (4 * lane) ^ ((r & 3) << 3);
+                     float v[4];
+-                    const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++                    const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + rc);
+                     v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+                     for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
++                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + rc);
+                         v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
+                     }
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+@@ -197,10 +199,10 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                 }
+             } else {
+                 for (int idx = threadIdx.x; idx < R * 32; idx += WK * 32) {
+-                    const int r = idx >> 5, c = 4 * (idx & 31);
+-                    float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
++                    const int r = idx >> 5, c = 4 * (idx & 31), rc = c ^ ((r & 3) << 3);
++                    float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + rc);
+                     for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
++                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + rc);
+                         sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
+                     }
+                     *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + r) * N + col0 + c) = sm;
+@@ -215,7 +217,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                     for (int i = 0; i < 8; ++i)
+ #pragma unroll
+                         for (int h = 0; h < 2; ++h) {
+-                            const int col = i * 16 + h * 8 + 2 * t;
++                            const int col = (i * 16 + h * 8 + 2 * t) ^ g_xor;
+                             *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
+                                 rlo ? make_float2(acc[i][h][2], acc[i][h][3]) : make_float2(acc[i][h][0], acc[i][h][1]);
+                         }
+@@ -224,11 +226,12 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+ 
+                 if (SK == 1) {
+                     for (int r = warp; r < rn; r += WK) {
++                        const int rc = (4 * lane) ^ ((r & 3) << 3);
+                         float v[4];
+-                        const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++                        const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + rc);
+                         v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+                         for (int w = 1; w < wk; ++w) {
+-                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + rc);
+                             v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
+                         }
+                         dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+@@ -236,10 +239,10 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                     }
+                 } else {
+                     for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+-                        const int r = idx >> 5, c = 4 * (idx & 31);
+-                        float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
++                        const int r = idx >> 5, c = 4 * (idx & 31), rc = c ^ ((r & 3) << 3);
++                        float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + rc);
+                         for (int w = 1; w < wk; ++w) {
+-                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + rc);
+                             sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
+                         }
+                         *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index aad6774a..d886f827 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -162,31 +162,31 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+ 
+     const int g = lane >> 2, t = lane & 3;
+     const int nr = nrows_sh;
++    const int g_xor = (g & 3) << 3;
+ #pragma unroll
+     for (int i = 0; i < NT; ++i)
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+-            const int col = i * 16 + h * 8 + 2 * t;
++            const int col = (i * 16 + h * 8 + 2 * t) ^ g_xor;
+             if (g < nr) {
+-                red[warp][g][col] = acc[i][h][0];
+-                red[warp][g][col + 1] = acc[i][h][1];
++                *reinterpret_cast<float2*>(&red[warp][g][col]) = make_float2(acc[i][h][0], acc[i][h][1]);
+             }
+             if (g + 8 < nr) {
+-                red[warp][g + 8][col] = acc[i][h][2];
+-                red[warp][g + 8][col + 1] = acc[i][h][3];
++                *reinterpret_cast<float2*>(&red[warp][g + 8][col]) = make_float2(acc[i][h][2], acc[i][h][3]);
+             }
+         }
+     __syncthreads();
+ 
+     if constexpr (MODE == 0) {
+-        // ---- Z as ld_kernel stores it ----
++        // ---- Z as ld_kernel stores it (bank-conflict-free XOR read) ----
+         for (int idx = threadIdx.x; idx < nr * NT * 16; idx += W * 32) {
+             const int row = idx / (NT * 16), col = idx % (NT * 16);
+             const int r = rows_sh[row];
+             if (r < 0) continue;
+-            float s = red[0][row][col];
++            const int rc = col ^ ((row & 3) << 3);
++            float s = red[0][row][rc];
+ #pragma unroll
+-            for (int w = 1; w < W; ++w) s += red[w][row][col];
++            for (int w = 1; w < W; ++w) s += red[w][row][rc];
+             Z[(((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col] = s;
+         }
+         // ---- the last of the mats x SK CTAs of (u, tile, block): gateup_epilogue for the tile's rows ----
+@@ -217,16 +217,14 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             if (p < 0) continue;
+             const int ep = a.pick[p];
+             if (ep < 0 || ep >= a.E) continue;                       // never a member (down_combine reads its y)
+-            float v[4];
++            const int rc = (4 * lane) ^ ((row & 3) << 3);
++            float4 z4 = *reinterpret_cast<const float4*>(&red[0][row][rc]);
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                float z = red[0][row][4 * lane + j];                 // ld_kernel's Z value
+-#pragma unroll
+-                for (int w = 1; w < W; ++w) z += red[w][row][4 * lane + j];
+-                float s = 0.f;                                       // down_combine: the splits from 0.f (SK 1)
+-                s += z;
+-                v[j] = s;
++            for (int w = 1; w < W; ++w) {
++                const float4 qv = *reinterpret_cast<const float4*>(&red[w][row][rc]);
++                z4.x += qv.x; z4.y += qv.y; z4.z += qv.z; z4.w += qv.w;
+             }
++            float v[4] = {z4.x, z4.y, z4.z, z4.w};
+             fwht128(v, lane);
+ #pragma unroll
+             for (int j = 0; j < 4; ++j)
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index c5650aa5..8b2661a8 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -82,6 +82,8 @@ pub const Options = struct {
+     expert_topp: ?f64 = null,
+     /// TF_DSV41_EXPERT_CACHE_GIB: NVMe slab cache for backbone routed experts (TP=1 on 128 GB GB10)
+     expert_slab: bool = false,
++    /// TF_DSV41_NON_BOS_GUARD: mask 22 1214 BOS-spine experts across 19 layers for pos>0 (pos==0 untouched)
++    non_bos_guard: bool = false,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+     trace: bool = false,
+     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
+@@ -731,3 +733,30 @@ pub fn k2Range(lo: u32, hi: u32) ![2]i64 {
+     for (ranges) |r| if (r[0] <= lo and hi <= r[1]) return .{ r[0], r[1] };
+     return error.NoInstance;
+ }
++
++/// DeepSeek-V4.1-Flash-1214 BOS-spine experts to mask (-10000.0) on non-BOS rows (sgl-project/sglang#58929).
++/// L36 E370 is intentionally excluded; pos == 0 (BOS) always uses the unmodified gate bias.
++pub fn nonBosMask(L: u32) []const u32 {
++    return switch (L) {
++        15 => &.{355},
++        16 => &.{3},
++        18 => &.{147},
++        20 => &.{180},
++        21 => &.{320},
++        22 => &.{121},
++        23 => &.{268},
++        24 => &.{339},
++        25 => &.{244},
++        26 => &.{170},
++        27 => &.{223},
++        28 => &.{7},
++        29 => &.{ 18, 243 },
++        30 => &.{50},
++        31 => &.{370},
++        33 => &.{332},
++        34 => &.{344},
++        35 => &.{ 282, 316, 364 },
++        37 => &.{290},
++        else => &.{},
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index c8267948..e277920c 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -205,7 +205,7 @@ pub fn moe(e: *E, L: u32) !void {
+     const scale: f64 = E.dec(e.cfg.routed_scale);
+     try e.ext("tf_dsv41_router_gemv_v2.route", &.{
+         x,                                                       try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ ex.count, D }),
+-        try e.weight("L{d}.moe.bias", .{L}, .f32, &.{ex.count}), pick,
++        if (e.o.non_bos_guard and backbone and (e.o.rows or e.start > 0) and block.nonBosMask(L).len > 0) try e.weight("L{d}.moe.bias_nb", .{L}, .f32, &.{ex.count}) else try e.weight("L{d}.moe.bias", .{L}, .f32, &.{ex.count}), pick,
+         wts,                                                     try e.buf("L.logits", .{}, .f32, &.{ n, ex.count }),
+         try e.buf("s.router.cnt", .{}, .i32, &.{128}),           .{ .i = ex.topk },
+         .{ .i = slots },                                         .{ .f = scale },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 6fc5f463..f7f5da43 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -62,17 +62,22 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+     // the router a launch a CHUNK of rows; calls of <= 16 rows the narrow kernel (TF_DSV41_RG_NARROW 2)
+     const logits = try e.buf("L.logits", .{}, .f32, &.{ n, Et });
++    const use_nb = e.o.non_bos_guard and @import("block.zig").nonBosMask(L).len > 0;
++    const bos_split = use_nb and comptime std.mem.eql(u8, bias, "bias");
++    const keep_bos0 = bos_split and e.start == 0;
+     var c0: i64 = 0;
+-    while (c0 < n) : (c0 += router_chunk) {
+-        const m = @min(router_chunk, n - c0);
+-        const whole = m == n;
++    while (c0 < n) {
++        const is_bos_row = keep_bos0 and c0 == 0;
++        const m: i64 = if (is_bos_row) 1 else @min(router_chunk, n - c0);
++        const whole = c0 == 0 and m == n;
+         const tile: i64 = for ([_]i64{ 1, 2, 4, 8, 16 }) |t| {
+             if (t >= @min(m, 16)) break t;
+         } else 16;
+-        const cfg: [2]i64 = if (n <= 16) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
++        const cfg: [2]i64 = if (m <= 16 and (n <= 16 or is_bos_row)) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
++        const b_w = if (use_nb and !is_bos_row) try e.weight("L{d}.moe." ++ bias ++ "_nb", .{L}, .f32, &.{Et}) else try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{Et});
+         try e.ext("tf_dsv41_router_gemv_v2.route", &.{
+             if (whole) x else try rowsOf(e, x, .bf16, c0, m, D),        try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ Et, D }),
+-            try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{Et}),      if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
++            b_w,                                                        if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
+             if (whole) wts else try rowsOf(e, wts, .f32, c0, m, slots), if (whole) logits else try rowsOf(e, logits, .f32, c0, m, Et),
+             try e.buf("s.router.cnt", .{}, .i32, &.{128}),              .{ .i = topk },
+             .{ .i = slots },                                            .{ .f = E.dec(e.cfg.routed_scale) },
+@@ -90,6 +95,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             more[last.args.len] = .{ .arg = .{ .list = &.{} } };
+             last.args = more;
+         } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }});
++        c0 += m;
+     }
+     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
+     const rs: i64 = if (n == 1) slots else topk;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9318c7eb..f4b7f502 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -347,6 +347,41 @@ pub const Model = struct {
+             const bias_dir = std.mem.span(std.c.getenv("TF_DSV41_BIAS_VL") orelse return error.MissingBiasVl);
+             try vision.plan(gpa, io, &m.f, &m.driver, &m.weights, bias_dir);
+         }
++        if ((try @import("sys").environment.read(bool, "TF_DSV41_NON_BOS_GUARD", false)) and m.cfg.layers == 40 and m.cfg.experts == 384) {
++            const blk = @import("block.zig");
++            const E: usize = m.cfg.experts;
++            var host_b = try a.alloc(f32, E);
++            var nb_buf: [64]u8 = undefined;
++            var n_masked: usize = 0;
++            for (0..m.cfg.layers) |L_us| {
++                const L: u32 = @intCast(L_us);
++                const mask = blk.nonBosMask(L);
++                if (mask.len == 0) continue;
++                inline for (.{ "bias", "bias_vl" }) |kind| {
++                    const src_name = try std.fmt.bufPrint(&nb_buf, "L{d}.moe.{s}", .{ L, kind });
++                    if (m.weights.get(src_name)) |src_w| {
++                        try m.driver.check(m.driver.api.cuMemcpyDtoH_v2(std.mem.sliceAsBytes(host_b).ptr, src_w.ptr, E * @sizeOf(f32)), "non_bos_guard.dtoh");
++                        for (mask) |e_id| host_b[e_id] = -10000.0;
++                        const bytes = std.mem.sliceAsBytes(host_b);
++                        var sha: [32]u8 = undefined;
++                        std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
++                        const dst_key = try std.fmt.allocPrint(m.weights.gpa, "L{d}.moe.{s}_nb", .{ L, kind });
++                        errdefer m.weights.gpa.free(dst_key);
++                        try m.weights.bufs.ensureUnusedCapacity(m.weights.gpa, 1);
++                        try m.weights.map.ensureUnusedCapacity(m.weights.gpa, 1);
++                        const dbuf = try cuda.DeviceBuffer.fromHost(&m.driver, bytes);
++                        var sh: [4]usize = @splat(1);
++                        sh[0] = E;
++                        m.weights.bufs.appendAssumeCapacity(dbuf);
++                        m.weights.map.putAssumeCapacity(dst_key, .{ .ptr = dbuf.ptr, .len = bytes.len, .kind = .f32, .sha256 = sha, .shape = sh, .rank = 1 });
++                        m.weights.bytes += bytes.len;
++                        if (comptime std.mem.eql(u8, kind, "bias")) n_masked += mask.len;
++                    }
++                }
++            }
++            m.f.opts.non_bos_guard = true;
++            std.log.scoped(.dsv41).info("non-BOS router guard ON (TF_DSV41_NON_BOS_GUARD=1): masked {d} BOS-spine experts across 19 layers for pos>0 (pos==0 untouched)", .{n_masked});
++        }
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+         if (try contextEnv()) |c| {
+             m.f.opts.limit = c;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index ffedc011..4856d215 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -180,6 +180,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_SLAB_PRUNE_COV", .scope = .dsv41, .kind = .real, .forms = "0.50..1.00 (min retained routed weight fraction per token after cold pruning; default 0.85)" },
+             .{ .name = "TF_DSV41_SLAB_LOOKAHEAD", .scope = .dsv41, .kind = .u32, .max = 8, .forms = "0..8 (cross-layer L->L+1 look-ahead router prefetch count; default 3)" },
+             .{ .name = "TF_DSV41_ACCEPT_HEAT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (roll back LFU heat for rejected draft rows; default 1)" },
++            .{ .name = "TF_DSV41_NON_BOS_GUARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (mask 22 1214 BOS-spine experts on pos>0; pos==0 untouched)" },
+ .{ .name = "TF_DSV41_EXPERT_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a positive GiB budget for the NVMe expert slab cache" },
+             .{ .name = "TF_DSV41_EXPERT_PACK", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a directory path for experts.nvme and experts.idx" },
+         };

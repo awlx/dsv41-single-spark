@@ -1,0 +1,16 @@
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_lm.zig b/zig/src/families/deepseek_v41/forward_prefill_lm.zig
+index fe57698b..1031d51b 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_lm.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_lm.zig
+@@ -264,6 +264,11 @@ pub fn segmentBatch(f: *Forward, ids: []const u32, seg: usize) !?usize {
+         @memcpy(f.slot.tail[0..orig_tail_len], orig_tail[0..orig_tail_len]);
+     }
+ 
++    // Map VMM paged RoPE chunks covering the entire M-segment batch before entering the layer-major loop.
++    if (f.paged_rope != null) {
++        try f.ensureRopeRanges(&.{.{ .lo = batch_start, .hi = batch_start + cur_off }});
++    }
++
+     // Enable layer-major dense Pool B reuse across segments 0..M-1!
+     slab.pf_force_dense = true;
+     defer slab.pf_force_dense = false;
