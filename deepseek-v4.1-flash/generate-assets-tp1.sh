@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate DeepSeek-V4.1-Flash TP=1 (single DGX Spark, sm_121) CUDA runtime assets:
 #   - engram-token-map.bin  (tf-dsv41-token-map, CPU only)
-#   - rope.bin              (dsv41_rope_tables.py, CONTEXT + 2048 rows)
+#   - rope.bin              (dsv41_rope_tables.py, context plus one prefill chunk)
 #   - sigs.json             (triton_fill.py sigs)
 #   - needs.json & aot/     (tf-dsv41-assets aot-needs + triton_fill.py compile --arch 121)
 #
@@ -72,8 +72,11 @@ if [[ ! -f "$TOOLS_DIR/triton_fill.py" || ! -f "$TOOLS_DIR/dsv41_rope_tables.py"
   mv "$TOOLS_DIR.tmp" "$TOOLS_DIR"
 fi
 
-# 3. RoPE tables (CONTEXT + 2048 rows)
-ROPE_ROWS=$(( CONTEXT + 2048 ))
+# 3. RoPE tables
+case "${ROPE_EXTRA_ROWS:-2048}" in
+  2048|4096) ROPE_ROWS=$(( CONTEXT + ${ROPE_EXTRA_ROWS:-2048} )) ;;
+  *) echo "ROPE_EXTRA_ROWS must be 2048 or 4096" >&2; exit 1 ;;
+esac
 WANT_ROPE_BYTES=$(( 16 + 2 * ROPE_ROWS * 64 * 4 ))
 if [[ ! -s "$ASSETS_DIR/rope.bin" || "$(stat -c %s "$ASSETS_DIR/rope.bin" 2>/dev/null || echo 0)" != "$WANT_ROPE_BYTES" ]]; then
   echo "[3/5] Generating rope.bin ($ROPE_ROWS rows for CONTEXT=$CONTEXT)..."

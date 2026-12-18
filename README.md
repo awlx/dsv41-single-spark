@@ -4,7 +4,56 @@ Native Zig/CUDA patches, build instructions, and launch scripts for serving thre
 single **NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with
 [ashhart/TensorFold](https://github.com/ashhart/TensorFold).
 
-## Models
+## TensorFold v1.4.5 source ports
+
+Use a separate, clean TensorFold checkout for each model. Run these commands
+from the root of this repository. Select one model and apply only its patch set.
+
+```bash
+set -eu
+model=deepseek-v4.1-flash  # or glm-5.3-flash or qwen3.8-flash-next
+tf="$HOME/tensorfold-145-$model"
+git clone --depth 1 --branch v1.4.5 https://github.com/ashhart/TensorFold.git "$tf"
+test "$(git -C "$tf" rev-parse HEAD)" = c922e1398255155c76f7ea2505e6ff5b188db2cb
+case "$model" in
+  deepseek-v4.1-flash)
+    p="$PWD/$model/patches-v145"
+    git -C "$tf" apply --index "$p/dsv41-tp1-nvme.patch"
+    cp "$p/expert_slab.zig" "$p/forward_prefill_lm.zig" "$tf/zig/src/families/deepseek_v41/"
+    ;;
+  glm-5.3-flash)
+    git -C "$tf" apply --index "$PWD/$model/patches-v145/"*.patch
+    ;;
+  qwen3.8-flash-next)
+    git -C "$tf" apply --index "$PWD/$model/patches/0001-v1.4.5-swift-int8-mia.patch"
+    ;;
+  *) exit 1 ;;
+esac
+```
+
+Use Zig 0.17.0 and CUDA 13. Start at the build step in the model guide.
+Skip its checkout and patch commands. Keep the listener on loopback.
+TensorFold requires an API key for other addresses.
+
+- [DeepSeek](deepseek-v4.1-flash/): Run the mailbox and server build commands
+  in `$tf` with `-Doptimize=ReleaseSafe`. Set `ROOT` as shown in the guide.
+  From the recipe directory, run `ROPE_EXTRA_ROWS=4096 ./generate-assets-tp1.sh`.
+  A 262,144-token context needs 266,240 RoPE rows.
+- [GLM](glm-5.3-flash/): Build in `$tf` with `zig build -Dgpu=spark -Doptimize=fast -Dnvcc=/usr/local/cuda/bin/nvcc`.
+  Use a separate prompt cache directory. Leave `TF_KV_SHARE` unset.
+  Treat the cache as cold after a restart.
+- [Qwen](qwen3.8-flash-next/): Mount `$tf` instead of `$ROOT/src` at `/src`.
+  Use `-Dversion=1.4.5 -j1` and [Dockerfile.v145](qwen3.8-flash-next/Dockerfile.v145).
+  Use the same image tag for the build and the server, for example `qwen-flash-next:tf145`.
+
+### Single-Spark measurements on v1.4.5
+
+| Model | Code / prose decode (T=0, tok/s) | Cold prefill | Four streams (total tok/s) |
+|---|---:|---:|---:|
+| DeepSeek V4.1 Flash 1214 | 25.7 / 17.1 | 1,282 tok/s at 59,041 tokens | 35.6 |
+| GLM 5.3 Flash | 46.1 / 30.5 | 1,482 tok/s at 133,516 tokens | 58.8 |
+
+## Model recipes and measurements by base revision
 
 | Directory | Model & Quant | Base TensorFold | Decode (code / prose, T=0) | Cold Prefill | Context & Slots | Quality (BenchLoop) |
 |---|---|---|---|---|---|---|

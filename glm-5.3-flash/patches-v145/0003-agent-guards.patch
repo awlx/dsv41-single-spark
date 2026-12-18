@@ -1,0 +1,1097 @@
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index a923a492..112afa4e 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -33,6 +33,56 @@ pub const answer_long_min_repeat = long_loop.answer_long_min_repeat;
+ pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
+     return long_loop.loopCut(s, tokens);
+ }
++
++/// Answer tokens the degenerate-answer check reads, and the most distinct tokens they may hold to count as degenerate.
++pub const answer_window = 768;
++pub const answer_distinct = 12;
++
++/// Whether the answer's last `answer_window` tokens hold at most `answer_distinct` distinct tokens (checked every 32):
++/// prose and code that long hold well over a hundred; a reply looping on "Hmm — hmm. OK." holds a handful.
++fn answerDegenerate(s: *const Stream) bool {
++    const e = s.emitted();
++    const from: usize = s.answer_from orelse if (s.think_end < 0) 0 else return false;
++    if (e.len < from + answer_window or e.len % 32 != 0) return false;
++    return fewDistinct(e[e.len - answer_window ..], answer_distinct);
++}
++
++fn fewDistinct(tokens: []const u32, most: usize) bool {
++    var seen: [64]u32 = undefined;
++    var n: usize = 0;
++    for (tokens) |t| {
++        if (std.mem.indexOfScalar(u32, seen[0..n], t) != null) continue;
++        if (n == most) return false;
++        seen[n] = t;
++        n += 1;
++    }
++    return true;
++}
++
++test "answer guard: a few tokens looping after the think block end the reply; varied answers do not" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{ .id = "ans", .prompt = &.{1}, .max_new = 4000, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .loop_guard = true });
++    defer s.deinit(gpa);
++    _ = try s.commit(gpa, &.{ 10, 11, 12, 91 }, &.{});
++    var loop: [1200]u32 = undefined;
++    for (&loop, 0..) |*t, i| t.* = @intCast(200 + (i % 7));
++    _ = try s.commit(gpa, &loop, &.{});
++    try std.testing.expect(s.finished and s.reason == .stop and s.loop_period.? == 0);
++    try std.testing.expect(s.emitted().len < 4 + 1200);
++    var v = try Stream.init(gpa, .{ .id = "prose", .prompt = &.{1}, .max_new = 4000, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .loop_guard = true });
++    defer v.deinit(gpa);
++    _ = try v.commit(gpa, &.{ 10, 91 }, &.{});
++    var prose: [1200]u32 = undefined;
++    for (&prose, 0..) |*t, i| t.* = @intCast(300 + (i * 37) % 400);
++    _ = try v.commit(gpa, &prose, &.{});
++    try std.testing.expect(!v.finished and v.loop_period == null);
++    var off = try Stream.init(gpa, .{ .id = "off", .prompt = &.{1}, .max_new = 4000, .think_close = &.{ 90, 91, 92 }, .think_end = 91 });
++    defer off.deinit(gpa);
++    _ = try off.commit(gpa, &.{ 10, 91 }, &.{});
++    _ = try off.commit(gpa, &loop, &.{});
++    try std.testing.expect(!off.finished);
++
++}
+ pub const detectLoop = long_loop.detectLoop;
+ pub const detectAnswerLoop = long_loop.detectAnswerLoop;
+ 
+@@ -532,6 +582,12 @@ pub const Stream = struct {
+             if (s.isEos(t) or s.stopped()) {
+                 s.finished = true;
+                 s.reason = .stop;
++            } else if (ans_guarded and answerDegenerate(s)) {
++                // the answer collapsed into a few tokens repeated ("Hmm — hmm. OK."): end the reply where it stands
++                s.loop_period = 0;
++                s.finished = true;
++                s.reason = .stop;
++                break;
+             } else if (think_fire) |period| {
+                 s.loop_period = period;
+                 if (s.budgetLeft() <= 0) {
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 9f9beab8..ef8e4fe8 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -323,6 +323,11 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     const a = cx.a;
+     var input = initial;
+     if (initial.workspace != null and srv.config.compact_at != null) return cx.refuse("workspace completions cannot be used with --compact-at");
++    if (input.prompt == null and @import("loop_collapse.zig").enabled()) {
++        const c = try @import("loop_collapse.zig").messages(a, input.messages);
++        if (c.turns > 0) log.line("loop collapse: {d} earlier assistant turn(s) repeated verbatim; {d} bytes cut from the history", .{ c.turns, c.removed });
++        input.messages = c.messages;
++    }
+     const io = srv.io;
+     const received = nowNs(io);
+     const f = input.fields;
+@@ -378,6 +383,29 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         for (revision.manifest.files) |file| try shared.append(a, file.prompt_end);
+     };
+     var sampling = try srv.resolveChoiceSampling(cx, f, input.temperature, rendered.ids, instruct, input.choice_seed);
++    const repeat = @import("repeat_sampling.zig");
++    const floor = repeat.toolSamplingFloor();
++    if (floor > 0 and input.tools.len > 0 and !srv.info.greedy_only and (sampling == null or sampling.?.temperature < floor)) {
++        const S = struct {
++            var said = std.atomic.Value(bool).init(false);
++        };
++        sampling = try srv.repeatSampling(cx, f, rendered.ids);
++        if (!S.said.swap(true, .monotonic)) if (sampling) |sm| log.line("tool sampling floor {d:.2}: requests with tools below it sample at temperature {d:.2}, top_p {d:.2} (logged once)", .{ floor, sm.temperature, sm.top_p });
++    }
++    const seen: repeat.Counts = if (input.tools.len > 0) repeat.counts(a, input.messages) else .{};
++    const stop_exact = repeat.stopAt() > 0 and seen.exact >= repeat.stopAt();
++    const stop_similar = repeat.similarStopAt() > 0 and seen.similar >= repeat.similarStopAt();
++    if (stop_exact or stop_similar) {
++        log.line("tool-call loop: the latest tool call occurs {d} times ({d} similar) since the user's message; request refused", .{ seen.exact, seen.similar });
++        return cx.fail(.request, "Tool-call loop: {s} tool call has been made {d} times since the last user message and keeps returning the same kind of result. Stopping instead of repeating it again; change the approach or ask the user.", .{ if (stop_exact) "the same" else "an almost identical", if (stop_exact) seen.exact else seen.similar });
++    }
++    const sample_exact = repeat.sampleAt() > 0 and seen.exact >= repeat.sampleAt();
++    const sample_similar = repeat.similarSampleAt() > 0 and seen.similar >= repeat.similarSampleAt();
++    if ((sample_exact or sample_similar) and (sampling == null or sampling.?.temperature < 0.5) and !srv.info.greedy_only) {
++        // greedy decoding would keep re-issuing it: sample this reply (5 in 6 leave the loop after one repeat)
++        sampling = try srv.repeatSampling(cx, f, rendered.ids);
++        if (sampling) |sm| log.line("repeat-aware sampling: the latest tool call occurs {d} times ({d} similar) since the user's message; this reply samples at temperature {d:.2}, top_p {d:.2}", .{ seen.exact, seen.similar, sm.temperature, sm.top_p });
++    }
+     if (sampling) |*s| s.seed = @import("choices.zig").seedOf(s.seed, input.choice); // choice 0: the seed as is
+     const draft_field = f.get("draft");
+     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
+@@ -568,3 +596,8 @@ pub fn run(srv: *Server, cx: *Cx, input: Input, sink: ?Sink, gone: anytype) Fail
+ const Generation = @import("chat_generation.zig").Generation;
+ 
+ pub const deltaOf = reply_text.deltaOf;
++
++test {
++    _ = @import("repeat_sampling.zig");
++    _ = @import("loop_collapse.zig");
++}
+diff --git a/zig/src/server/loop_collapse.zig b/zig/src/server/loop_collapse.zig
+new file mode 100644
+index 00000000..f9838397
+--- /dev/null
++++ b/zig/src/server/loop_collapse.zig
+@@ -0,0 +1,147 @@
++//! Loop collapse: earlier assistant turns' degenerate repetition is cut to one period before the prompt is rendered.
++//!
++//! A reply whose reasoning fell into a verbatim cycle ("Hmm — hmm. Hmm. Hmm." for thousands of tokens) comes back in
++//! the next request's history (clients return reasoning_content, and GLM-5.3's template keeps every turn's reasoning
++//! after the last user message). Each turn then sees more of the cycle and repeats it sooner, until the answer itself
++//! loops. Collapsing such runs in assistant messages (reasoning_content, reasoning, content; never tool results or
++//! user text) to one period and a "[…]" keeps the history from feeding the loop. A run must repeat at least
++//! `min_reps` times and span `min_span` bytes. TENSORFOLD_COLLAPSE_LOOPS=0 disables it.
++
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++
++pub const min_span = 600;
++pub const min_reps = 4;
++pub const max_period = 2048;
++const window = 32;
++const step = 64;
++const marker = " […] ";
++
++pub fn enabled() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TENSORFOLD_COLLAPSE_LOOPS")) |s| !std.mem.eql(u8, std.mem.span(s), "0") else true;
++    return S.v.?;
++}
++
++const Run = struct { start: usize, end: usize, period: usize };
++
++/// The first verbatim periodic run of `s` at or after `from`, or null.
++fn findRun(s: []const u8, from: usize) ?Run {
++    var i = from;
++    while (i + window <= s.len) : (i += step) {
++        const w = s[i .. i + window];
++        const lim = @min(s.len, i + 1 + max_period + window);
++        const j = std.mem.indexOfPos(u8, s[0..lim], i + 1, w) orelse continue;
++        const p = j - i;
++        var a = i;
++        while (a > from and s[a - 1] == s[a - 1 + p]) a -= 1;
++        var b = i;
++        while (b + p < s.len and s[b] == s[b + p]) b += 1;
++        const end = b + p; // [a, end) repeats with period p
++        const span = end - a;
++        if (span >= min_span and span >= min_reps * p) return .{ .start = a, .end = end, .period = p };
++        if (b > i) i = b - (b % step);
++    }
++    return null;
++}
++
++/// `s` with every periodic run cut to its first period and a marker; `s` itself when it has none.
++pub fn collapse(a: std.mem.Allocator, s: []const u8) ![]const u8 {
++    if (s.len < min_span) return s;
++    var out: std.ArrayList(u8) = .empty;
++    var at: usize = 0;
++    var from: usize = 0;
++    var cuts: usize = 0;
++    while (cuts < 16) : (cuts += 1) {
++        const r = findRun(s, from) orelse break;
++        try out.appendSlice(a, s[at .. r.start + r.period]);
++        try out.appendSlice(a, marker);
++        at = r.end;
++        from = r.end;
++    }
++    if (cuts == 0) return s;
++    try out.appendSlice(a, s[at..]);
++    return out.toOwnedSlice(a);
++}
++
++pub const Result = struct { messages: Value, turns: usize = 0, removed: usize = 0 };
++
++/// `messages` with assistant turns' runs collapsed; the same value (no copy) when nothing repeats.
++pub fn messages(a: std.mem.Allocator, v: Value) !Result {
++    const items = v.items() orelse return .{ .messages = v };
++    var copy: ?[]Value = null;
++    var turns: usize = 0;
++    var removed: usize = 0;
++    for (items, 0..) |m, idx| {
++        if (!std.mem.eql(u8, json.strOr(m.get("role")), "assistant") or m != .object) continue;
++        var changed: ?*json.Object = null;
++        for ([_][]const u8{ "reasoning_content", "reasoning", "content" }) |key| {
++            const f = m.get(key) orelse continue;
++            if (f != .string) continue;
++            const c = try collapse(a, f.string);
++            if (c.ptr == f.string.ptr and c.len == f.string.len) continue;
++            if (changed == null) changed = try json.copyObject(a, m.object);
++            try changed.?.put(a, key, .{ .string = c });
++            removed += f.string.len - c.len;
++        }
++        if (changed) |o| {
++            if (copy == null) {
++                copy = try a.alloc(Value, items.len);
++                @memcpy(copy.?, items);
++            }
++            copy.?[idx] = .{ .object = o };
++            turns += 1;
++        }
++    }
++    return .{ .messages = if (copy) |c| .{ .array = c } else v, .turns = turns, .removed = removed };
++}
++
++test "loop collapse: a Hmm cycle is cut to one period; ordinary prose and short repeats are kept" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cycle = "Hmm — hmm. Hmm. Hmm. Hmm — hmm. Hmm. Hmm. Hmm. Hmm. Hmm.\n\n";
++    var text: std.ArrayList(u8) = .empty;
++    try text.appendSlice(a, "The route timestamps are interpolated, so check HKWorkoutRouteQuery. ");
++    for (0..60) |_| try text.appendSlice(a, cycle);
++    try text.appendSlice(a, "Now the answer.");
++    const c = try collapse(a, text.items);
++    try std.testing.expect(c.len < 400);
++    try std.testing.expect(std.mem.startsWith(u8, c, "The route timestamps"));
++    try std.testing.expect(std.mem.endsWith(u8, c, "Now the answer."));
++    try std.testing.expect(std.mem.indexOf(u8, c, "[…]") != null);
++    const sentence = "Each workout fans out three queries: route, heart rate and active energy. ";
++    const prose = sentence ++ sentence ++ sentence;
++    try std.testing.expectEqualStrings(prose, try collapse(a, prose));
++    var long_prose: std.ArrayList(u8) = .empty;
++    for (0..40) |k| try long_prose.print(a, "Line {d} reads a different sample and checks its bounds. ", .{k});
++    try std.testing.expectEqualStrings(long_prose.items, try collapse(a, long_prose.items));
++}
++
++test "loop collapse: only assistant turns change, and an unchanged history is returned as is" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var loop: std.ArrayList(u8) = .empty;
++    for (0..80) |_| try loop.appendSlice(a, "Hmm. Hmm — hmm. ");
++    const text = try std.fmt.allocPrint(a, "[{{\"role\":\"user\",\"content\":\"{s}\"}},{{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"{s}\"}},{{\"role\":\"tool\",\"content\":\"{s}\"}}]", .{ loop.items, loop.items, loop.items });
++    const v = switch (try json.parse(a, text)) {
++        .ok => |x| x,
++        .err => return error.BadFixture,
++    };
++    const r = try messages(a, v);
++    try std.testing.expectEqual(@as(usize, 1), r.turns);
++    try std.testing.expect(json.strOr(r.messages.array[1].get("reasoning_content")).len < 100);
++    try std.testing.expectEqual(loop.items.len, json.strOr(r.messages.array[0].get("content")).len);
++    try std.testing.expectEqual(loop.items.len, json.strOr(r.messages.array[2].get("content")).len);
++    const clean = switch (try json.parse(a, "[{\"role\":\"assistant\",\"content\":\"fine\"}]")) {
++        .ok => |x| x,
++        .err => return error.BadFixture,
++    };
++    const same = try messages(a, clean);
++    try std.testing.expectEqual(@as(usize, 0), same.turns);
++    try std.testing.expect(same.messages.array.ptr == clean.array.ptr);
++}
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index b12efa72..c0105bcd 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -12,6 +12,7 @@ const tool_specs = @import("tool_specs.zig");
+ const tool_parse = @import("tool_parse.zig");
+ const tool_stream = @import("tool_stream.zig");
+ const token_stream = @import("token_stream.zig");
++const tool_guard = @import("tool_guard.zig");
+ const ids = @import("ids.zig");
+ const log = @import("log.zig");
+ const request_log = @import("request_log.zig");
+@@ -186,6 +187,11 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         if (p != .bool) return cx.refuse("parallel_tool_calls must be a boolean");
+         policy.single = !p.bool;
+     }
++    // TF_TOOL_CALL_GUARD: no tools offered, but the history called them
++    if (is_chat and input.tools.len == 0 and tool_guard.on() and tool_guard.usedTools(input.messages)) {
++        input.messages = try tool_guard.withNote(cx.a, input.messages);
++        policy.guard = true;
++    } else if (is_chat and input.tools.len > 0 and tool_guard.on()) policy.drop_rejected = true;
+     const options = body.get("stream_options");
+     return .{
+         .input = input,
+@@ -457,6 +463,10 @@ pub const Run = struct {
+             if (!s.tools) {
+                 // completions stream text only, with its logprob rows when asked
+                 if (!r.is_chat and delta != .string and (delta != .object or delta.object.get("content") == null)) return;
++                if (r.plan.policy.guard) {
++                    const d = (r.policyDelta(delta) catch return error.Closed) orelse return;
++                    return r.emit(r.chunk(d, null) catch return error.Closed);
++                }
+                 return r.emit(r.chunk(delta, null) catch return error.Closed);
+             }
+             @import("openai_calls.zig").streamed(r, delta) catch return error.Closed;
+@@ -470,7 +480,7 @@ pub const Run = struct {
+ 
+     /// The one-call policy on a streamed delta: text filtered, tool_calls dropped; null when nothing is left.
+     fn policyDelta(r: *Run, delta: Value) Allocator.Error!?Value {
+-        if (!r.plan.policy.single) return if (delta.truthy()) delta else null;
++        if (!r.plan.policy.filtering()) return if (delta.truthy()) delta else null;
+         if (delta == .string) {
+             const t = try r.plan.policy.text(r.a, delta.string);
+             return if (t.len > 0) Value{ .string = t } else null;
+@@ -577,6 +587,10 @@ pub const Run = struct {
+             } else if (r.plan.policy.kept(reply.content, r.prose_sent.items)) |rest| {
+                 r.emit(r.chunk(.{ .string = rest }, null) catch return) catch return;
+             }
++        } else if (r.plan.policy.guard) {
++            const tail = r.plan.policy.flush();
++            if (tail.len > 0) r.emit(r.chunk(.{ .string = tail }, null) catch return) catch return;
++            if (r.plan.policy.guard_filter.hid) log.line("tool-call guard: hid call markup from {s}, a streamed reply to a request without tools", .{r.id});
+         }
+         @import("logprobs.zig").project(r.srv, &cx, &reply, r.plan.input.tools, calls) catch |e| return r.streamFailed(if (e == error.Refused) cx.message else "out of memory");
+         // the entries no chunk carried yet, once the stop and tool policies are final
+diff --git a/zig/src/server/openai_calls.zig b/zig/src/server/openai_calls.zig
+index be6e9123..a6ee9c88 100644
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -11,7 +11,14 @@ const Value = json.Value;
+ 
+ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+     const tools = r.plan.input.tools;
+-    if (tools.len == 0) return null;
++    if (tools.len == 0) {
++        if (r.plan.policy.guard) {
++            const shown = try r.plan.policy.content(r.a, reply.content);
++            if (shown.len != reply.content.len) log.line("tool-call guard: hid call markup from {s}, a reply to a request without tools", .{r.id});
++            reply.content = shown;
++        }
++        return null;
++    }
+     if (reply.native_tool_format) {
+         const found = reply.native_calls;
+         const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse return null;
+@@ -33,8 +40,12 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+     if (cut != null) reply.content = try tool_stream.cutProse(r.a, reply.content, tools);
+     const found = cut orelse parsed.calls;
+     const cut_call: ?*json.Object = if (cut) |list| if (list.len > 0) list[list.len - 1].object else null else null;
++    // TF_TOOL_CALL_GUARD: the envelopes the parser kept as text (unoffered tools, malformed calls) leave the reply
++    const dropped = r.plan.policy.drop_rejected and parsed.rejected_envelopes > 0;
++    const base = if (dropped) try tool_stream.hideCalls(r.a, parsed.content) else parsed.content;
++    if (dropped) log.line("tool-call guard: hid {d} unoffered or malformed tool envelopes from {s}", .{ parsed.rejected_envelopes, r.id });
+     const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse {
+-        if (r.plan.policy.single or parsed.calls != null) reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
++        if (r.plan.policy.single or parsed.calls != null or dropped) reply.content = try r.plan.policy.parsedContent(r.a, base);
+         return null;
+     };
+     if (cut != null) {
+@@ -42,7 +53,7 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+         try complete(r, reply, returned, cut_call);
+         return returned;
+     }
+-    reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
++    reply.content = try r.plan.policy.parsedContent(r.a, base);
+     reply.finish_reason = finished(reply.finish_reason);
+     if (r.plan.policy.single) reply.tool_calls_streamed = false;
+     const returned = try numbered(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls);
+diff --git a/zig/src/server/repeat_sampling.zig b/zig/src/server/repeat_sampling.zig
+new file mode 100644
+index 00000000..1fca008e
+--- /dev/null
++++ b/zig/src/server/repeat_sampling.zig
+@@ -0,0 +1,290 @@
++//! Repeat-aware sampling: a greedy agent request whose conversation already re-issued a tool call is sampled.
++//!
++//! At temperature 0, once the most likely next step after a tool result is "run that call again" and the tool answers
++//! the same, every later turn has the same argmax: the agent loops with byte-identical replies (GLM-5.3-Flash at
++//! 100k+ tokens). Measured on such a loop, sampling right after the first repeat escapes it 5 times in 6; once two
++//! repeats stand in the context, sampling repeats 6 times in 6. So: when the latest assistant tool call has occurred
++//! `sample_at` times in a row since the last user message, this reply samples with the server's default sampling; at
++//! `stop_at` occurrences the request is refused with a tool-loop error, which ends the agent's turn. Only consecutive
++//! tool rounds count: any other call in between (an edit before re-running the same test) starts the count again.
++//! TENSORFOLD_REPEAT_SAMPLING (default 2) and TENSORFOLD_REPEAT_STOP (default 5); 0 disables either.
++
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++
++pub const default_sample_at: u32 = 2;
++pub const default_stop_at: u32 = 5;
++
++fn envU32(comptime name: [:0]const u8, default: u32) u32 {
++    const s = std.c.getenv(name) orelse return default;
++    return std.fmt.parseInt(u32, std.mem.span(s), 10) catch default;
++}
++
++/// TENSORFOLD_REPEAT_SAMPLING: occurrences of the latest call at which a greedy reply samples (0: never).
++pub fn sampleAt() u32 {
++    const S = struct {
++        var v: ?u32 = null;
++    };
++    if (S.v == null) S.v = envU32("TENSORFOLD_REPEAT_SAMPLING", default_sample_at);
++    return S.v.?;
++}
++
++/// TENSORFOLD_REPEAT_STOP: occurrences of the latest call at which the request is refused (0: never).
++pub fn stopAt() u32 {
++    const S = struct {
++        var v: ?u32 = null;
++    };
++    if (S.v == null) S.v = envU32("TENSORFOLD_REPEAT_STOP", default_stop_at);
++    return S.v.?;
++}
++
++/// TENSORFOLD_TOOL_SAMPLING_FLOOR: a request with tools asking for a temperature below this samples with the server's
++/// defaults instead (VS Code sends 0.1; GLM-5.3 is tuned for 1.0 / 0.95, and greedy agents lock into repeated calls).
++/// 0 (the default) keeps every request's own temperature.
++pub fn toolSamplingFloor() f64 {
++    const S = struct {
++        var v: ?f64 = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TENSORFOLD_TOOL_SAMPLING_FLOOR")) |e| std.fmt.parseFloat(f64, std.mem.span(e)) catch 0 else 0;
++    return S.v.?;
++}
++
++/// The latest assistant tool call's consecutive occurrences since the last user message: identical (name and arguments), and
++/// similar (the same tool, each argument's words at least `similar_share` contained in the other's: a command grown or
++/// trimmed by a clause), which includes the identical ones.
++pub const Counts = struct { exact: u32 = 0, similar: u32 = 0 };
++
++/// A shorter call's argument words that the other's must contain, and the fewest words compared that way.
++pub const similar_share = 0.9;
++pub const similar_min_words = 8;
++pub const default_similar_sample_at: u32 = 3;
++pub const default_similar_stop_at: u32 = 8;
++
++/// TENSORFOLD_REPEAT_SIMILAR_SAMPLING / _STOP: similar-call counts at which a greedy reply samples / is refused.
++pub fn similarSampleAt() u32 {
++    const S = struct {
++        var v: ?u32 = null;
++    };
++    if (S.v == null) S.v = envU32("TENSORFOLD_REPEAT_SIMILAR_SAMPLING", default_similar_sample_at);
++    return S.v.?;
++}
++pub fn similarStopAt() u32 {
++    const S = struct {
++        var v: ?u32 = null;
++    };
++    if (S.v == null) S.v = envU32("TENSORFOLD_REPEAT_SIMILAR_STOP", default_similar_stop_at);
++    return S.v.?;
++}
++
++/// How often the latest assistant tool call occurs in the unbroken run of tool rounds that ends the conversation since
++/// the last user message, identical and similar; zero when the conversation does not end in a tool round. A different
++/// call ends the run, so an edit-and-retest cycle (patch, go test, patch, go test) counts the test once.
++pub fn counts(a: std.mem.Allocator, messages: Value) Counts {
++    const msgs = messages.items() orelse return .{};
++    var latest: ?[]const Value = null;
++    var out: Counts = .{};
++    var exact_run = true; // identical rounds so far, unbroken by a merely similar one
++    var i = msgs.len;
++    while (i > 0) {
++        i -= 1;
++        const m = msgs[i];
++        const role = json.strOr(m.get("role"));
++        if (std.mem.eql(u8, role, "user")) {
++            if (isNotification(m)) continue; // a client's notice (VS Code's shell completions), not the user's turn
++            break;
++        }
++        if (!std.mem.eql(u8, role, "assistant")) continue;
++        const calls = (m.field("tool_calls") orelse {
++            if (latest == null) return .{}; // the conversation ends in an answer, not a tool round
++            continue;
++        }).items() orelse continue;
++        if (calls.len == 0) {
++            if (latest == null) return .{};
++            continue;
++        }
++        if (latest) |l| {
++            if (sameCalls(a, l, calls)) {
++                if (exact_run) out.exact += 1;
++                out.similar += 1;
++            } else if (similarCalls(a, l, calls)) {
++                exact_run = false;
++                out.similar += 1;
++            } else break; // another call in between: the run ends here
++        } else {
++            // the server's own Cortheon tools: its loop budgets them itself (cortheon.calls_per_reply)
++            for (calls) |c| if (std.mem.startsWith(u8, json.strOr((c.get("function") orelse c).get("name")), "cortheon_")) return .{};
++            latest = calls;
++            out = .{ .exact = 1, .similar = 1 };
++        }
++    }
++    return out;
++}
++
++/// A user message that is only a client notification block, e.g. VS Code's
++/// "<system_notification>Shell command … has completed</system_notification>".
++fn isNotification(m: Value) bool {
++    const c = std.mem.trim(u8, json.strOr(m.get("content")), " \t\r\n");
++    return std.mem.startsWith(u8, c, "<system_notification>") and std.mem.endsWith(u8, c, "</system_notification>");
++}
++
++/// The identical count alone (the first version's interface).
++pub fn occurrences(a: std.mem.Allocator, messages: Value) u32 {
++    return counts(a, messages).exact;
++}
++
++fn similarCalls(a: std.mem.Allocator, x: []const Value, y: []const Value) bool {
++    if (x.len != y.len) return false;
++    for (x, y) |p, q| {
++        const fp = p.get("function") orelse p;
++        const fq = q.get("function") orelse q;
++        if (!std.mem.eql(u8, json.strOr(fp.get("name")), json.strOr(fq.get("name")))) return false;
++        if (!similarText(a, argText(a, fp.get("arguments") orelse .null), argText(a, fq.get("arguments") orelse .null))) return false;
++    }
++    return true;
++}
++
++fn argText(a: std.mem.Allocator, v: Value) []const u8 {
++    if (v == .string) return v.string;
++    return json.stringify(a, v, .{}) catch "";
++}
++
++const separators = " \t\r\n;|&'\"(){}[],:=";
++
++/// Whether the word set of the shorter text is at least `similar_share` contained in the other's.
++pub fn similarText(a: std.mem.Allocator, x: []const u8, y: []const u8) bool {
++    var sx = std.StringHashMap(void).init(a);
++    defer sx.deinit();
++    var sy = std.StringHashMap(void).init(a);
++    defer sy.deinit();
++    var it = std.mem.tokenizeAny(u8, x, separators);
++    while (it.next()) |w| sx.put(w, {}) catch return false;
++    it = std.mem.tokenizeAny(u8, y, separators);
++    while (it.next()) |w| sy.put(w, {}) catch return false;
++    const small, const big = if (sx.count() <= sy.count()) .{ &sx, &sy } else .{ &sy, &sx };
++    if (small.count() < similar_min_words) return false;
++    var shared: usize = 0;
++    var keys = small.keyIterator();
++    while (keys.next()) |k| if (big.contains(k.*)) {
++        shared += 1;
++    };
++    return @as(f64, @floatFromInt(shared)) >= similar_share * @as(f64, @floatFromInt(small.count()));
++}
++
++fn sameCalls(a: std.mem.Allocator, x: []const Value, y: []const Value) bool {
++    if (x.len != y.len) return false;
++    for (x, y) |p, q| if (!sameCall(a, p, q)) return false;
++    return true;
++}
++
++fn sameCall(a: std.mem.Allocator, p: Value, q: Value) bool {
++    const fp = p.get("function") orelse p;
++    const fq = q.get("function") orelse q;
++    if (!std.mem.eql(u8, json.strOr(fp.get("name")), json.strOr(fq.get("name")))) return false;
++    return sameArgs(a, fp.get("arguments") orelse .null, fq.get("arguments") orelse .null);
++}
++
++/// Arguments as sent: JSON text or an object; text is compared parsed, so spacing and key order of floats do not matter.
++fn sameArgs(a: std.mem.Allocator, x: Value, y: Value) bool {
++    const px = parsed(a, x) orelse return x == .string and y == .string and std.mem.eql(u8, x.string, y.string);
++    const py = parsed(a, y) orelse return false;
++    return json.equal(px, py);
++}
++
++fn parsed(a: std.mem.Allocator, v: Value) ?Value {
++    if (v != .string) return v;
++    const r = json.parse(a, v.string) catch return null;
++    return switch (r) {
++        .ok => |ok| ok,
++        .err => null,
++    };
++}
++
++fn testMessages(a: std.mem.Allocator, text: []const u8) !Value {
++    return switch (try json.parse(a, text)) {
++        .ok => |v| v,
++        .err => error.BadFixture,
++    };
++}
++
++test "two identical calls: the latest call's consecutive occurrences since the user's message" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const call = "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\": \\\"docker network ls\\\"}\"}}]}";
++    const spaced = "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"docker network ls\\\"}\"}}]}";
++    const other = "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"docker ps\\\"}\"}}]}";
++    const tool = "{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"\"}";
++    const user = "{\"role\":\"user\",\"content\":\"fix web\"}";
++    const two = try testMessages(a, "[" ++ user ++ "," ++ call ++ "," ++ tool ++ "," ++ spaced ++ "," ++ tool ++ "]");
++    try std.testing.expectEqual(@as(u32, 2), occurrences(a, two));
++    const apart = try testMessages(a, "[" ++ user ++ "," ++ call ++ "," ++ tool ++ "," ++ other ++ "," ++ tool ++ "," ++ call ++ "," ++ tool ++ "]");
++    try std.testing.expectEqual(@as(u32, 1), occurrences(a, apart));
++    const varied = try testMessages(a, "[" ++ user ++ "," ++ call ++ "," ++ tool ++ "," ++ other ++ "," ++ tool ++ "]");
++    try std.testing.expectEqual(@as(u32, 1), occurrences(a, varied));
++    const across_user = try testMessages(a, "[" ++ call ++ "," ++ tool ++ "," ++ user ++ "," ++ call ++ "," ++ tool ++ "]");
++    try std.testing.expectEqual(@as(u32, 1), occurrences(a, across_user));
++    const answered = try testMessages(a, "[" ++ user ++ "," ++ call ++ "," ++ tool ++ "," ++ call ++ "," ++ tool ++ ",{\"role\":\"assistant\",\"content\":\"done\"}]");
++    try std.testing.expectEqual(@as(u32, 0), occurrences(a, answered));
++    const round = "," ++ call ++ "," ++ tool;
++    const five = try testMessages(a, "[" ++ user ++ round ++ round ++ round ++ round ++ round ++ "]");
++    try std.testing.expectEqual(@as(u32, 5), occurrences(a, five));
++}
++
++test "two identical calls: a command grown by a clause each turn counts as similar, a different command does not" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const base = "docker exec web sh -c 'grep -rn APP_ROOT_PATH /srv/app/a.php /srv/app/b.php /srv/app/c.php; echo exit=$?";
++    try std.testing.expect(similarText(a, base ++ "'", base ++ "; grep -rn APP_ROOT_PATH /srv/app/d.php; echo exit2=$?'"));
++    try std.testing.expect(!similarText(a, base ++ "'", "git -C /srv/app log --oneline -n 20 --stat --no-color --decorate"));
++    try std.testing.expect(!similarText(a, "ls -la /tmp", "ls -la /var"));
++    var buf: std.ArrayList(u8) = .empty;
++    try buf.appendSlice(a, "[{\"role\":\"user\",\"content\":\"fix it\"}");
++    for (0..6) |k| {
++        var cmd: std.ArrayList(u8) = .empty;
++        try cmd.appendSlice(a, base);
++        for (0..k) |j| try cmd.print(a, "; grep -rn APP_ROOT_PATH /srv/app/x{d}.php; echo exit{d}=$?", .{ j, j + 2 });
++        const args = try json.quote(a, try std.fmt.allocPrint(a, "{{\"command\":{s}}}", .{try json.quote(a, cmd.items, .{})}), .{});
++        try buf.print(a, ",{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"c{d}\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":{s}}}}}]}},{{\"role\":\"tool\",\"tool_call_id\":\"c{d}\",\"content\":\"exit=1\"}}", .{ k, args, k });
++    }
++    try buf.appendSlice(a, "]");
++    const v = try testMessages(a, buf.items);
++    const c = counts(a, v);
++    try std.testing.expectEqual(@as(u32, 1), c.exact);
++    try std.testing.expectEqual(@as(u32, 6), c.similar);
++}
++
++test "two identical calls: a client notification between the calls does not end the user's turn" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const call = "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"grep -rn x f.php\\\"}\"}}]}";
++    const tool = "{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"\"}";
++    const note = "{\"role\":\"user\",\"content\":\"<system_notification>\\nShell command done\\n</system_notification>\"}";
++    const user = "{\"role\":\"user\",\"content\":\"fix it\"}";
++    const v = try testMessages(a, "[" ++ user ++ "," ++ call ++ "," ++ tool ++ "," ++ note ++ "," ++ call ++ "," ++ tool ++ "," ++ note ++ "," ++ call ++ "," ++ tool ++ "]");
++    try std.testing.expectEqual(@as(u32, 3), counts(a, v).exact);
++    const real = try testMessages(a, "[" ++ call ++ "," ++ tool ++ "," ++ user ++ "," ++ call ++ "," ++ tool ++ "]");
++    try std.testing.expectEqual(@as(u32, 1), counts(a, real).exact);
++}
++
++test "two identical calls: an edit-and-retest cycle counts the test once, a test re-run unchanged counts each time" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // an agent's edit-and-retest cycle (patch, the same go test, patch, the same go test ...) must not count as a loop
++    const tst = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"t\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"cd server && go test -run TestParseTSNano -count=1 ./...\\\"}\"}}]}";
++    const patch = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"p\",\"function\":{\"name\":\"patch\",\"arguments\":\"{\\\"path\\\":\\\"server/parse.go\\\",\\\"old_string\\\":\\\"a\\\",\\\"new_string\\\":\\\"b\\\"}\"}}]}";
++    const out = "{\"role\":\"tool\",\"tool_call_id\":\"t\",\"content\":\"constant overflows int64\"}";
++    const ok = "{\"role\":\"tool\",\"tool_call_id\":\"p\",\"content\":\"ok\"}";
++    const user = "{\"role\":\"user\",\"content\":\"make the endpoint fast\"}";
++    const cycle = "," ++ patch ++ "," ++ ok ++ "," ++ tst ++ "," ++ out;
++    const v = try testMessages(a, "[" ++ user ++ cycle ++ cycle ++ cycle ++ cycle ++ cycle ++ cycle ++ "]");
++    const c = counts(a, v);
++    try std.testing.expectEqual(@as(u32, 1), c.exact);
++    try std.testing.expectEqual(@as(u32, 1), c.similar);
++    const rerun = "," ++ tst ++ "," ++ out;
++    const w = try testMessages(a, "[" ++ user ++ cycle ++ rerun ++ rerun ++ rerun ++ rerun ++ "]");
++    try std.testing.expectEqual(@as(u32, 5), counts(a, w).exact);
++}
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index 2a18bbdf..bc8c4b2d 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -192,7 +192,10 @@ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Marker
+     if (end) |at_end| {
+         if (at_end + m.close.len <= text.len and std.mem.startsWith(u8, text[at_end..], m.close)) {
+             const reasoning = text[0..at_end];
+-            const answer = trimNewlines(text[at_end + m.close.len ..]);
++            // a model still closing a block the loop guard or thinking budget closed writes the close again: drop it
++            var answer = trimNewlines(text[at_end + m.close.len ..]);
++            while (m.close.len > 0 and std.mem.startsWith(u8, answer, m.close)) answer = trimNewlines(answer[m.close.len..]);
++            if (!finished and m.close.len > 0 and answer.len < m.close.len and std.mem.startsWith(u8, m.close, answer)) answer = "";
+             if (pyStrip(answer).len == 0) if (@import("reply_tool_tail.zig").start(reasoning, o)) |call_start|
+                 return .{ .reasoning = reasoning[0..call_start], .answer = if (finished) reasoning[call_start..] else "" };
+             return .{ .reasoning = reasoning, .answer = answer };
+@@ -589,3 +592,14 @@ pub fn deltaOf(a: Allocator, key: []const u8, text: []const u8) Allocator.Error!
+     try o.put(a, key, .{ .string = text });
+     return .{ .object = o };
+ }
++
++test "think split: a second close right after a forced one is not part of the answer" {
++    const a = std.testing.allocator;
++    const s = try splitThinking(a, "Hmm. Hmm.\n</think>\n\n</think>Key facts.", true, think_markers);
++    try std.testing.expectEqualStrings("Hmm. Hmm.\n", s.reasoning);
++    try std.testing.expectEqualStrings("Key facts.", s.answer);
++    const held = try splitThinking(a, "x</think>\n\n</th", false, think_markers);
++    try std.testing.expectEqualStrings("", held.answer);
++    const normal = try splitThinking(a, "x</think>Answer </think> quoted", true, think_markers);
++    try std.testing.expectEqualStrings("Answer </think> quoted", normal.answer);
++}
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 4c6bcb6e..a93960ab 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -338,6 +338,18 @@ pub const Server = struct {
+             .min_p = @floatCast(number(options.get("min_p")) orelse 0.0),
+         };
+     }
++
++    /// repeat_sampling.zig's sampling: the server's defaults (or GLM-style 1.0 / 0.95 when they are greedy), the request's seed.
++    pub fn repeatSampling(srv: *Server, cx: *Cx, f: Value, prompt_ids: []const u32) errors.Refused!?api.Sampling {
++        const kept = try json.newObject(cx.a);
++        if (f.get("seed")) |s| try kept.put(cx.a, "seed", s);
++        if (srv.samplingDefaults(false, f)) |d| {
++            if (number(d.get("temperature"))) |temp| if (temp >= 0.5) return srv.resolveSampling(cx, .{ .object = kept }, temp, prompt_ids, false);
++        }
++        try kept.put(cx.a, "top_p", .{ .float = 0.95 });
++        return srv.resolveSampling(cx, .{ .object = kept }, 1.0, prompt_ids, false);
++    }
++
+     /// Additive penalties use configured defaults; repetition is request-only and defaults to identity.
+     pub fn resolvePenalties(srv: *Server, cx: *Cx, f: Value, instruct: bool) errors.Refused!api.Penalties {
+         const options = try json.newObject(cx.a);
+@@ -347,7 +359,14 @@ pub const Server = struct {
+         const presence = number(options.get("presence_penalty")) orelse 0;
+         const frequency = number(options.get("frequency_penalty")) orelse 0;
+         const repetition = try fields.repetitionFactor(cx, number(supplied.get("repetition_penalty")) orelse 1, srv.info.capability(.repetition_penalty), srv.backendName());
+-        if (!srv.info.capability(.penalties) and (presence != 0 or frequency != 0)) return cx.fail(.request, "presence_penalty and frequency_penalty are not supported by backend '{s}': send 0 or leave them out", .{srv.backendName()});
++        if (!srv.info.capability(.penalties) and (presence != 0 or frequency != 0)) {
++            // agents send these by default: ignored with a log line once instead of a 400
++            const S = struct {
++                var said = std.atomic.Value(bool).init(false);
++            };
++            if (!S.said.swap(true, .monotonic)) log.line("presence_penalty / frequency_penalty ignored: backend '{s}' does not apply them (logged once)", .{srv.backendName()});
++            return .{ .repetition = repetition };
++        }
+         return .{ .presence = @floatCast(presence), .frequency = @floatCast(frequency), .repetition = repetition };
+     }
+ 
+diff --git a/zig/src/server/tool_guard.zig b/zig/src/server/tool_guard.zig
+new file mode 100644
+index 00000000..a30af219
+--- /dev/null
++++ b/zig/src/server/tool_guard.zig
+@@ -0,0 +1,90 @@
++//! TF_TOOL_CALL_GUARD=1: a chat request that offers no tools (none sent, or tool_choice "none") although its history
++//! called them gets a closing system note that tools are unavailable, and any tool-call markup the model writes anyway
++//! is hidden from the reply (tool_stream.Policy.guard) instead of reaching the client as text. A request that does offer
++//! tools has the envelopes the parser keeps as text (a call to a tool it did not offer, a malformed call) hidden the same
++//! way (Policy.drop_rejected). Off by default.
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++const Allocator = std.mem.Allocator;
++
++/// The note closing the prompt of a guarded request.
++pub const note = "Tools are not available for this reply. Answer in plain text from what you already have; do not write tool calls.";
++
++var cached: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
++
++/// Whether TF_TOOL_CALL_GUARD is 1 (read once).
++pub fn on() bool {
++    const v = cached.load(.monotonic);
++    if (v != 0) return v == 2;
++    const set = if (std.c.getenv("TF_TOOL_CALL_GUARD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
++    cached.store(if (set) 2 else 1, .monotonic);
++    return set;
++}
++
++/// Whether `messages` (the normalized list) holds a tool result or an assistant turn with tool calls.
++pub fn usedTools(messages: Value) bool {
++    if (messages != .array) return false;
++    for (messages.array) |m| {
++        if (m != .object) continue;
++        if (m.object.get("role")) |r| if (r == .string and std.mem.eql(u8, r.string, "tool")) return true;
++        if (m.object.get("tool_calls")) |c| if (c.truthy()) return true;
++    }
++    return false;
++}
++
++/// `messages` with the guard's system note appended.
++pub fn withNote(a: Allocator, messages: Value) Allocator.Error!Value {
++    const o = try json.newObject(a);
++    try o.put(a, "role", .{ .string = "system" });
++    try o.put(a, "content", .{ .string = note });
++    const list = try a.alloc(Value, messages.array.len + 1);
++    @memcpy(list[0..messages.array.len], messages.array);
++    list[messages.array.len] = .{ .object = o };
++    return .{ .array = list };
++}
++
++test "usedTools: a tool result or assistant tool_calls, not plain chat" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const plain = (try json.parseText(a, "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"hello\"}]")).ok;
++    try std.testing.expect(!usedTools(plain));
++    const called = (try json.parseText(a, "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\"}]}]")).ok;
++    try std.testing.expect(usedTools(called));
++    const result = (try json.parseText(a, "[{\"role\":\"tool\",\"content\":\"r\"}]")).ok;
++    try std.testing.expect(usedTools(result));
++    const noted = try withNote(a, called);
++    try std.testing.expectEqual(@as(usize, 3), noted.array.len);
++    try std.testing.expectEqualStrings("system", noted.array[2].object.get("role").?.string);
++}
++
++test "Policy.guard: whole and unclosed call envelopes leave the reply, prose stays, streamed or whole" {
++    const ts = @import("tool_stream.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const off: ts.Policy = .{};
++    const call = "<tool_call>session_search<arg_key>after</arg_key><arg_value>7d</arg_value></tool_call>";
++    try std.testing.expectEqualStrings("Done." ++ call, try off.content(a, "Done." ++ call));
++    const guarded: ts.Policy = .{ .guard = true };
++    try std.testing.expectEqualStrings("Done. More.", try guarded.content(a, "Done." ++ call ++ call ++ " More."));
++    try std.testing.expectEqualStrings("Summary", try guarded.content(a, "Summary<tool_call>session_search<arg_key>q"));
++    try std.testing.expectEqualStrings("a < b and <b>bold</b>", try guarded.content(a, "a < b and <b>bold</b>"));
++    // streamed: split across deltas, the markup never reaches the text
++    var p: ts.Policy = .{ .guard = true };
++    var shown: std.ArrayList(u8) = .empty;
++    for ([_][]const u8{ "Here", " it is <tool", "_call>session_search<arg_key>a</arg_key>", "<arg_value>1</arg_value></tool_", "call><tool_call>x</tool_call>", " end" }) |d| try shown.appendSlice(a, try p.text(a, d));
++    try shown.appendSlice(a, p.flush());
++    try std.testing.expectEqualStrings("Here it is  end", shown.items);
++    try std.testing.expect(p.guard_filter.hid);
++}
++
++test "hideCalls: drop_rejected's filter keeps prose around an unoffered call" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const hide = @import("tool_stream.zig").hideCalls;
++    try std.testing.expectEqualStrings("Let me check. ok", try hide(a, "Let me check.<tool_call>session_search<arg_key>q</arg_key><arg_value>x</arg_value></tool_call> ok"));
++    try std.testing.expectEqualStrings("plain", try hide(a, "plain"));
++}
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index adce221a..a1083da8 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -150,24 +150,28 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+             continue;
+         }
+         if (max_calls) |m| if (calls.items.len >= m) continue;
+-        const parsed: ?[]Call = blk: {
+-            if (tool_dsml.whole(env.payload)) |b| {
+-                break :blk tool_dsml.calls(a, b.inner, b.spelling) catch |e| switch (e) {
+-                    error.OutOfMemory => return error.OutOfMemory,
+-                    error.Invalid => null,
+-                };
+-            }
+-            const one = payload(a, env.payload, &schemas, max_calls != null, custom, functions) catch |e| switch (e) {
+-                error.OutOfMemory => return error.OutOfMemory,
+-                error.Invalid => break :blk null,
+-            };
+-            if (one) |c| {
+-                const list = try a.alloc(Call, 1);
+-                list[0] = c;
+-                break :blk list;
++        var start = env.start;
++        var parsed: ?[]Call = try envelopeCalls(a, env.payload, &schemas, max_calls != null, custom, functions);
++        // Prose that quotes the opener ("Qwen's <tool_call>{}") ahead of a call begins the envelope, so the call does
++        // not parse as its payload: the call is the last opener inside it (or one before that, when a value quotes
++        // the opener too), and the quoting prose stays content. An opener inside an unclosed value of the text before
++        // it (a JSON object, an <arg_value> or <parameter=> still open) is a quoted call inside a call: never the call.
++        if (!(try allOffered(a, parsed, &known)) and std.ascii.startsWithIgnoreCase(text[env.start..], "<tool_call>")) {
++            const closer = env.end - "</tool_call>".len;
++            var inner = lastOpener(text, env.start + "<tool_call>".len, closer);
++            var tries: usize = 0;
++            while (inner) |s| : (inner = lastOpener(text, env.start + "<tool_call>".len, s)) {
++                tries += 1;
++                if (tries > inner_tries) break;
++                if (insideValue(text[env.start + "<tool_call>".len .. s])) continue;
++                const found = try envelopeCalls(a, strip(text[s + "<tool_call>".len .. closer]), &schemas, max_calls != null, custom, functions);
++                if (try allOffered(a, found, &known)) {
++                    parsed = found;
++                    start = s;
++                    break;
++                }
+             }
+-            break :blk null;
+-        };
++        }
+         const reject: enum { none, unoffered, malformed } = blk: {
+             const list = parsed orelse break :blk .malformed;
+             if (list.len == 0) break :blk .malformed;
+@@ -188,6 +192,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+             if (reject == .unoffered) kept_unoffered += 1 else kept_malformed += 1;
+             continue;
+         }
++        try residue.appendSlice(a, text[env.start..start]);
+         for (parsed.?) |c| {
+             if (max_calls != null and calls.items.len >= max_calls.?) continue;
+             if (!tool_params.finiteDecoded(c.arguments)) {
+@@ -584,3 +589,56 @@ test {
+     _ = @import("tool_schema_normalize_test.zig");
+     _ = @import("tool_schema_family_test.zig");
+ }
++
++/// An envelope payload's calls: a DSML block, or one JSON / XML call; null when it does not parse.
++fn envelopeCalls(a: Allocator, text: []const u8, schemas: anytype, single: bool, custom: anytype, functions: anytype) Allocator.Error!?[]Call {
++    if (tool_dsml.whole(text)) |b| {
++        return tool_dsml.calls(a, b.inner, b.spelling) catch |e| switch (e) {
++            error.OutOfMemory => return error.OutOfMemory,
++            error.Invalid => null,
++        };
++    }
++    const one = payload(a, text, schemas, single, custom, functions) catch |e| switch (e) {
++        error.OutOfMemory => return error.OutOfMemory,
++        error.Invalid => return null,
++    };
++    if (one) |c| {
++        const list = try a.alloc(Call, 1);
++        list[0] = c;
++        return list;
++    }
++    return null;
++}
++
++/// Whether every call of a parse names an offered tool (a parse with none, or none at all, is not).
++fn allOffered(a: Allocator, parsed: ?[]Call, known: anytype) Allocator.Error!bool {
++    const list = parsed orelse return false;
++    if (list.len == 0) return false;
++    for (list) |c| if ((try callName(a, c, known)) == null) return false;
++    return true;
++}
++
++const inner_tries = 4;
++
++fn insideValue(before: []const u8) bool {
++    var depth: isize = 0;
++    for (before) |ch| {
++        if (ch == '{') depth += 1 else if (ch == '}') depth -= 1;
++    }
++    if (depth > 0) return true;
++    const open_value = std.mem.lastIndexOf(u8, before, "<arg_value>");
++    if (open_value) |o| if (std.mem.lastIndexOf(u8, before, "</arg_value>")) |c| {
++        if (c < o) return true;
++    } else return true;
++    const open_param = std.mem.lastIndexOf(u8, before, "<parameter=");
++    if (open_param) |o| if (std.mem.lastIndexOf(u8, before, "</parameter>")) |c| {
++        if (c < o) return true;
++    } else return true;
++    return false;
++}
++fn lastOpener(text: []const u8, from: usize, before: usize) ?usize {
++    var last: ?usize = null;
++    var pos = from;
++    while (findCI(text[0..before], "<tool_call>", pos)) |s| : (pos = s + 1) last = s;
++    return last;
++}
+diff --git a/zig/src/server/tool_policy.zig b/zig/src/server/tool_policy.zig
+index 774cbc25..836e5a0b 100644
+--- a/zig/src/server/tool_policy.zig
++++ b/zig/src/server/tool_policy.zig
+@@ -111,10 +111,94 @@ pub const TextFilter = struct {
+     }
+ };
+ 
+-/// ``parallel_tool_calls: false`` keeps one call and hides call markup from streamed prose.
++
++/// TF_TOOL_CALL_GUARD's filter: every call envelope leaves the text (whole, or an unclosed one to the end) and the
++/// prose around it shows. No reply keeps a hidden envelope here, so nothing after it has to wait (TextFilter's defer).
++pub const GuardFilter = struct {
++    pending: std.ArrayList(u8) = .empty,
++    hidden: ?[]const u8 = null,
++    hid: bool = false, // an envelope was hidden (logged as `tool-call guard:`)
++
++    pub fn feed(f: *GuardFilter, a: Allocator, text: []const u8) Allocator.Error![]const u8 {
++        try f.pending.appendSlice(a, text);
++        var out: std.ArrayList(u8) = .empty;
++        while (f.pending.items.len > 0) {
++            const p = f.pending.items;
++            if (f.hidden) |name| {
++                const close = try std.mem.concat(a, u8, &.{ "</", name, ">" });
++                const at = std.ascii.findIgnoreCase(p, close) orelse {
++                    const keep = reply_text.charCount(close) - 1;
++                    const chars = reply_text.charCount(p);
++                    const tail = if (chars > keep) reply_text.afterChars(p, chars - keep) else p;
++                    try f.reset(a, tail);
++                    break;
++                };
++                f.hidden = null;
++                try f.reset(a, p[at + close.len ..]);
++                continue;
++            }
++            const start = std.mem.indexOfScalar(u8, p, '<') orelse {
++                try out.appendSlice(a, p);
++                f.pending.clearRetainingCapacity();
++                break;
++            };
++            try out.appendSlice(a, p[0..start]);
++            const rest = p[start..];
++            const end = std.mem.indexOfScalar(u8, rest, '>') orelse {
++                const name = rest[1..];
++                const colon = std.mem.indexOfScalar(u8, name, ':');
++                const possible = name.len == 0 or nameLike(name) or (colon != null and nameLike(name[0..colon.?]) and
++                    std.ascii.startsWithIgnoreCase("tool_call", name[colon.? + 1 ..]));
++                if (possible) {
++                    try f.reset(a, rest);
++                    break;
++                }
++                try out.append(a, '<');
++                try f.reset(a, rest[1..]);
++                continue;
++            };
++            const name = rest[1..end];
++            if (callTag(name)) {
++                f.hidden = try std.ascii.allocLowerString(a, name);
++                f.hid = true;
++            } else try out.appendSlice(a, rest[0 .. end + 1]);
++            try f.reset(a, rest[end + 1 ..]);
++        }
++        return out.items;
++    }
++
++    fn reset(f: *GuardFilter, a: Allocator, rest: []const u8) Allocator.Error!void {
++        const copy = try a.dupe(u8, rest);
++        f.pending.clearRetainingCapacity();
++        try f.pending.appendSlice(a, copy);
++    }
++
++    pub fn finish(f: *GuardFilter) []const u8 {
++        const tail = if (f.hidden != null) "" else f.pending.items;
++        f.pending = .empty;
++        return tail;
++    }
++};
++
++/// ``s`` without its call envelopes (whole ones, and an unclosed one to the end).
++pub fn hideCalls(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
++    var f: GuardFilter = .{};
++    const head = try f.feed(a, s);
++    return std.mem.concat(a, u8, &.{ head, f.finish() });
++}
++
++/// ``parallel_tool_calls: false`` keeps one call and hides call markup from streamed prose; ``guard``
++/// (TF_TOOL_CALL_GUARD, tool_guard.zig) hides it from a reply to a request that offers no tools.
+ pub const Policy = struct {
+     single: bool = false,
++    guard: bool = false,
++    drop_rejected: bool = false, // TF_TOOL_CALL_GUARD with tools offered: unoffered or malformed envelopes leave the reply
+     filter: TextFilter = .{},
++    guard_filter: GuardFilter = .{},
++
++    pub fn filtering(p: *const Policy) bool {
++        return p.single or p.guard;
++    }
+ 
+     pub fn maxCalls(p: *const Policy) ?usize {
+         return if (p.single) 1 else null;
+@@ -122,15 +206,17 @@ pub const Policy = struct {
+ 
+     /// Filters a str delta's text (dict deltas lose tool_calls and filter content), or passes it through.
+     pub fn text(p: *Policy, a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+-        return if (p.single) p.filter.feed(a, s) else s;
++        if (p.single) return p.filter.feed(a, s);
++        return if (p.guard) p.guard_filter.feed(a, s) else s;
+     }
+ 
+     pub fn flush(p: *Policy) []const u8 {
+-        return if (p.single) p.filter.finish() else "";
++        if (p.single) return p.filter.finish();
++        return if (p.guard) p.guard_filter.finish() else "";
+     }
+ 
+     pub fn content(p: *const Policy, a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+-        if (!p.single) return s;
++        if (!p.single) return if (p.guard) hideCalls(a, s) else s;
+         var f: TextFilter = .{};
+         const head = try f.feed(a, s);
+         return std.mem.concat(a, u8, &.{ head, f.finish() });
+diff --git a/zig/src/server/tool_stream.zig b/zig/src/server/tool_stream.zig
+index d449df1d..a559dbdf 100644
+--- a/zig/src/server/tool_stream.zig
++++ b/zig/src/server/tool_stream.zig
+@@ -19,6 +19,7 @@ const Value = json.Value;
+ const Allocator = std.mem.Allocator;
+ pub const TextFilter = tool_policy.TextFilter;
+ pub const Policy = tool_policy.Policy;
++pub const hideCalls = tool_policy.hideCalls;
+ const space = reply_text.isSpaceByte;
+ /// ``\s*<TAG=([^>\n]+)>\n?`` at the start of ``rest``: the name and the bytes matched.
+ fn opening(rest: []const u8, tag: []const u8, scanned: *usize) ?struct { name: []const u8, len: usize, newline: bool } {
+@@ -596,5 +597,6 @@ const wrap = @import("tool_parse.zig").wrapCalls;
+ 
+ test {
+     _ = @import("tool_stream_test.zig");
++    _ = @import("tool_guard.zig");
+     _ = @import("tool_stream_scale_test.zig");
+ }
