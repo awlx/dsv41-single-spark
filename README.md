@@ -41,7 +41,7 @@ TensorFold requires an API key for other addresses.
   A 262,144-token context needs 266,240 RoPE rows.
 - [GLM](glm-5.3-flash/): Build in `$tf` with `zig build -Dgpu=spark -Doptimize=fast -Dnvcc=/usr/local/cuda/bin/nvcc`.
   Use a separate prompt cache directory. Leave `TF_KV_SHARE` unset.
-  Treat the cache as cold after a restart.
+  Use the [GLM launcher](glm-5.3-flash/run-glm.sh) for the PDL and FP8 settings.
 - [Qwen](qwen3.8-flash-next/): Mount `$tf` instead of `$ROOT/src` at `/src`.
   Use `-Dversion=1.4.5 -j1` and [Dockerfile.v145](qwen3.8-flash-next/Dockerfile.v145).
   Use the same image tag for the build and the server, for example `qwen-flash-next:tf145`.
@@ -51,14 +51,14 @@ TensorFold requires an API key for other addresses.
 | Model | Code / prose decode (T=0, tok/s) | Cold prefill | Four streams (total tok/s) |
 |---|---:|---:|---:|
 | DeepSeek V4.1 Flash 1214 | 25.7 / 17.1 | 1,282 tok/s at 59,041 tokens | 35.6 |
-| GLM 5.3 Flash | 46.1 / 30.5 | 1,482 tok/s at 133,516 tokens | 58.8 |
+| GLM 5.3 Flash | 45.9 / 30.5 | 1,333 tok/s at 133,247 tokens | 58.5 |
 
 ## Model recipes and measurements by base revision
 
 | Directory | Model & Quant | Base TensorFold | Decode (code / prose, T=0) | Cold Prefill | Context & Slots | Quality (BenchLoop) |
 |---|---|---|---|---|---|---|
 | [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (`Mia-AiLab` EXL3 `2.9 bpw`, 199 GiB + 189 GiB NVMe Engram, TP=1 NVMe slab) | `daf238352321` + 26 patches | **27.5 / 17.8 tok/s** (peak 47.9 / 20.4) | **1,244–1,284 tok/s** @ 64K | 4 × 262K (1M KV pool) | **85.7** quality |
-| [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | `v1.4.1` (`2ff9f5c33d`) + 35 patches | **47.6 / 31.3 tok/s** | **1,395–1,469 tok/s** (2K–128K) | 4 × 524K (FP8 paged KV + 64 GiB disk cache) | **87.0** quality |
+| [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | `v1.4.5` (`c922e13982`) + 4 patches | **45.9 / 30.5 tok/s** | **1,333 tok/s** at 133,247 tokens | 4 slots, 524K window (FP8 paged KV + 64 GiB disk cache) | **87.2** quality |
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
 
 ## Security and licenses

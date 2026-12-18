@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GLM-5.3-Flash on one DGX Spark (GB10): TensorFold v1.4.1 + 20 patches, turboderp EXL3 sc_2.60bpw, DFlash2 drafter.
+# GLM-5.3-Flash on one DGX Spark (GB10): TensorFold v1.4.5, EXL3 sc_2.60bpw, DFlash2.
 # Local-native adaptation of the recorded container settings; runtime library setup is separate.
 set -euo pipefail
 BIN=${BIN:-$HOME/glm53/bin}                    # tensorfold-native and libtfgrammar.so
@@ -26,6 +26,8 @@ export TF_GLM_L2PF_SITES=f
 export TF_GLM_CHUNK_SOLO=2048
 export TF_CUDA_HOST_WFE=1
 export TF_GLM_INDEX_SHARE=1
+export TF_GLM_PDL=1 TF_EXL3_PDL=1
+export TF_GLM_PFDENSE_FP8_TC=0 TF_GLM_MLA_FP8_TC=1 TF_GLM_EXPERTS_FP8_TC=1
 export TF_GLM_ABSORB_MMA=1
 export TENSORFOLD_REPEAT_SAMPLING=2            # 2nd identical tool call in a row samples
 export TENSORFOLD_REPEAT_STOP=5                # 5th identical tool call in a row is refused

@@ -1,11 +1,9 @@
 # GLM-5.3-Flash on one DGX Spark with TensorFold
 
 This guide sets up GLM-5.3-Flash (321B MoE, about 17B active) on **one** NVIDIA DGX Spark (GB10, 128 GB unified
-memory). It uses the native Zig/CUDA server of [ashhart/TensorFold](https://github.com/ashhart/TensorFold) `v1.4.1`
-with 35 modular patches. An operator or a coding agent can follow these steps directly.
+memory). It uses the native Zig/CUDA server of [ashhart/TensorFold](https://github.com/ashhart/TensorFold) `v1.4.5`
+with four patches. An operator or a coding agent can follow these steps directly.
 
-The recorded deployment runs inside a CUDA 13.3 / NCCL 2.30 container. The portable `run-glm.sh` script reproduces the
-exact engine flags for a host-native installation.
 
 ## 1. What you get
 
@@ -13,16 +11,18 @@ exact engine flags for a host-native installation.
 |---|---|
 | Model | `turboderp/GLM-5.3-Flash-exl3`, branch `sc_2.60bpw` (EXL3 `mul1`, 101.5 GiB) |
 | Drafter | `incoai/GLM-5.3-Flash-DFlash2` (pinned revision: CC BY-NC-ND 4.0; see licenses below) |
-| Engine | TensorFold `v1.4.1` (`2ff9f5c33d`) + 35 modular patches (`0001`–`0035`) |
+| Engine | TensorFold `v1.4.5` (`c922e1398255155c76f7ea2505e6ff5b188db2cb`) + four patches (`0001`–`0004`) |
 | API | OpenAI-compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/metrics` |
-| Streams & KV | 4 concurrent slots, up to 524,288 tokens each; shared FP8 paged KV pool (`TF_KV_PAGES=on`, 1,116 × 512-row pages = 3.70 GiB / 571K concurrent tokens, 0 B padding) + 64 GiB NVMe disk tier |
-| Decode, one request | 47.6 tok/s code, 31.3 tok/s prose (T=0, exact card prompts) (512 tokens, thinking off, DFlash2 drafts) |
-| Decode, 1 / 2 / 4 requests | 29.6 / 43.6 / 62.1 tok/s aggregate (512-tok essays) |
-| Cold prefill | 1,395–1,469 tok/s flat from 2K to 128K (128K TTFT: 80.9 s; 1,575–1,637 tok/s e2e on 14K–69K needles) |
-| Quality | BenchLoop 87.0 quality / 81.3 overall (coding 93.8, dataextract 90.2); 9/9 needle retrieval PASS (300 to 69K tokens); `vision-check.py` 3/3 PASS |
-| Agent features | Streaming GLM tool deltas (`#5470`), cancelled-prefill retention (`#4420`), NVMe disk-tier conversation resume |
+| Context | 524,288 tokens per request. Four slots share one FP8 KV pool. |
+| Decode | 45.9 tok/s code, 30.5 tok/s prose. Mean of three 512-token runs at temperature 0 with thinking off. |
+| Concurrent throughput | 28.8 / 42.8 / 58.5 tok/s total for 1 / 2 / 4 requests |
+| Cold prefill | 133,247 tokens in 100.0 s to first token (1,333 tok/s) |
+| Disk restore | After restart, the server read 28,672 of 29,528 prompt tokens from NVMe in 479 ms. |
+| BenchLoop | 87.2 quality, 81.7 overall |
 
-![GLM-5.3-Flash benchmark card](card.svg) Single-device measurements on NVIDIA driver 580.196.07.
+[Raw timings](results.json) for build `77601d05c35e`.
+
+![GLM single-Spark benchmark](card.png)
 
 ## 2. Requirements
 
@@ -36,27 +36,23 @@ exact engine flags for a host-native installation.
 
 | File | Purpose |
 |---|---|
-| `0001`–`0010` | Native EXL3 `mul1` support on single-rank GLM (`TF_GLM_MTP_LAYER=0`, `TF_GLM_VISION_DIR`, F16→BF16 rounding, `exl3_split` sizing), MiaAI-Lab KDA WY prefill, DFlash2 vectorized attention & register top-16, and EXL3 `mul1` prompt kernels |
-| `0011`–`0018` | `TF_GLM_ABSORB_MMA=1`, strided `exl3_linear` output, whole-chunk `Pfdense`, specialized `mul1` grouped `k4`/`k5` decode, `k5_mul1_nsx` interleaved prompt, atomic Q16 routed down-projection, vectorized FP8 `chunks_wide` and `chunks_64_fp8`, vectorized `absorb_q`/`expand_v`, EXL3 PDL |
-| `0021`–`0035` | Mia 1210 TP=1 stack: `wc10`, `4×2` FWHT `pfdense`, hoisted `K2=5` + `L2::256B`, double-buffered KDA WY, 256-col L2-tiled atomic down, `cp.async` DFlash2, FP8 Tensor Core `QMMA.16832` MLA / routed `gu` / `Pfdense` (`TF_GLM_*_FP8_TC`), batched FP8 paged MLA decode + batched indexer, lazy-commit KDA multi-round deferred journal, calibrated `TP=1` `mul1` cost tables |
-| `0019`–`0020` | FP8 paged KV pool (`TF_KV_PAGES=on`), paged `kv8` snapshot layout, `TP=1` / `all_exl3` scratch trims, and `chunks_64_fp8_paged_direct` for all prefill rows `>= 64` |
-| `card.svg` | Full benchmark card (decode, cold prefill 3K–194K, concurrent 1/2/4, quality) |
+| `patches-v145/` | Apply 0001 (EXL3 and KDA), 0002 (CUDA), 0003 (agent guards), then 0004 (latent PDL waits). |
 | `chat-template-thinking-off.diff` | Patch for the checkpoint's `chat_template.jinja`: thinking-off handling and image tokens |
-| `run-glm.sh` | Start script with the measured `4 × 524K` FP8 paged KV settings |
+| `run-glm.sh` | Start script with the measured `4-slot` FP8 paged KV settings |
 | `glm53.service` | systemd user unit |
 | `check-glm.py` | Smoke test: prose log-probabilities, chat, math, tool call, code |
 | `vision-check.py` | Synthetic PNG data-URL OCR, shape, and counting checks (requires Pillow) |
 
 ## 4. Build
 
-Apply all 35 patches in order to TensorFold **`v1.4.1`**, commit **`2ff9f5c33d`**:
+Apply all four patches in order to TensorFold **`v1.4.5`**, commit **`c922e1398255155c76f7ea2505e6ff5b188db2cb`**:
 
 ```bash
 mkdir -p ~/glm53/bin && cd ~/glm53
 git clone https://github.com/awlx/dsv41-single-spark.git recipe
 git clone https://github.com/ashhart/TensorFold.git src && cd src
-git checkout --detach 2ff9f5c33d
-for p in ~/glm53/recipe/glm-5.3-flash/patches/00*.patch; do git apply --check "$p" && git apply "$p" || exit 1; done
+git checkout --detach c922e1398255155c76f7ea2505e6ff5b188db2cb
+for p in ~/glm53/recipe/glm-5.3-flash/patches-v145/00*.patch; do git apply --check "$p" && git apply "$p" || exit 1; done
 umask 022
 export ZIG_GLOBAL_CACHE_DIR=~/glm53/zig-cache
 zig build -Dgpu=spark -Doptimize=fast -Dnvcc=/usr/local/cuda/bin/nvcc -j12
@@ -106,8 +102,6 @@ cp ~/glm53/recipe/glm-5.3-flash/run-glm.sh ~/glm53/ && chmod +x ~/glm53/run-glm.
 ~/glm53/run-glm.sh                       # foreground; or install glm53.service
 ```
 
-Startup takes about 73 seconds and reports `model 104.92 GiB; 4 streams at once ... 1116 pages of 512 rows (3.70 GiB)
-as they need them (enough for 1 at a 524288-token window) ... 3.0 GiB reserve ... a 1.5 GiB prompt cache`. Then verify:
 
 ```bash
 python3 ~/glm53/recipe/glm-5.3-flash/check-glm.py http://127.0.0.1:8888
@@ -115,14 +109,18 @@ python3 -m pip install Pillow
 python3 ~/glm53/recipe/glm-5.3-flash/vision-check.py http://127.0.0.1:8888
 ```
 
-**Security:** the server has no API key by default. Keep `HOST=127.0.0.1`, or set `API_KEY_FILE` and network controls.
+Use `HOST=127.0.0.1` for local access. For LAN access, set `API_KEY_FILE` to a protected key file outside this repository. Non-loopback listeners require authentication.
 
 ## 8. Key settings
+
+The launcher enables `TF_GLM_PDL=1` and `TF_EXL3_PDL=1`. It enables FP8 Tensor Cores
+for MLA and experts (`TF_GLM_MLA_FP8_TC=1`, `TF_GLM_EXPERTS_FP8_TC=1`) and disables
+them for dense prefill (`TF_GLM_PFDENSE_FP8_TC=0`). Leave `TF_KV_SHARE` unset.
 
 | Setting | Value | Purpose |
 |---|---|---|
 | `--context 524288 --parallel 4` | | Up to 4 concurrent streams sharing the paged KV pool |
-| `--kv-cache fp8`, `TF_KV_PAGES=on` | | Shared 512-row FP8 KV pages (`3.40 MiB` each, `0 B` padding, 571K concurrent tokens) |
+| `--kv-cache fp8`, `TF_KV_PAGES=on` | | Shared 512-row FP8 KV pages (`3.40 MiB` each, `0 B` padding, shared capacity) |
 | `TF_GLM_OVERLAP_PIECES=1` | | Disables 3-piece multi-rank TP staging on `--tp 1` for full single-GPU prefill speed |
 | `TF_GLM_L2PF=1`, `TF_GLM_L2PF_SITES=f` | | L2 weight prefetch on decode gather sites |
 | `TF_GLM_ABSORB_MMA=1`, `TF_GLM_INDEX_SHARE=1`, `TF_CUDA_HOST_WFE=1` | | Tensor-core absorb/expand, shared DSA indexer tables, low-overhead host waits |
