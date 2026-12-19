@@ -63,12 +63,16 @@ TensorFold requires an API key for other addresses.
 | [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (`Mia-AiLab` EXL3 `2.9 bpw`, 199 GiB + 189 GiB NVMe Engram, TP=1 NVMe slab) | `daf238352321` + 26 patches | **27.5 / 17.8 tok/s** (peak 47.9 / 20.4) | **1,244–1,284 tok/s** @ 64K | 4 × 262K (1M KV pool) | **85.7** quality |
 | [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | `v1.4.5` (`c922e13982`) + 4 patches | **45.9 / 30.5 tok/s** | **1,333 tok/s** at 133,247 tokens | 4 slots, 524K window (FP8 paged KV + 64 GiB disk cache) | **87.2** quality |
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
+| [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4, linear MTP) | `8ee0dcfa1c48` + 1 combined patch | **65.45 / 49.57 tok/s** | **2,549 tok/s** at 131,067 tokens | 4 slots, 262,144-token window | — |
+
+Nano's sparse linear MTP benchmark reached **122.22 tok/s** across four concurrent requests, including time to first token.
 
 ## Security and licenses
 
 - Every launch script binds to `127.0.0.1` by default without authentication. Put an authenticated reverse proxy in
   front of the server before exposing it on a network.
 - All patches and scripts in this repository are licensed under **Apache-2.0** (matching TensorFold).
+- Nano weights use the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/LICENSE.md).
 - Model weights, drafters, and third-party dependencies keep their own licenses. Check each model card before use
   (notably `incoai/GLM-5.3-Flash-DFlash2` at the pinned revision is **CC BY-NC-ND 4.0**, and `Swift 1.5` uses the
   **Qwen Community License 1.0**).
