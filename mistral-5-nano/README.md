@@ -46,6 +46,15 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 ## Single-Spark measurements
 
+### Production cost5
+
+The card shows the production build with single-pass sampling and cost-aware
+MTP. The launcher in this directory uses the linear MTP baseline below.
+
+![Mistral 5 Nano cost5 benchmark on one DGX Spark](card.png)
+
+### Linear MTP baseline
+
 The sparse linear MTP benchmark used greedy decoding and 512 output tokens.
 These are reference measurements, not a benchmark of the packaged launcher.
 

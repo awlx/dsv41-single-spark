@@ -72,6 +72,8 @@ sampling probe improved from **39.79 to 51.89 tok/s (+30.4%)** with all 18
 output hashes unchanged. The linked public recipe contains the linear MTP
 baseline, not the cost5 optimizations.
 
+![Mistral 5 Nano cost5 benchmark on one DGX Spark](mistral-5-nano/card.png)
+
 ## Security and licenses
 
 - Every launch script binds to `127.0.0.1` by default without authentication. Put an authenticated reverse proxy in
