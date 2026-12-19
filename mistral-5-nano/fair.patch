@@ -1,0 +1,256 @@
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -48,7 +48,8 @@
+ 
+ pub const TokenCallback = *const fn (ctx: *anyopaque, tok_id: u32) void;
+ 
+-pub const MAX_PREFIX_ENTRIES: usize = 8;
++pub const MAX_PREFIX_ENTRIES: usize = 16;
++const snapshot_budget: usize = 4 * 1024 * 1024 * 1024;
+ 
+ test "sampled prefix reuse preserves the MTP boundary and reruns the final chunk" {
+     var ids = [_]u32{ 10, 11, 12, 13 };
+@@ -134,6 +135,7 @@
+     resume_offset: usize = 0,
+     slice_prefill: bool = false,
+     visual: ?*const @import("vision.zig").Prompt = null,
++    first_image: usize = 0,
+     visual_offset: usize = 0,
+     first_sampling: ?@import("lanes").Sampling = null,
+     sample_graphs: [8]?cuda.graph.Exec = @splat(null),
+@@ -1859,8 +1861,19 @@
+         const kv_copy_bytes = P * 528;
+         const D = cfg.dim;
+ 
++        const required = P * @sizeOf(u32) + cfg.num_gdp_layers * (st_stride + cq_stride + ck_stride + cv_stride) +
++            cfg.num_dsa_layers * (kv_copy_bytes + P * 132) + (if (has_mtp) kv_copy_bytes else 0) +
++            (if (save_mtp_h) D * 2 else 0) + (if (sampled_src != 0) D * 2 else 0);
++        if (required > snapshot_budget) return error.SnapshotTooLarge;
+         var pe = &self.prefix_cache[target_idx];
+         pe.clear(self.gpa);
++        while (@import("telemetry.zig").Cache.measure(&self.prefix_cache).bytes + required > snapshot_budget) {
++            var victim: ?*PrefixEntry = null;
++            for (&self.prefix_cache) |*entry| {
++                if (entry.used and (victim == null or entry.lru_tick < victim.?.lru_tick)) victim = entry;
++            }
++            (victim orelse return error.InvalidSnapshotAccounting).clear(self.gpa);
++        }
+ 
+         pe.tokens = try self.gpa.dupe(u32, tokens);
+         errdefer pe.clear(self.gpa);
+@@ -2038,12 +2051,14 @@
+         var restored_len: usize = self.resume_offset;
+         const sampled = self.first_sampling != null;
+         const shared = std.c.getenv("TF_NANO_SHARED_PREFIX") != null;
+-        const cacheable = self.visual == null and (!sampled or shared) and std.c.getenv("TF_NO_PREFIX_CACHE") == null;
++        // The MTP row at a cut also depends on the following token.
++        const safe_limit = if (self.visual == null) L else self.first_image -| 1;
++        const cacheable = safe_limit > 0 and (!sampled or shared) and std.c.getenv("TF_NO_PREFIX_CACHE") == null;
+         if (cacheable and self.resume_offset == 0) {
+             var best_idx: ?usize = null;
+             var best_len: usize = 0;
+             for (&self.prefix_cache, 0..) |*pe, idx| {
+-                if (pe.len > best_len and pe.reusable(prompt_ids, chunk_cap, need_mtp, sampled)) {
++                if (pe.len <= safe_limit and pe.len > best_len and pe.reusable(prompt_ids, chunk_cap, need_mtp, sampled)) {
+                     best_len = pe.len;
+                     best_idx = idx;
+                 }
+@@ -2142,7 +2157,9 @@
+             }
+             off += take;
+             // Save chunk-aligned checkpoint for shared document / system prompt prefixes!
+-            if (cacheable and !is_last and (off == chunk_cap or off == last_aligned or off == anchor) and off > restored_len) {
++            if (cacheable and !is_last and off <= safe_limit and off > restored_len and
++                (off == chunk_cap or off == last_aligned or off == anchor or off == safe_limit / chunk_cap * chunk_cap))
++            {
+                 self.savePrefixSnapshot(slot, prompt_ids[0..off], need_mtp, prompt_ids[off], false, 0, 0, false, 0) catch |err| {
+                     std.log.warn("Nano prefix snapshot at {d}: {s}", .{ off, @errorName(err) });
+                 };
+@@ -2155,7 +2172,7 @@
+                 return error.PrefillYield;
+             }
+         }
+-        if (cacheable and L > restored_len) {
++        if (cacheable and self.visual == null and L > restored_len) {
+             const last_row = (L - 1) % chunk_cap;
+             const src = if (need_mtp) self.d_mtp_h_in.ptr else self.d_normed.ptr;
+             self.savePrefixSnapshot(slot, prompt_ids, need_mtp, first_tok, true, first_tok, out_d1.*,
+--- a/zig/src/families/mistral5/native.zig
++++ b/zig/src/families/mistral5/native.zig
+@@ -20,8 +20,11 @@
+     cancelled: std.atomic.Value(bool) = .init(false),
+     stopped: bool = false,
+ 
+-    fn prefilled(ptr: *anyopaque, cached: usize) void {
++    prefill_seconds: ?f64 = null,
++
++    fn prefilled(ptr: *anyopaque, cached: usize, ns: u64) void {
+         const p: *Pending = @ptrCast(@alignCast(ptr));
++        p.prefill_seconds = @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
+         p.sink.event(p.sink.ctx, p.id, &.{ .prefilled = @intCast(cached) });
+     }
+     fn isCancelled(ptr: *anyopaque) bool {
+@@ -53,7 +56,7 @@
+         const reason: api.Reason = if (p.cancelled.load(.acquire)) .cancelled else if (failed) .failed else if (p.stopped) .stop else .length;
+         p.sink.event(p.sink.ctx, p.id, &.{ .finished = .{
+             .reason = reason,
+-            .stats = .{ .drafted = drafted, .accepted = accepted },
++            .stats = .{ .drafted = drafted, .accepted = accepted, .prefill_seconds = p.prefill_seconds },
+             .message = if (failed) "Mistral 5 CUDA worker failed" else "",
+         } });
+         p.generated.deinit(h.gpa);
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -211,7 +211,7 @@
+         ctx: *anyopaque,
+         token: *const fn (*anyopaque, u32) bool,
+         cancelled: *const fn (*anyopaque) bool,
+-        prefilled: *const fn (*anyopaque, usize) void,
++        prefilled: *const fn (*anyopaque, usize, u64) void,
+         finish: *const fn (*anyopaque, bool, usize, usize) void,
+     } = null,
+     drafts: bool = true,
+@@ -228,6 +228,8 @@
+ const SlotState = struct {
+     active: bool = false,
+     prefilling: bool = true,
++    prefill_ns: u64 = 0,
++    prepared: ?vision.Prompt = null,
+     cursor: usize = 0,
+     restored: usize = 0,
+     job: *Job = undefined,
+@@ -281,6 +283,8 @@
+     }
+ 
+     fn finish(self: *SlotState, gpa: Allocator, failed: bool) void {
++        if (self.prepared) |*img| img.deinit();
++        self.prepared = null;
+         if (self.index) |idx| gpa.destroy(idx);
+         self.index = null;
+         if (self.policy.rounds > 0 and std.c.getenv("TF_NANO_DECODE_STATS") != null) {
+@@ -343,6 +347,8 @@
+     const K_cfg: usize = if (use_mtp) @min(@max(st.mtp_depth, 1), 7) else 0;
+ 
+     var slots: [MAX_SLOTS]SlotState = @splat(SlotState{});
++    var next_slice: usize = 0;
++    var decode_until: u64 = 0;
+ 
+     while (true) {
+         if (st.closing.load(.acquire)) {
+@@ -409,12 +415,26 @@
+                 continue;
+             };
+         }
+-        for (slots[0..max_slots], 0..) |*sl, s| {
++        const decoding = for (slots[0..max_slots]) |*sl| {
++            if (sl.active and !sl.prefilling) break true;
++        } else false;
++        // At most one fixed-shape slice per turn. Give active decoders a
++        // bounded burst between slices, without delaying a lone prefill.
++        const start_slot = next_slice;
++        for (0..max_slots) |i| {
++            const s = (start_slot + i) % max_slots;
++            const sl = &slots[s];
+             if (!sl.active or !sl.prefilling) continue;
++            const long = sl.job.prompt_ids.len > eng.max_batch;
++            if (long and decoding and telemetry.now() < decode_until) continue;
++            next_slice = (s + 1) % max_slots;
++            defer {
++                if (long) decode_until = telemetry.now() + 150 * std.time.ns_per_ms;
++            }
+             const job = sl.job;
+             const do_mtp_pf = job.max_tokens > 1 and job.drafts and use_mtp;
+             eng.resume_offset = sl.cursor;
+-            eng.slice_prefill = job.images.len == 0 and job.prompt_ids.len > eng.max_batch;
++            eng.slice_prefill = long;
+             defer {
+                 eng.resume_offset = 0;
+                 eng.slice_prefill = false;
+@@ -429,27 +449,32 @@
+                 st.stats.cache = cache;
+                 st.queue_mu.unlock();
+             }
+-            const first_tok = prefill(st, s, job, do_mtp_pf, &d1) catch |err| {
++            const first_tok = prefill(st, s, sl, do_mtp_pf, &d1) catch |err| {
+                 if (err == error.PrefillYield) {
++                    sl.prefill_ns += telemetry.now() - started;
+                     if (sl.cursor == 0) sl.restored = eng.last_restored;
+                     sl.cursor = eng.resume_offset;
+                     st.queue_mu.lock();
+                     job.live.prompt = @intCast(sl.cursor);
+                     st.stats.prefill(telemetry.now(), started, before, sl.cursor, sl.restored);
+                     st.queue_mu.unlock();
+-                    continue;
++                    break;
+                 }
++                eng.stream.synchronize() catch |sync_err| std.log.err("prefill sync: {s}", .{@errorName(sync_err)});
+                 std.log.err("Mistral prefill failed: {s}", .{@errorName(err)});
+                 sl.finish(st.gpa, true);
+                 continue;
+             };
++            sl.prefill_ns += telemetry.now() - started;
++            if (sl.prepared) |*img| img.deinit();
++            sl.prepared = null;
+             sl.prefilling = false;
+             if (sl.cursor == 0) sl.restored = eng.last_restored;
+             st.queue_mu.lock();
+             job.live.prompt = @intCast(job.prompt_ids.len);
+             st.stats.prefill(telemetry.now(), started, before, job.prompt_ids.len, sl.restored);
+             st.queue_mu.unlock();
+-            if (job.native) |cb| cb.prefilled(cb.ctx, sl.restored);
++            if (job.native) |cb| cb.prefilled(cb.ctx, sl.restored, sl.prefill_ns);
+             if (job.max_tokens == 0) {
+                 sl.finish(st.gpa, false);
+                 continue;
+@@ -464,6 +489,7 @@
+             if (emitTokenForSlot(st, sl, first_tok)) {
+                 sl.finish(st.gpa, false);
+             }
++            if (long) break;
+         }
+ 
+         var act_slots: [MAX_SLOTS]usize = undefined;
+@@ -712,11 +738,28 @@
+     }
+ }
+ 
+-fn prefill(st: *ServerState, slot: usize, job: *Job, mtp: bool, d1: *u32) !u32 {
++fn prefill(st: *ServerState, slot: usize, sl: *SlotState, mtp: bool, d1: *u32) !u32 {
++    const job = sl.job;
+     const eng = st.eng;
+     eng.first_sampling = job.sampling;
+     defer eng.first_sampling = null;
+     if (job.images.len == 0) return eng.prefillPromptSlot(slot, job.prompt_ids, mtp, d1);
++    if (sl.prepared == null) sl.prepared = try prepareImages(st, job);
++    const prepared = &sl.prepared.?;
++    if (prepared.ids.len != job.prompt_ids.len) return error.BadImageRange;
++    eng.visual = prepared;
++    eng.first_image = job.images[0].at;
++    defer {
++        eng.visual = null;
++        eng.first_image = 0;
++    }
++    const result = try eng.prefillPromptSlot(slot, prepared.ids, mtp, d1);
++    try eng.stream.synchronize();
++    return result;
++}
++
++fn prepareImages(st: *ServerState, job: *Job) !vision.Prompt {
++    const eng = st.eng;
+     const tower = st.tower orelse return error.NoVisionTower;
+     var images = try st.gpa.alloc(vision.Image, job.images.len);
+     defer st.gpa.free(images);
+@@ -736,12 +779,7 @@
+         offset = img.at + img.tokens;
+     }
+     try compact.appendSlice(st.gpa, job.prompt_ids[offset..]);
+-    var prepared = try vision.prepare(st.gpa, tower, compact.items, images, eng.stream, eng.max_seq);
+-    defer prepared.deinit();
+-    if (prepared.ids.len != job.prompt_ids.len) return error.BadImageRange;
+-    eng.visual = &prepared;
+-    defer eng.visual = null;
+-    return eng.prefillPromptSlot(slot, prepared.ids, mtp, d1);
++    return vision.prepare(st.gpa, tower, compact.items, images, eng.stream, eng.max_seq);
+ }
+ 
+ fn readHttpRequest(gpa: Allocator, fd: c_int) ![]u8 {

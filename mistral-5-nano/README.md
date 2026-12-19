@@ -24,6 +24,7 @@ git apply --index --whitespace=error "$recipe/nano.patch"
 git apply --index --whitespace=error "$recipe/speed.patch"
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
 git apply --index --whitespace=error "$recipe/reuse.patch"
+git apply --index --whitespace=error "$recipe/fair.patch"
 zig test "$recipe/speed-policy.zig" -j1
 nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a \
   -x cu -shared -Xcompiler -fPIC "$recipe/df-sample.cuh" -o "$ROOT/sample.so"
@@ -50,17 +51,43 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"mistral-5-nano","messages":[{"role":"user","content":"What is 17 times 23?"}],"max_tokens":256}'
 ```
 
-## Single-Spark measurements
-
-### Production cost5 with prefix reuse
+## Fair prefill and prefix reuse
 
 The launcher uses single-pass sampled verification and adjusts MTP depth from
 1 to 5. The GPU sampler handles top-k 1–32. Other top-k values use the CPU
 selector. The sampler uses the target model. No separate drafter is required.
 
-The reuse patch needs no extra flags. It samples from the saved target row
-with the current request's seed. Rates are
-in tokens per second. The four-request total includes first-token latency.
+Keep the cost5 flags unchanged. The fair build:
+
+- Reuses text only if the checkpoint and the next token precede the first image.
+- Runs long prefill slices in round-robin order. Active decoders get a 150 ms
+  window between slices. This is not a limit on the stream gap.
+- Keeps up to 16 snapshots within 4 GiB.
+- Sums active prefill slices for each completed request. This excludes time
+  spent waiting between slices.
+
+### Synthetic checks
+
+Start a fresh server with `bash serve.sh`. With no other traffic, run
+`python3 fair-test.py` from this directory in another shell. The test uses
+the standard library and generates its own images. It checks retention,
+prefill counters, image isolation and stream progress.
+
+Three 9,743-token prompts used red, blue and red images. All answers were
+correct. Each repeat reused 8,192 text tokens. Prefill fell from 3.56 s to
+0.73 s. With two concurrent long prefills, the largest gap across 256 stream
+events was 2.92 s. The test requires a gap below 6 s.
+
+In a separate 828-token synthetic probe, time to first token fell from
+834 ms to 7.8 ms on repeat. The prefill histogram counted both requests.
+All 32 output hashes matched the reuse build. Ten HTTP checks passed.
+A 262,136-token request completed with three other slots active.
+These probes do not measure application performance.
+
+## Single-Spark measurements without fair.patch
+
+The stock cards below do not measure the fair build. Rates are in tokens
+per second. The four-request total includes first-token latency.
 The separate sampled probe reports the median of three 256-token requests
 at temperature 0.7, top-k 20, with seeds 42, 72 and 102.
 
@@ -89,7 +116,8 @@ output hashes. Ten HTTP checks passed. A 262,136-token request completed
 with three other streams active.
 
 To reproduce the 14 cache cases, use two clean builds. For the reference,
-omit only the `reuse.patch` step. Use the same weights and flags. Start
+omit `reuse.patch` and `fair.patch`. For the comparison, omit only
+`fair.patch`. Use the same weights and flags. Start
 each server with an empty in-memory cache and no other traffic. The test
 checks global counters. Run these commands from the recipe in a second shell:
 

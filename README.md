@@ -65,7 +65,12 @@ TensorFold requires an API key for other addresses.
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
 | [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4) | `8ee0dcfa1c48` + cost5 + reuse | **66.23 / 50.81 tok/s** | **2,871.49 / 2,541.39 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
 
-Nano uses **cost5 + prefix reuse**. Four requests reached **122.22 tok/s**
+The [Nano fair build](mistral-5-nano/#fair-prefill-and-prefix-reuse) uses
+the same MXFP4 weights and cost5 flags. In a synthetic red/blue/red test,
+each repeat reused 8,192 text tokens before the image. All colours were correct.
+
+The Nano row and stock card measure **cost5 + reuse without fair.patch**.
+Four requests reached **122.22 tok/s**
 in total. A separate seeded sampling probe reached **52.35 tok/s**.
 In a [synthetic tool-prompt test](mistral-5-nano/#synthetic-prefix-test),
 time to first token fell from 3.328 s to 25 ms for an exact 98,070-token
