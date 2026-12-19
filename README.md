@@ -69,8 +69,12 @@ The production Nano build uses **cost5**: single-pass sampled verification and
 cost-aware MTP with a five-token ceiling. Four concurrent requests reached
 **122.21 tok/s** total, including time to first token. A separate seeded
 sampling probe improved from **39.79 to 51.89 tok/s (+30.4%)** with all 18
-output hashes unchanged. The linked public recipe contains the linear MTP
-baseline, not the cost5 optimizations.
+output hashes unchanged.
+
+**[Repeat on the same cost5 build](mistral-5-nano/card-repeat.png):**
+65.47 / 50.90 tok/s for code / prose, 2,861.64 / 2,543.95 tok/s for 8K / 128K
+prefill and 117.81 tok/s across four requests. The separate sampled probe
+reached 52.39 tok/s.
 
 ![Mistral 5 Nano cost5 benchmark on one DGX Spark](mistral-5-nano/card.png)
 

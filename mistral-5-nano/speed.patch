@@ -1,0 +1,219 @@
+diff --git a/zig/src/families/mistral5/engine.zig b/zig/src/families/mistral5/engine.zig
+index d429bfb9..d448c3f9 100644
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -133,6 +133,9 @@ pub const Engine = struct {
+     visual: ?*const @import("vision.zig").Prompt = null,
+     visual_offset: usize = 0,
+     first_sampling: ?@import("lanes").Sampling = null,
++    sample_graphs: [8]?cuda.graph.Exec = @splat(null),
++    sample_lib: ?std.DynLib = null,
++    sample_fn: ?SampleFn = null,
+     prefix_cache: [MAX_PREFIX_ENTRIES]PrefixEntry = @splat(PrefixEntry{}),
+     prefix_lru_clock: u64 = 0,
+     prefix_hits: u64 = 0,
+@@ -374,6 +377,11 @@ pub const Engine = struct {
+             .d_f32_tmp = try cuda.DeviceBuffer.alloc(driver, max_batch * cfg.num_residuals * D * @sizeOf(f32)),
+         };
+         try eng.reset();
++        if (std.c.getenv("TF_NANO_SAMPLE_ONCE") != null) {
++            errdefer eng.deinit();
++            eng.sample_lib = try std.DynLib.open("/nano/sample.so");
++            eng.sample_fn = eng.sample_lib.?.lookup(SampleFn, "nano_sample_rows") orelse return error.MissingSampler;
++        }
+         return eng;
+     }
+ 
+@@ -381,6 +389,8 @@ pub const Engine = struct {
+         for (&self.prefix_cache) |*pe| pe.clear(self.gpa);
+         if (self.m1_graph_exec) |*ge| ge.deinit();
+         for (&self.verify_graphs) |*vg| if (vg.*) |*ge| ge.deinit();
++        for (&self.sample_graphs) |*vg| if (vg.*) |*ge| ge.deinit();
++        if (self.sample_lib) |*lib| lib.close();
+         for (&self.mtp_graphs) |*mg| if (mg.*) |*ge| ge.deinit();
+         for (&self.batch_direct_graphs) |*bg| if (bg.*) |*ge| ge.deinit();
+         for (&self.batch_mtp1_graphs) |*bg| if (bg.*) |*ge| ge.deinit();
+@@ -1138,7 +1148,7 @@ pub const Engine = struct {
+         try k.copySlotSnapU16(self.gdp_conv_v_snap.ptr, self.gdp_conv_v.ptr, slot, 8, 0, self.max_slots, 3 * gdp_v_dim, cfg.num_gdp_layers, self.stream);
+     }
+ 
+-    fn captureGraph(self: *Engine, comptime kind: enum { m1, m4_verify, mtp_t }, mtp_t: usize) !cuda.graph.Exec {
++    fn captureGraph(self: *Engine, comptime kind: enum { m1, m4_verify, sample_verify, mtp_t }, mtp_t: usize) !cuda.graph.Exec {
+         try cuda.graph.beginCapture(self.stream, .thread_local);
+         errdefer {
+             if (cuda.graph.endCapture(self.stream)) |gv| {
+@@ -1149,6 +1159,7 @@ pub const Engine = struct {
+         switch (kind) {
+             .m1 => try self.enqueueForward(1, false, null),
+             .m4_verify => try self.enqueueForward(mtp_t, true, null),
++            .sample_verify => try self.enqueueForwardEx(mtp_t, true, false, null),
+             .mtp_t => try self.enqueueMtp(mtp_t),
+         }
+         var g = try cuda.graph.endCapture(self.stream);
+@@ -1202,8 +1213,54 @@ pub const Engine = struct {
+     }
+ 
+     // The fast greedy head prunes logits. Recompute a complete target row for
+-    // sampling, with the same GEMV shape for solo and batched verification.
++    // sampling. Keep this graph separate: greedy graphs produce pruned logits.
++    const SampleRule = extern struct { base: u64, temperature: f64, top_p: f64, min_log: f64, k: c_int, pad: c_int = 0 };
++    const SampleFn = *const fn (abi.DevicePtr, [*]const SampleRule, abi.DevicePtr, c_int, abi.Stream) callconv(.c) c_int;
++
++    fn drawGpu(self: *Engine, row: usize, position: usize, sampling: @import("lanes").Sampling, out: []u32) !bool {
++        const sample = self.sample_fn orelse return false;
++        if (sampling.top_k == 0 or sampling.top_k > 32 or sampling.temperature <= 0 or self.cfg.vocab_size != 262144) return false;
++        if (out.len == 0 or out.len > 8) return error.InvalidSampleWindow;
++        var rules: [8]SampleRule = undefined;
++        for (0..out.len) |i| rules[i] = .{
++            .base = @import("lanes").sampling.keyBase(sampling.seed, position + i),
++            .temperature = sampling.temperature, .top_p = sampling.top_p,
++            .min_log = sampling.minLog(), .k = @intCast(sampling.top_k),
++        };
++        const dim = self.cfg.dim;
++        try self.k.linear(self.d_normed.ptr + row * dim * 2, self.w.lm_head, self.d_logits.ptr, out.len, self.cfg.vocab_size, dim, true, self.stream);
++        const rc = sample(self.d_logits.ptr, &rules, self.d_argmax.ptr, @intCast(out.len), self.stream.handle);
++        if (rc != 0) return error.GpuSampleFailed;
++        const ids = self.h_arg_pin.slice(u32)[0..out.len];
++        try self.d_argmax.downloadAsync(0, std.mem.sliceAsBytes(ids), self.stream.handle);
++        try self.stream.synchronize();
++        for (ids) |id| if (id >= self.cfg.vocab_size) return error.InvalidSample;
++        @memcpy(out, ids);
++        return true;
++    }
++
++    pub fn verifySample(self: *Engine, toks: []const u32, pos: usize, generated: usize, sampling: @import("lanes").Sampling, out: []u32) !void {
++        const n = toks.len;
++        if (n == 0 or n > 8 or n != out.len) return error.InvalidSampleWindow;
++        const graph = &self.sample_graphs[n - 1];
++        if (self.use_graphs and graph.* == null) graph.* = try self.captureGraph(.sample_verify, n);
++        const ids = self.h_tok_pin.slice(i32)[0..n];
++        for (ids, toks) |*dst, id| dst.* = @intCast(id);
++        const offset = &self.h_pos_pin.slice(i32)[0];
++        offset.* = @intCast(pos);
++        try self.d_tok_ids.uploadAsync(0, std.mem.sliceAsBytes(ids), self.stream.handle);
++        try self.d_seq_pos.uploadAsync(0, std.mem.asBytes(offset), self.stream.handle);
++        if (graph.*) |*g| try g.launchOn(self.stream) else try self.enqueueForwardEx(n, true, false, null);
++        if (try self.drawGpu(0, generated, sampling, out)) return;
++        for (out, 0..) |*pred, i| {
++            pred.* = try self.draw(i, generated + i, sampling);
++            if (i + 1 == n or pred.* != toks[i + 1]) break;
++        }
++    }
++
+     pub fn draw(self: *Engine, row: usize, position: usize, sampling: @import("lanes").Sampling) !u32 {
++        var result: [1]u32 = undefined;
++        if (try self.drawGpu(row, position, sampling, &result)) return result[0];
+         const vocab = self.cfg.vocab_size;
+         const dim = self.cfg.dim;
+         const logits = try self.gpa.alloc(f32, vocab);
+@@ -2026,13 +2083,16 @@ pub const Engine = struct {
+             try self.d_tok_ids.uploadAsync(0, std.mem.sliceAsBytes(ids_i32[0..take]), self.stream.handle);
+             try self.d_seq_pos.uploadAsync(0, std.mem.asBytes(&pos_i32), self.stream.handle);
+             self.visual_offset = off;
+-            try self.enqueueForwardSlot(slot, take, false, is_last, null);
++            try self.enqueueForwardSlot(slot, take, false, is_last and !sampled, null);
+             if (is_last) {
+-                try self.stream.synchronize();
+-                var next_id: i32 = 0;
+-                try self.d_argmax.download(0, std.mem.asBytes(&next_id));
+-                first_tok = @intCast(next_id);
+-                if (self.first_sampling) |s| first_tok = try self.draw(take - 1, 0, s);
++                if (self.first_sampling) |s| {
++                    first_tok = try self.draw(take - 1, 0, s);
++                } else {
++                    try self.stream.synchronize();
++                    var next_id: i32 = 0;
++                    try self.d_argmax.download(0, std.mem.asBytes(&next_id));
++                    first_tok = @intCast(next_id);
++                }
+             }
+             if (need_mtp) {
+                 for (0..take - 1) |i| mtp_toks[i] = prompt_ids[off + i + 1];
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 92e9d0f3..24273a0c 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -240,6 +240,9 @@ const SlotState = struct {
+     hist: std.ArrayListUnmanaged(u32) = .empty,
+     index: ?*decode.Index = null,
+     policy: decode.Policy = .{},
++    cost: @import("speed-policy.zig").Policy = .{},
++    timed: bool = false,
++    draft_ns: u64 = 0,
+     tool: decode.Tool = .{},
+ 
+     fn propose(self: *SlotState, st: *ServerState, accepted: []const u32, pos: usize, ceiling: usize) !void {
+@@ -267,9 +270,11 @@ const SlotState = struct {
+             if (copy.tool) self.policy.tool_rounds += 1;
+             return;
+         }
+-        const depth = @min(ceiling, self.policy.depth, budget);
++        const depth = if (self.timed) self.cost.choose(@min(ceiling, budget)) else @min(ceiling, self.policy.depth, budget);
++        const started = telemetry.now();
+         try eng.runMtpDraftChain(accepted, eng.d_normed.ptr, pos, depth, self.drafts[0..depth]);
+         self.cur_K = self.policy.extend(self.drafts[0..depth], copy, budget);
++        self.draft_ns = if (self.timed and self.cur_K == depth and budget >= ceiling) telemetry.now() -| started else 0;
+         if (self.cur_K > depth) {
+             @memcpy(self.drafts[0..self.cur_K], copy.ids[0..self.cur_K]);
+         }
+@@ -391,6 +396,7 @@ pub fn schedulerMain(st: *ServerState) void {
+             };
+             sl.hist.appendSliceAssumeCapacity(job.prompt_ids);
+             sl.policy.depth = @min(3, K_cfg);
++            sl.timed = std.c.getenv("TF_NANO_COST") != null;
+             sl.policy.backoff = std.c.getenv("TF_NANO_COPY_BACKOFF") != null;
+             if (job.drafts and use_mtp) sl.tool = decode.Tool.init(st.tok, job.prompt_ids) catch |err| {
+                 std.log.err("tool prewarm: {s}", .{@errorName(err)});
+@@ -500,24 +506,19 @@ pub fn schedulerMain(st: *ServerState) void {
+             const verify_pos = sl.seq_pos;
+             var t_v0: std.c.timespec = undefined;
+             if (probe_on) _ = std.c.clock_gettime(.MONOTONIC, &t_v0);
+-            eng.runVerifyK(vin[0..V_cur], verify_pos, preds[0..V_cur]) catch {
+-                sl.finish(st.gpa, true);
+-                continue;
+-            };
+-
++            const verify_start = telemetry.now();
+             if (sl.job.sampling) |sampling| {
+-                var bad = false;
+-                for (0..V_cur) |i| {
+-                    preds[i] = eng.draw(i, sl.job.n_gen + i, sampling) catch {
+-                        bad = true;
+-                        break;
+-                    };
+-                    if (i == K_cur or preds[i] != sl.drafts[i]) break;
+-                }
+-                if (bad) {
++                eng.verifySample(vin[0..V_cur], verify_pos, sl.job.n_gen, sampling, preds[0..V_cur]) catch |err| {
++                    std.log.err("sample verification: {s}", .{@errorName(err)});
+                     sl.finish(st.gpa, true);
+                     continue;
+-                }
++                };
++            } else {
++                eng.runVerifyK(vin[0..V_cur], verify_pos, preds[0..V_cur]) catch |err| {
++                    std.log.err("greedy verification: {s}", .{@errorName(err)});
++                    sl.finish(st.gpa, true);
++                    continue;
++                };
+             }
+             var k_match: usize = 0;
+             while (k_match < K_cur and preds[k_match] == sl.drafts[k_match]) : (k_match += 1) {}
+@@ -556,6 +557,9 @@ pub fn schedulerMain(st: *ServerState) void {
+                 const t2_hit: u32 = if (t1_hit == 0 and eng.probe_has_top2 and preds[0] == eng.probe_top2) 1 else 0;
+                 std.debug.print("[PROBE] V={d} acc={d} v_ms={d:.2} t1={d} t2={d} m0={d:.2} pos={d}\n", .{ V_cur, n_accept, v_ms, t1_hit, t2_hit, eng.probe_m0, verify_pos });
+             }
++            if (sl.draft_ns > 0 and K_cur == sl.cur_K and !sl.policy.copied)
++                sl.cost.observe(K_cur, k_match, sl.draft_ns + (telemetry.now() -| verify_start));
++            sl.draft_ns = 0;
+             sl.policy.observe(K_cur, k_match, K_cfg);
+             sl.propose(st, accepted[0..n_accept], verify_pos, K_cfg) catch |err| {
+                 std.log.err("Nano draft proposal failed: {s}", .{@errorName(err)});
+@@ -584,6 +588,7 @@ pub fn schedulerMain(st: *ServerState) void {
+             for (0..act_n) |b| {
+                 const sl = &slots[act_slots[b]];
+                 last_toks[b] = sl.last_tok;
++                sl.draft_ns = 0;
+                 d1s[b] = sl.drafts[0];
+                 pos_arr[b] = sl.seq_pos;
+                 sl.need_init_extra_drafts = false;

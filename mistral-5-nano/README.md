@@ -1,7 +1,7 @@
 # Mistral 5 Nano Preview on one DGX Spark
 
 Run NemoChonk Nano 95B-A7B with the original MXFP4 weights on a 128 GB
-GB10. The patch includes CUDA attention, sparse decode, linear MTP,
+GB10. The cost5 recipe includes CUDA attention, sparse decode, adaptive MTP,
 in-memory prefix reuse and TensorFold metrics. Four request slots share
 the available memory. The per-request context limit is 262,144 tokens.
 
@@ -21,6 +21,11 @@ cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
 git apply --index --whitespace=error "$recipe/nano.patch"
+git apply --index --whitespace=error "$recipe/speed.patch"
+cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
+zig test "$recipe/speed-policy.zig" -j1
+nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a \
+  -x cu -shared -Xcompiler -fPIC "$recipe/df-sample.cuh" -o "$ROOT/sample.so"
 zig build native -Dsm=121 -Dnvcc="$(command -v nvcc)" -Doptimize=ReleaseSmall -Dstrip=true -j1
 nvcc -O3 -arch=sm_121a --fatbin -include zig/src/families/mistral5/vision.cuh \
   zig/kernels/cuda/m5_kernels.cu -o "$ROOT/fatbin/m5_kernels.fatbin"
@@ -48,10 +53,31 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 ### Production cost5
 
-The card shows the production build with single-pass sampling and cost-aware
-MTP. The launcher in this directory uses the linear MTP baseline below.
+The launcher uses single-pass sampled verification and adjusts MTP depth from
+1 to 5. The GPU sampler handles top-k 1–32. Other top-k values use the CPU
+selector. The sampler uses the target model. No separate drafter is required.
+
+Both runs used the same binary, sampler, CUDA kernels and flags. Rates are
+in tokens per second. The four-request total includes first-token latency.
+The separate sampled probe reports the median of three 256-token requests
+at temperature 0.7, top-k 20, with seeds 42, 72 and 102.
+
+| Run | Code | Prose | 8K prefill | 128K prefill | Four requests | Sampled probe |
+|---|---:|---:|---:|---:|---:|---:|
+| [Original](card.png) | 66.23 | 50.61 | 2,870.37 | 2,550.61 | 122.21 | 51.89 |
+| [Repeat](card-repeat.png) | 65.47 | 50.90 | 2,861.64 | 2,543.95 | 117.81 | 52.39 |
+
+The repeat matched all 18 reference output hashes and passed ten HTTP checks.
+A 262,136-token request completed with three other streams active.
 
 ![Mistral 5 Nano cost5 benchmark on one DGX Spark](card.png)
+
+<details>
+<summary>Repeat measurement on the same cost5 build</summary>
+
+![Mistral 5 Nano cost5 repeat](card-repeat.png)
+
+</details>
 
 ### Linear MTP baseline
 
