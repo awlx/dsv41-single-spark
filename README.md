@@ -1,8 +1,11 @@
 # Single-DGX-Spark TensorFold Recipes
 
-Native Zig/CUDA patches, build instructions, and launch scripts for serving three frontier open-weight MoE models on a
+Native Zig/CUDA patches, build instructions, and launch scripts for serving four open-weight MoE models on a
 single **NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with
 [ashhart/TensorFold](https://github.com/ashhart/TensorFold).
+
+For [Mistral 5 Nano Preview](./mistral-5-nano/), use the pinned TensorFold
+commit and build instructions in its guide, not the v1.4.5 commands below.
 
 ## TensorFold v1.4.5 source ports
 
