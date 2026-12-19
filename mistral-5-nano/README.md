@@ -23,6 +23,7 @@ git checkout --detach FETCH_HEAD
 git apply --index --whitespace=error "$recipe/nano.patch"
 git apply --index --whitespace=error "$recipe/speed.patch"
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
+git apply --index --whitespace=error "$recipe/reuse.patch"
 zig test "$recipe/speed-policy.zig" -j1
 nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a \
   -x cu -shared -Xcompiler -fPIC "$recipe/df-sample.cuh" -o "$ROOT/sample.so"
@@ -51,29 +52,58 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 ## Single-Spark measurements
 
-### Production cost5
+### Production cost5 with prefix reuse
 
 The launcher uses single-pass sampled verification and adjusts MTP depth from
 1 to 5. The GPU sampler handles top-k 1–32. Other top-k values use the CPU
 selector. The sampler uses the target model. No separate drafter is required.
 
-Both runs used the same binary, sampler, CUDA kernels and flags. Rates are
+The reuse patch needs no extra flags. It samples from the saved target row
+with the current request's seed. Rates are
 in tokens per second. The four-request total includes first-token latency.
 The separate sampled probe reports the median of three 256-token requests
 at temperature 0.7, top-k 20, with seeds 42, 72 and 102.
 
 | Run | Code | Prose | 8K prefill | 128K prefill | Four requests | Sampled probe |
 |---|---:|---:|---:|---:|---:|---:|
+| [Cost5 + reuse](card-reuse.png) | 66.23 | 50.81 | 2,871.49 | 2,541.39 | 122.22 | 52.35 |
 | [Original](card.png) | 66.23 | 50.61 | 2,870.37 | 2,550.61 | 122.21 | 51.89 |
 | [Repeat](card-repeat.png) | 65.47 | 50.90 | 2,861.64 | 2,543.95 | 117.81 | 52.39 |
 
-The repeat matched all 18 reference output hashes and passed ten HTTP checks.
-A 262,136-token request completed with three other streams active.
+The original and repeat rows use cost5 without the reuse patch.
 
-![Mistral 5 Nano cost5 benchmark on one DGX Spark](card.png)
+![Nano cost5 with prefix reuse](card-reuse.png)
+
+### Synthetic prefix test
+
+Time to first token for sampled text with a tool schema, not a production workload:
+
+| Input | Cost5 | Cost5 + reuse | Tokens reused / prompt |
+|---|---:|---:|---:|
+| Exact repeat | 3.328 s | 25 ms | 98,070 / 98,070 |
+| Append a sentence | 3.345 s | 3.395 s | 90,112 / 98,074 |
+| Edit after the first third | 11.460 s | 8.662 s | 8,192 / 32,731 |
+
+The 14 cache cases and 18 separate probe cases matched all 32 reference
+output hashes. Ten HTTP checks passed. A 262,136-token request completed
+with three other streams active.
+
+To reproduce the 14 cache cases, use two clean builds. For the reference,
+omit only the `reuse.patch` step. Use the same weights and flags. Start
+each server with an empty in-memory cache and no other traffic. The test
+checks global counters. Run these commands from the recipe in a second shell:
+
+```bash
+evidence=$(mktemp -d)
+python3 reuse-test.py reference "$evidence"
+# Stop the reference server. Start the build with reuse.patch on the same port.
+python3 reuse-test.py candidate "$evidence"
+```
 
 <details>
-<summary>Repeat measurement on the same cost5 build</summary>
+<summary>Cost5 without prefix reuse patch</summary>
+
+![Mistral 5 Nano cost5 benchmark on one DGX Spark](card.png)
 
 ![Mistral 5 Nano cost5 repeat](card-repeat.png)
 

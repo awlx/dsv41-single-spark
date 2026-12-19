@@ -1,0 +1,139 @@
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -79,12 +79,14 @@
+     first_tok: u32 = 0,
+     d1: u32 = 0,
+     mtp_h_last: ?cuda.DeviceBuffer = null,
++    sampled_hidden: ?cuda.DeviceBuffer = null,
+ 
+     fn reusable(self: *const PrefixEntry, prompt: []const u32, chunk: usize, draft: bool, sampled: bool) bool {
+         if (!self.used or self.len > prompt.len or (draft and !self.has_mtp)) return false;
+         if (self.len == prompt.len) {
+             // Full snapshots store a greedy token, not the distribution.
+-            if (sampled or !self.is_full_prompt or (draft and self.mtp_h_last == null)) return false;
++            if (!self.is_full_prompt or sampled != (self.sampled_hidden != null)) return false;
++            if (!sampled and draft and self.mtp_h_last == null) return false;
+         } else {
+             if (self.len % chunk != 0) return false;
+             // The final MTP KV row consumed the token *after* the checkpoint.
+@@ -103,6 +105,7 @@
+         if (self.ix_keys) |*b| b.free();
+         if (self.mtp_kv) |*b| b.free();
+         if (self.mtp_h_last) |*b| b.free();
++        if (self.sampled_hidden) |*b| b.free();
+         self.* = .{};
+     }
+ };
+@@ -1813,6 +1816,7 @@
+         first_tok: u32,
+         d1: u32,
+         save_mtp_h: bool,
++        sampled_src: abi.DevicePtr,
+     ) !void {
+         if (std.c.getenv("TF_NO_PREFIX_CACHE") != null) return;
+         const P = tokens.len;
+@@ -1825,7 +1829,7 @@
+         for (&self.prefix_cache, 0..) |*pe, idx| {
+             if (pe.used and pe.len == P and std.mem.eql(u32, pe.tokens, tokens)) {
+                 // Keep existing entry if it's already as complete or more complete
+-                if ((pe.is_full_prompt or !is_full_prompt) and
++                if ((!is_full_prompt or (pe.is_full_prompt and (pe.sampled_hidden != null) == (sampled_src != 0))) and
+                     (!has_mtp or (pe.has_mtp and (pe.is_full_prompt or pe.mtp_next_tok == mtp_next_tok)))) {
+                     self.prefix_lru_clock += 1;
+                     pe.lru_tick = self.prefix_lru_clock;
+@@ -1867,6 +1871,10 @@
+         pe.gdp_conv_v = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_gdp_layers * cv_stride);
+         pe.dsa_kv = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_dsa_layers * kv_copy_bytes);
+         pe.ix_keys = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_dsa_layers * P * 132);
++        if (sampled_src != 0) {
++            pe.sampled_hidden = try cuda.DeviceBuffer.alloc(self.driver, D * 2);
++            try pe.sampled_hidden.?.copyFrom(0, sampled_src, D * 2, self.stream.handle);
++        }
+         if (has_mtp) {
+             pe.mtp_kv = try cuda.DeviceBuffer.alloc(self.driver, kv_copy_bytes);
+             if (save_mtp_h) {
+@@ -1950,7 +1958,7 @@
+             try self.d_mtp_pos_last.uploadAsync(0, std.mem.asBytes(&mpos_last_i32), self.stream.handle);
+             try self.enqueueMtpSlot(slot, n_acc, true);
+         }
+-        try self.savePrefixSnapshot(slot, full_hist[0..end_len], has_mtp, accepted_slice[n_acc - 1], false, 0, 0, false);
++        try self.savePrefixSnapshot(slot, full_hist[0..end_len], has_mtp, accepted_slice[n_acc - 1], false, 0, 0, false, 0);
+     }
+ 
+     fn restorePrefixSnapshot(self: *Engine, slot: usize, pe: *PrefixEntry, need_mtp: bool) !void {
+@@ -2047,6 +2055,26 @@
+                 self.prefix_hits += 1;
+                 self.prefix_saved_tokens += pe.len;
+                 if (pe.len == L and pe.is_full_prompt) {
++                    if (self.first_sampling) |sampling| {
++                        // Sample the saved target row with this request's seed. The
++                        // last MTP KV row also depends on the newly sampled token.
++                        try self.d_normed.copyFrom(0, pe.sampled_hidden.?.ptr, D * 2, self.stream.handle);
++                        const token = try self.draw(0, 0, sampling);
++                        if (need_mtp) {
++                            const ids = self.h_tok_pin.slice(i32);
++                            const positions = self.h_pos_pin.slice(i32);
++                            ids[0] = @intCast(token);
++                            positions[0] = @intCast(L - 1);
++                            try self.d_mtp_h_in.copyFrom(0, pe.sampled_hidden.?.ptr, D * 2, self.stream.handle);
++                            try self.d_mtp_tok.uploadAsync(0, std.mem.asBytes(&ids[0]), self.stream.handle);
++                            try self.d_mtp_pos.uploadAsync(0, std.mem.asBytes(&positions[0]), self.stream.handle);
++                            try self.d_mtp_pos_last.uploadAsync(0, std.mem.asBytes(&positions[0]), self.stream.handle);
++                            try self.enqueueMtpSlot(slot, 1, false);
++                            try self.stream.synchronize();
++                            try self.d_argmax.download(0, std.mem.asBytes(out_d1));
++                        }
++                        return token;
++                    }
+                     try self.stream.synchronize();
+                     out_d1.* = pe.d1;
+                     return pe.first_tok;
+@@ -2114,8 +2142,8 @@
+             }
+             off += take;
+             // Save chunk-aligned checkpoint for shared document / system prompt prefixes!
+-            if (cacheable and !is_last and (off == last_aligned or off == anchor) and off > restored_len) {
+-                self.savePrefixSnapshot(slot, prompt_ids[0..off], need_mtp, prompt_ids[off], false, 0, 0, false) catch |err| {
++            if (cacheable and !is_last and (off == chunk_cap or off == last_aligned or off == anchor) and off > restored_len) {
++                self.savePrefixSnapshot(slot, prompt_ids[0..off], need_mtp, prompt_ids[off], false, 0, 0, false, 0) catch |err| {
+                     std.log.warn("Nano prefix snapshot at {d}: {s}", .{ off, @errorName(err) });
+                 };
+             }
+@@ -2127,8 +2155,13 @@
+                 return error.PrefillYield;
+             }
+         }
+-        if (cacheable and !sampled and L > restored_len) {
+-            self.savePrefixSnapshot(slot, prompt_ids[0..L], need_mtp, first_tok, true, first_tok, out_d1.*, need_mtp) catch {};
++        if (cacheable and L > restored_len) {
++            const last_row = (L - 1) % chunk_cap;
++            const src = if (need_mtp) self.d_mtp_h_in.ptr else self.d_normed.ptr;
++            self.savePrefixSnapshot(slot, prompt_ids, need_mtp, first_tok, true, first_tok, out_d1.*,
++                need_mtp and !sampled, if (sampled) src + last_row * D * 2 else 0) catch |err| {
++                std.log.warn("Nano full snapshot at {d}: {s}", .{ L, @errorName(err) });
++            };
+         }
+         return first_tok;
+     }
+--- a/zig/src/families/mistral5/telemetry.zig
++++ b/zig/src/families/mistral5/telemetry.zig
+@@ -31,7 +31,7 @@
+             if (!entry.used) continue;
+             total.states += 1;
+             total.bytes += entry.tokens.len * @sizeOf(u32);
+-            inline for (.{ "gdp_states", "gdp_conv_q", "gdp_conv_k", "gdp_conv_v", "dsa_kv", "ix_keys", "mtp_kv", "mtp_h_last" }) |field| {
++            inline for (.{ "gdp_states", "gdp_conv_q", "gdp_conv_k", "gdp_conv_v", "dsa_kv", "ix_keys", "mtp_kv", "mtp_h_last", "sampled_hidden" }) |field| {
+                 if (@field(entry, field)) |buf| total.bytes += buf.len;
+             }
+         }
+@@ -107,8 +107,9 @@
+         ix_keys: ?Buf = .{ .len = 264 },
+         mtp_kv: ?Buf = .{ .len = 1056 },
+         mtp_h_last: ?Buf = null,
++        sampled_hidden: ?Buf = .{ .len = 6144 },
+     };
+     const entries = [_]Entry{ .{}, .{ .used = false } };
+     const cache = Cache.measure(&entries);
+-    try std.testing.expect(cache.states == 1 and cache.bytes == 2512);
++    try std.testing.expect(cache.states == 1 and cache.bytes == 8656);
+ }

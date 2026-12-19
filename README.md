@@ -63,20 +63,15 @@ TensorFold requires an API key for other addresses.
 | [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (`Mia-AiLab` EXL3 `2.9 bpw`, 199 GiB + 189 GiB NVMe Engram, TP=1 NVMe slab) | `daf238352321` + 26 patches | **27.5 / 17.8 tok/s** (peak 47.9 / 20.4) | **1,244–1,284 tok/s** @ 64K | 4 × 262K (1M KV pool) | **85.7** quality |
 | [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | `v1.4.5` (`c922e13982`) + 4 patches | **45.9 / 30.5 tok/s** | **1,333 tok/s** at 133,247 tokens | 4 slots, 524K window (FP8 paged KV + 64 GiB disk cache) | **87.2** quality |
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
-| [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4, cost5) | `8ee0dcfa1c48` + cost5 optimizations | **66.23 / 50.61 tok/s** | **2,870.37 / 2,550.61 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
+| [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4) | `8ee0dcfa1c48` + cost5 + reuse | **66.23 / 50.81 tok/s** | **2,871.49 / 2,541.39 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
 
-The production Nano build uses **cost5**: single-pass sampled verification and
-cost-aware MTP with a five-token ceiling. Four concurrent requests reached
-**122.21 tok/s** total, including time to first token. A separate seeded
-sampling probe improved from **39.79 to 51.89 tok/s (+30.4%)** with all 18
-output hashes unchanged.
+Nano uses **cost5 + prefix reuse**. Four requests reached **122.22 tok/s**
+in total. A separate seeded sampling probe reached **52.35 tok/s**.
+In a [synthetic tool-prompt test](mistral-5-nano/#synthetic-prefix-test),
+time to first token fell from 3.328 s to 25 ms for an exact 98,070-token
+repeat. Appending text took 3.395 s versus 3.345 s without the patch.
 
-**[Repeat on the same cost5 build](mistral-5-nano/card-repeat.png):**
-65.47 / 50.90 tok/s for code / prose, 2,861.64 / 2,543.95 tok/s for 8K / 128K
-prefill and 117.81 tok/s across four requests. The separate sampled probe
-reached 52.39 tok/s.
-
-![Mistral 5 Nano cost5 benchmark on one DGX Spark](mistral-5-nano/card.png)
+![Mistral 5 Nano cost5 with prefix reuse](mistral-5-nano/card-reuse.png)
 
 ## Security and licenses
 
