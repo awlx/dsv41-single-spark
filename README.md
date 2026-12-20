@@ -4,12 +4,14 @@ Native Zig/CUDA patches, build instructions, and launch scripts for serving four
 single **NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with
 [ashhart/TensorFold](https://github.com/ashhart/TensorFold).
 
-## DeepSeek V4.1 Flash 1214 on TensorFold v1.4.7
+## DeepSeek V4.1 Flash 1214 with NVMe streaming (TensorFold v1.4.7)
+
+**DeepSeek requires a fast local NVMe SSD during inference.** The model does
+not fit entirely in RAM. TensorFold caches frequently used experts in RAM
+and streams uncached expert weights and Engram data from NVMe.
 
 Follow the [DeepSeek guide](deepseek-v4.1-flash/) for the combined patch,
 two Zig source files and TP=1 assets. Use this patch set alone.
-
-![DeepSeek on one DGX Spark](deepseek-v4.1-flash/card.png)
 
 ## TensorFold v1.4.5 source ports
 
@@ -55,7 +57,7 @@ TensorFold requires an API key for other addresses.
 
 | Directory | Model & Quant | Base TensorFold | Decode (code / prose, T=0) | Cold Prefill | Context & Slots | Quality (BenchLoop) |
 |---|---|---|---|---|---|---|
-| [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (Mia-AiLab EXL3 2.92 bpw, 199 GiB + 189 GiB NVMe Engram) | `v1.4.7` + TP=1 patch | **27.7 / 17.4 tok/s** | **1,269 tok/s** at 58,875 tokens | 4 × 262K (1M KV pool) | Not measured |
+| [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (Mia-AiLab EXL3 2.92 bpw, 199 GiB + 189 GiB Engram). **NVMe streaming** for experts and Engram. | `v1.4.7` + TP=1 patch | **27.7 / 17.4 tok/s** | **1,269 tok/s** at 58,875 tokens | 4 × 262K (1M KV pool) | Not measured |
 | [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | `v1.4.5` (`c922e13982`) + 4 patches | **45.9 / 30.5 tok/s** | **1,333 tok/s** at 133,247 tokens | 4 slots, 524K window (FP8 paged KV + 64 GiB disk cache) | **87.2** quality |
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
 | [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4) | `8ee0dcfa1c48` + [Nano patches](./mistral-5-nano/#build) | **66.17 / 51.08 tok/s** | **2,906.04 / 2,567.21 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
