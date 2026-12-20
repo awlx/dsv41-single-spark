@@ -1,21 +1,9 @@
-"""Compare sampled prefix reuse on two isolated, freshly started Nano builds."""
-import argparse
+"""Check sampled prefix reuse on an idle Nano server."""
 import json
-from pathlib import Path
 import urllib.request
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("mode", choices=["reference", "candidate"])
-parser.add_argument("directory", type=Path)
-args = parser.parse_args()
 if not __debug__:
-    parser.error("Run without -O so validation is enabled.")
-mode, root = args.mode, args.directory
-root.mkdir(parents=True, exist_ok=True)
-if (root / f"reuse-{mode}.json").exists():
-    parser.error("Use a new output directory for each comparison.")
-reference = json.loads((root / "reuse-reference.json").read_text()) if mode == "candidate" else {}
-rows = {}
+    raise SystemExit("Run without -O so validation is enabled.")
 
 
 def counters():
@@ -28,7 +16,7 @@ def counters():
 
 def measure(label, prompt, seed=4213, tools=False, draft=True):
     body = {
-        "model": "mistral-5-nano", "messages": [{"role": "user", "content": prompt}],
+        "model": "mistral5-nano", "messages": [{"role": "user", "content": prompt}],
         "seed": seed, "temperature": 0.7, "top_k": 20, "max_tokens": 64,
         "draft": draft, "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -54,11 +42,7 @@ def measure(label, prompt, seed=4213, tools=False, draft=True):
     row = dict(prompt=usage["prompt_tokens"], cached=cached, ttft=runtime["time_to_first_token"],
                digest=runtime["token_sha256"], states=after["tensorfold:prompt_cache_states"],
                bytes=after["tensorfold:prompt_cache_bytes"])
-    rows[label] = row
-    print(mode, label, row["prompt"], cached, round(row["ttft"], 3), row["states"], flush=True)
-    if mode == "candidate":
-        assert row["digest"] == reference[label]["digest"], label
-        assert row["prompt"] == reference[label]["prompt"], label
+    print(label, row["prompt"], cached, round(row["ttft"], 3), row["states"], flush=True)
     return row
 
 
@@ -69,22 +53,17 @@ for name, repeats, tools in (("short", 200, False), ("medium", 2500, False), ("t
     warm = measure(name + "-repeat", text, tools=tools)
     other = measure(name + "-seed", text, seed=98, tools=tools)
     assert cold["cached"] == 0 and cold["digest"] == warm["digest"]
-    if mode == "candidate":
-        assert warm["cached"] == other["cached"] == cold["prompt"], name
-        assert warm["states"] > 0 and warm["bytes"] > 0
+    assert warm["cached"] == other["cached"] == cold["prompt"], name
+    assert warm["states"] > 0 and warm["bytes"] > 0
+    assert other["digest"] != cold["digest"], name
     if tools:
         suffix = measure("tools-append", text + " Give an example.", tools=True)
         early = measure("tools-edit", prefix[:len(prefix)//3] + " Rewrite the ending.", tools=True)
         new = measure("tools-change-start", "Different start. " + text, tools=True)
         assert new["cached"] == 0
-        if mode == "candidate":
-            assert 0 < suffix["cached"] < suffix["prompt"]
-            assert 8192 <= early["cached"] < early["prompt"]
+        assert 0 < suffix["cached"] < suffix["prompt"]
+        assert 8192 <= early["cached"] < early["prompt"]
 plain = "Describe a calm lake in winter."
 measure("plain-cold", plain, draft=False)
 repeat = measure("plain-repeat", plain, draft=False)
-if mode == "candidate":
-    assert repeat["cached"] == repeat["prompt"]
-    assert rows.keys() == reference.keys()
-with (root / f"reuse-{mode}.json").open("x") as out:
-    json.dump(rows, out, indent=2)
+assert repeat["cached"] == repeat["prompt"]

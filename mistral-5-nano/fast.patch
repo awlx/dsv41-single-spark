@@ -1,0 +1,293 @@
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -120,6 +120,10 @@
+     k: *const kernels_mod.Kernels,
+     w: *const weights_mod.ModelWeights,
+     stream: cuda.Stream,
++    expert_stream: cuda.Stream,
++    route_ready: cuda.Event,
++    expert_ready: cuda.Event,
++    overlap: bool,
+     use_graphs: bool,
+     max_seq: usize,
+     max_batch: usize,
+@@ -155,6 +159,7 @@
+     mtp_graphs: [8]?cuda.graph.Exec = .{ null, null, null, null, null, null, null, null },
+     batch_direct_graphs: [8]?cuda.graph.Exec = .{ null, null, null, null, null, null, null, null },
+     batch_mtp1_graphs: [8]?cuda.graph.Exec = .{ null, null, null, null, null, null, null, null },
++    batch_sample_graphs: [4]?cuda.graph.Exec = @splat(null),
+     batch_mtp_draft_graphs: [4][5]?cuda.graph.Exec = .{ .{ null, null, null, null, null }, .{ null, null, null, null, null }, .{ null, null, null, null, null }, .{ null, null, null, null, null } },
+
+     // Pinned host transfer buffers
+@@ -275,6 +280,12 @@
+         if (cfg.dsa_n_heads != 4 or cfg.dsa_head_dim != 128 or cfg.dsa_topk != 2048)
+             return error.UnsupportedIndexerShape;
+         const stream = try cuda.Stream.init(driver, true);
++        var expert_stream = try cuda.Stream.init(driver, true);
++        errdefer expert_stream.deinit();
++        var route_ready = try cuda.Event.init(driver, false);
++        errdefer route_ready.deinit();
++        var expert_ready = try cuda.Event.init(driver, false);
++        errdefer expert_ready.deinit();
+         const D = cfg.dim;
+         const gdp_q_dim = cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
+         const gdp_k_dim = gdp_q_dim * cfg.gdp_num_householder;
+@@ -298,6 +309,10 @@
+             .k = k,
+             .w = w,
+             .stream = stream,
++            .expert_stream = expert_stream,
++            .route_ready = route_ready,
++            .expert_ready = expert_ready,
++            .overlap = std.c.getenv("TF_NANO_OVERLAP") != null,
+             .use_graphs = use_graphs,
+             .max_seq = max_seq,
+             .max_batch = max_batch,
+@@ -399,6 +414,7 @@
+         for (&self.mtp_graphs) |*mg| if (mg.*) |*ge| ge.deinit();
+         for (&self.batch_direct_graphs) |*bg| if (bg.*) |*ge| ge.deinit();
+         for (&self.batch_mtp1_graphs) |*bg| if (bg.*) |*ge| ge.deinit();
++        for (&self.batch_sample_graphs) |*bg| if (bg.*) |*ge| ge.deinit();
+         for (&self.batch_mtp_draft_graphs) |*row| for (row) |*bg| if (bg.*) |*ge| ge.deinit();
+         self.h_tok_pin.free();
+         self.h_pos_pin.free();
+@@ -478,6 +494,9 @@
+         self.d_lm_cand_cnt.free();
+         self.d_lm_cand_ids.free();
+         self.d_f32_tmp.free();
++        self.expert_ready.deinit();
++        self.route_ready.deinit();
++        self.expert_stream.deinit();
+         self.stream.deinit();
+     }
+
+@@ -521,6 +540,18 @@
+     /// Unified forward core:
+     ///   - batch_B == 0: single-stream on `slot` (T tokens sequentially)
+     ///   - batch_B > 0 : multi-stream shared-round across `batch_B` independent slots, `batch_TPS` (1 or 2) tokens/stream (`T = batch_B * batch_TPS`)!
++    fn expertTiles(self: *Engine, m: anytype, T: usize, stream: cuda.Stream) !void {
++        const k = self.k;
++        const cfg = self.cfg;
++        try k.moePrefillBucket(self.d_topk_ids.ptr, self.d_pf_counts.ptr, self.d_pf_offsets.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_sorted.ptr, T * cfg.moe_topk, stream);
++        try k.moeMxfp4Fc1Prefill(self.d_latent_in.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_offsets.ptr, self.d_pf_sorted.ptr, m.w1_codes, m.stride_w1_codes, m.w1_scales, m.stride_w1_scales, self.d_moe_mid.ptr, cfg.moe_expert_hidden_dim, cfg.moe_latent_dim, cfg.moe_topk, cfg.clamp_scale, stream);
++        if (m.w2_col_codes != 0) {
++            try k.moeMxfp4Fc2ColPrefill(self.d_moe_mid.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_offsets.ptr, self.d_pf_sorted.ptr, m.w2_col_codes, m.stride_w2_col_codes, m.w2_col_scales, m.stride_w2_col_scales, self.d_topk_weights.ptr, self.d_moe_part.ptr, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, stream);
++        } else {
++            try k.moeMxfp4Fc2Prefill(self.d_moe_mid.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_offsets.ptr, self.d_pf_sorted.ptr, m.w2_codes, m.stride_w2_codes, m.w2_scales, m.stride_w2_scales, self.d_topk_weights.ptr, self.d_moe_part.ptr, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, stream);
++        }
++    }
++
+     fn enqueueForwardCore(self: *Engine, slot: usize, batch_B: usize, batch_TPS: usize, T: usize, verify_all_logits: bool, compute_logits: bool, parity: ?*ParityCapture) !void {
+         const cfg = self.cfg;
+         const k = self.k;
+@@ -547,6 +578,12 @@
+
+             var ssd_ptrs_buf: [64]residency_mod.ExpertPtrs = undefined;
+             var ssd_prefetched = false;
++            const parallel = self.overlap and T >= 128 and spec.ffn == .moe and cfg.moe_shortcut_pos1 and
++                self.ssd_cache == null and !self.w.experts_h2 and !self.w.experts_h3 and
++                self.route_saliency == null and parity == null;
++            errdefer if (parallel) self.expert_stream.synchronize() catch |err| {
++                std.log.err("expert stream sync failed: {s}", .{@errorName(err)});
++            };
+             if (spec.ffn == .moe and cfg.moe_shortcut_pos1) {
+                 if (!pre_normed) {
+                     try k.wideReadRms(self.d_streams.ptr, bw.moe.shortcut_read_logit, bw.moe.shortcut_pre_norm, self.d_shortcut.ptr, T, D, cfg.num_residuals, cfg.norm_eps, self.stream);
+@@ -581,6 +618,17 @@
+                 }
+             }
+
++            if (parallel) {
++                // Shortcut routing reads the pre-mixer state. Keep cuBLAS scratch on the main stream.
++                const m = &bw.moe;
++                try k.linear(self.d_shortcut.ptr, m.gate, self.d_router_logits.ptr, T, m.num_experts, D, true, self.stream);
++                try k.moeRoute(self.d_router_logits.ptr, m.router_biases, self.d_topk_ids.ptr, self.d_topk_weights.ptr, T, m.num_experts, cfg.moe_topk, cfg.moe_routed_scale, cfg.moe_bias_space == .logit, self.stream);
++                try k.linear(self.d_shortcut.ptr, m.down_proj, self.d_latent_in.ptr, T, cfg.moe_latent_dim, D, false, self.stream);
++                try self.route_ready.record(self.stream);
++                try self.expert_stream.wait(self.route_ready);
++                try self.expertTiles(m, T, self.expert_stream);
++                try self.expert_ready.record(self.expert_stream);
++            }
+             if (!pre_normed) {
+                 try k.wideReadRms(self.d_streams.ptr, bw.attn_conn.read_logit, bw.attn_norm, self.d_normed.ptr, T, D, cfg.num_residuals, cfg.norm_eps, self.stream);
+             }
+@@ -853,6 +901,9 @@
+                         try k.linear(self.d_latent_norm.ptr, m.up_proj, self.d_routed_out.ptr, T, D, cfg.moe_latent_dim, false, self.stream);
+                         try k.wideWrite(self.d_streams.ptr, self.d_shared_out.ptr, self.d_routed_out.ptr, bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, T, D, cfg.num_residuals, cfg.max_forget, self.stream);
+                     } else {
++                        if (parallel) {
++                            try self.stream.wait(self.expert_ready);
++                        } else {
+                         try k.linear(router_in, m.gate, self.d_router_logits.ptr, T, m.num_experts, D, true, self.stream);
+                         if (parity != null and !first_moe_captured) {
+                             first_moe_captured = true;
+@@ -926,13 +977,7 @@
+                                 try k.moeMxfp4Fc2Grouped(self.d_moe_mid.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, self.d_topk_weights.ptr, self.d_moe_part.ptr, T * cfg.moe_topk, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, self.stream);
+                             }
+                         } else if (T > 16) {
+-                            try k.moePrefillBucket(self.d_topk_ids.ptr, self.d_pf_counts.ptr, self.d_pf_offsets.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_sorted.ptr, T * cfg.moe_topk, self.stream);
+-                            try k.moeMxfp4Fc1Prefill(self.d_latent_in.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_offsets.ptr, self.d_pf_sorted.ptr, m.w1_codes, m.stride_w1_codes, m.w1_scales, m.stride_w1_scales, self.d_moe_mid.ptr, cfg.moe_expert_hidden_dim, cfg.moe_latent_dim, cfg.moe_topk, cfg.clamp_scale, self.stream);
+-                            if (m.w2_col_codes != 0) {
+-                                try k.moeMxfp4Fc2ColPrefill(self.d_moe_mid.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_offsets.ptr, self.d_pf_sorted.ptr, m.w2_col_codes, m.stride_w2_col_codes, m.w2_col_scales, m.stride_w2_col_scales, self.d_topk_weights.ptr, self.d_moe_part.ptr, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, self.stream);
+-                            } else {
+-                                try k.moeMxfp4Fc2Prefill(self.d_moe_mid.ptr, self.d_pf_active.ptr, self.d_pf_act_cnt.ptr, self.d_pf_offsets.ptr, self.d_pf_sorted.ptr, m.w2_codes, m.stride_w2_codes, m.w2_scales, m.stride_w2_scales, self.d_topk_weights.ptr, self.d_moe_part.ptr, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, self.stream);
+-                            }
++                            try self.expertTiles(&m, T, self.stream);
+                         } else {
+                             const use_sp = (m.w2_col_codes != 0);
+                             const w2_c = if (use_sp) m.w2_col_codes else m.w2_codes;
+@@ -946,6 +991,7 @@
+                             } else {
+                                 try k.moeMxfp4Fc2Part(self.d_moe_mid.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, self.d_topk_weights.ptr, self.d_moe_part.ptr, T * cfg.moe_topk, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, self.stream);
+                             }
++                        }
+                         }
+                         try k.moeReduceRms(self.d_moe_part.ptr, m.routed_norm, self.d_latent_norm.ptr, T, cfg.moe_topk, cfg.moe_latent_dim, cfg.norm_eps, self.stream);
+                         try k.linear(self.d_latent_norm.ptr, m.up_proj, self.d_routed_out.ptr, T, D, cfg.moe_latent_dim, false, self.stream);
+@@ -1219,29 +1265,38 @@
+
+     // The fast greedy head prunes logits. Recompute a complete target row for
+     // sampling. Keep this graph separate: greedy graphs produce pruned logits.
+-    const SampleRule = extern struct { base: u64, temperature: f64, top_p: f64, min_log: f64, k: c_int, pad: c_int = 0 };
++    pub const SampleRule = extern struct { base: u64, temperature: f64, top_p: f64, min_log: f64, k: c_int, pad: c_int = 0 };
+     const SampleFn = *const fn (abi.DevicePtr, [*]const SampleRule, abi.DevicePtr, c_int, abi.Stream) callconv(.c) c_int;
+
+-    fn drawGpu(self: *Engine, row: usize, position: usize, sampling: @import("lanes").Sampling, out: []u32) !bool {
+-        const sample = self.sample_fn orelse return false;
+-        if (sampling.top_k == 0 or sampling.top_k > 32 or sampling.temperature <= 0 or self.cfg.vocab_size != 262144) return false;
+-        if (out.len == 0 or out.len > 8) return error.InvalidSampleWindow;
+-        var rules: [8]SampleRule = undefined;
+-        for (0..out.len) |i| rules[i] = .{
+-            .base = @import("lanes").sampling.keyBase(sampling.seed, position + i),
++    pub fn sampleRule(self: *const Engine, position: usize, sampling: @import("lanes").Sampling) ?SampleRule {
++        if (self.sample_fn == null or sampling.top_k == 0 or sampling.top_k > 32 or sampling.temperature <= 0 or self.cfg.vocab_size != 262144) return null;
++        return .{
++            .base = @import("lanes").sampling.keyBase(sampling.seed, position),
+             .temperature = sampling.temperature, .top_p = sampling.top_p,
+             .min_log = sampling.minLog(), .k = @intCast(sampling.top_k),
+         };
++    }
++
++    fn drawGpu(self: *Engine, row: usize, position: usize, sampling: @import("lanes").Sampling, out: []u32) !bool {
++        if (out.len == 0 or out.len > 8) return error.InvalidSampleWindow;
++        var rules: [8]SampleRule = undefined;
++        for (0..out.len) |i| rules[i] = self.sampleRule(position + i, sampling) orelse return false;
++        try self.drawRows(row, rules[0..out.len], out);
++        return true;
++    }
++
++    fn drawRows(self: *Engine, row: usize, rules: []const SampleRule, out: []u32) !void {
++        const sample = self.sample_fn orelse return error.MissingSampler;
++        if (rules.len != out.len or out.len == 0 or out.len > 8) return error.InvalidSampleWindow;
+         const dim = self.cfg.dim;
+         try self.k.linear(self.d_normed.ptr + row * dim * 2, self.w.lm_head, self.d_logits.ptr, out.len, self.cfg.vocab_size, dim, true, self.stream);
+-        const rc = sample(self.d_logits.ptr, &rules, self.d_argmax.ptr, @intCast(out.len), self.stream.handle);
++        const rc = sample(self.d_logits.ptr, rules.ptr, self.d_argmax.ptr, @intCast(out.len), self.stream.handle);
+         if (rc != 0) return error.GpuSampleFailed;
+         const ids = self.h_arg_pin.slice(u32)[0..out.len];
+         try self.d_argmax.downloadAsync(0, std.mem.sliceAsBytes(ids), self.stream.handle);
+         try self.stream.synchronize();
+         for (ids) |id| if (id >= self.cfg.vocab_size) return error.InvalidSample;
+         @memcpy(out, ids);
+-        return true;
+     }
+
+     pub fn verifySample(self: *Engine, toks: []const u32, pos: usize, generated: usize, sampling: @import("lanes").Sampling, out: []u32) !void {
+@@ -2183,7 +2238,7 @@
+         return first_tok;
+     }
+
+-    fn captureBatchGraph(self: *Engine, B: usize, TPS: usize) !cuda.graph.Exec {
++    fn captureBatchGraph(self: *Engine, B: usize, TPS: usize, greedy: bool) !cuda.graph.Exec {
+         try cuda.graph.beginCapture(self.stream, .thread_local);
+         errdefer {
+             if (cuda.graph.endCapture(self.stream)) |gv| {
+@@ -2191,7 +2246,7 @@
+                 g.deinit();
+             } else |_| {}
+         }
+-        try self.enqueueForwardCore(0, B, TPS, B * TPS, true, true, null);
++        try self.enqueueForwardCore(0, B, TPS, B * TPS, true, greedy, null);
+         var g = try cuda.graph.endCapture(self.stream);
+         defer g.deinit();
+         const exec = try g.instantiate();
+@@ -2218,7 +2273,7 @@
+
+         if (self.use_graphs and B >= 1 and B <= 8 and self.ssd_cache == null) {
+             if (self.batch_direct_graphs[B - 1] == null) {
+-                self.batch_direct_graphs[B - 1] = try self.captureBatchGraph(B, 1);
++                self.batch_direct_graphs[B - 1] = try self.captureBatchGraph(B, 1, true);
+             }
+             try self.batch_direct_graphs[B - 1].?.launchOn(self.stream);
+         } else {
+@@ -2230,7 +2285,7 @@
+     }
+
+     /// Shared-Round Batched K=1 Speculative Verify: B <= 4 streams x 2 tokens (T = 2*B <= 8) in ONE shared M=2*B pass!
+-    pub fn stepBatchMtp1(self: *Engine, slots: []const usize, last_toks: []const u32, draft1: []const u32, seq_pos: []const usize, out_preds: []u32) !void {
++    pub fn stepBatchMtp1(self: *Engine, slots: []const usize, last_toks: []const u32, draft1: []const u32, seq_pos: []const usize, out_preds: []u32, rules: ?[]const SampleRule) !void {
+         const B = slots.len;
+         const T = B * 2;
+         const h_tok = self.h_tok_pin.slice(i32);
+@@ -2251,13 +2306,13 @@
+         try self.d_batch_row_pos.uploadAsync(0, std.mem.sliceAsBytes(h_pos[32 .. 32 + T]), self.stream.handle);
+
+         if (self.use_graphs and B >= 1 and B <= 8 and self.ssd_cache == null) {
+-            if (self.batch_mtp1_graphs[B - 1] == null) {
+-                self.batch_mtp1_graphs[B - 1] = try self.captureBatchGraph(B, 2);
+-            }
+-            try self.batch_mtp1_graphs[B - 1].?.launchOn(self.stream);
++            const graph = if (rules != null) &self.batch_sample_graphs[B - 1] else &self.batch_mtp1_graphs[B - 1];
++            if (graph.* == null) graph.* = try self.captureBatchGraph(B, 2, rules == null);
++            try graph.*.?.launchOn(self.stream);
+         } else {
+-            try self.enqueueForwardCore(0, B, 2, T, true, true, null);
++            try self.enqueueForwardCore(0, B, 2, T, true, rules == null, null);
+         }
++        if (rules) |batch| return self.drawRows(0, batch, out_preds);
+         try self.d_argmax.downloadAsync(0, std.mem.sliceAsBytes(h_arg[0..T]), self.stream.handle);
+         try self.stream.synchronize();
+         for (0..T) |i| out_preds[i] = @intCast(h_arg[i]);
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -619,7 +619,18 @@
+                 pos_arr[b] = sl.seq_pos;
+                 sl.need_init_extra_drafts = false;
+             }
+-            eng.stepBatchMtp1(act_slots[0..act_n], last_toks[0..act_n], d1s[0..act_n], pos_arr[0..act_n], preds[0 .. act_n * 2]) catch {
++            var rules: [8]engine_mod.Engine.SampleRule = undefined;
++            const batch: ?[]const engine_mod.Engine.SampleRule = blk: {
++                if (act_n > 4) break :blk null;
++                for (act_slots[0..act_n], 0..) |s, b| {
++                    const job = slots[s].job;
++                    const sampling = job.sampling orelse break :blk null;
++                    for (0..2) |i| rules[b * 2 + i] = eng.sampleRule(job.n_gen + i, sampling) orelse break :blk null;
++                }
++                break :blk rules[0 .. act_n * 2];
++            };
++            eng.stepBatchMtp1(act_slots[0..act_n], last_toks[0..act_n], d1s[0..act_n], pos_arr[0..act_n], preds[0 .. act_n * 2], batch) catch |err| {
++                std.log.err("Nano batched verification: {s}", .{@errorName(err)});
+                 for (0..act_n) |b| slots[act_slots[b]].finish(st.gpa, true);
+                 continue;
+             };
+@@ -637,7 +648,7 @@
+                 var sl = &slots[s];
+                 var p0 = preds[2 * b + 0];
+                 var p1 = preds[2 * b + 1];
+-                if (sl.job.sampling) |sampling| {
++                if (if (batch == null) sl.job.sampling else null) |sampling| {
+                     p0 = eng.draw(2*b, sl.job.n_gen, sampling) catch {
+                         sl.finish(st.gpa, true);
+                         continue;
+--- a/zig/src/families/mistral5/kernels.zig
++++ b/zig/src/families/mistral5/kernels.zig
+@@ -907,7 +907,8 @@
+             if (tiled) score.add(@as(i32, @intCast(count)));
+             score.add(scores);
+             if (tiled) {
+-                try launch(self.f_ix_score_tc, .{ .x = 128, .y = @intCast((count + 15) / 16) }, .{ .x = 128 }, &score, stream);
++                const tile: usize = if (std.c.getenv("TF_NANO_INDEX_64X64") != null) 64 else 16;
++                try launch(self.f_ix_score_tc, .{ .x = 128, .y = @intCast((count + tile - 1) / tile) }, .{ .x = @intCast(tile * 8) }, &score, stream);
+             } else {
+                 try launch(self.f_ix_score, .{ .x = 128, .y = @intCast(count) }, .{ .x = 256 }, &score, stream);
+             }

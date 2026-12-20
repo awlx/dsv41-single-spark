@@ -19,7 +19,7 @@ def request(path, body=None):
 
 
 def chat(prompt, **options):
-    return {"model": "mistral-5-nano", "messages": [{"role": "user", "content": prompt}],
+    return {"model": "mistral5-nano", "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}, **options}
 
 
