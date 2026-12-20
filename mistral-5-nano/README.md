@@ -19,7 +19,7 @@ git init "$ROOT/src"
 cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
-for patch in nano speed reuse fair fast; do
+for patch in nano speed reuse fair fast stream; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
@@ -51,8 +51,19 @@ In a second shell, run each test once on an idle server:
 curl -fsS http://127.0.0.1:8000/v1/models
 python3 fair-test.py
 python3 reuse-test.py
+python3 stream-test.py
 python3 fast-probe.py
 ```
+
+## Tool streams
+
+Collect argument fragments by call index. Wait for `finish_reason: tool_calls`
+and a complete stream. Validate the tool name and JSON before you run the
+tool. Discard incomplete calls. An empty text fragment can indicate progress.
+
+The [stream test](stream-test.py) checks that arguments arrive in several
+fragments and match the complete response. To run the parser tests without
+a GPU, use `zig build test-tekken-stream -j1` in the TensorFold checkout.
 
 ## Measurements
 
