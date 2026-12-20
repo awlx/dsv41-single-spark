@@ -73,8 +73,8 @@ if [[ ! -f "$TOOLS_DIR/triton_fill.py" || ! -f "$TOOLS_DIR/dsv41_rope_tables.py"
 fi
 
 # 3. RoPE tables
-case "${ROPE_EXTRA_ROWS:-2048}" in
-  2048|4096) ROPE_ROWS=$(( CONTEXT + ${ROPE_EXTRA_ROWS:-2048} )) ;;
+case "${ROPE_EXTRA_ROWS:-4096}" in
+  2048|4096) ROPE_ROWS=$(( CONTEXT + ${ROPE_EXTRA_ROWS:-4096} )) ;;
   *) echo "ROPE_EXTRA_ROWS must be 2048 or 4096" >&2; exit 1 ;;
 esac
 WANT_ROPE_BYTES=$(( 16 + 2 * ROPE_ROWS * 64 * 4 ))

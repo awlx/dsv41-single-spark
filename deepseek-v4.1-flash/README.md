@@ -1,13 +1,13 @@
 # DeepSeek-V4.1-Flash-1214 (EXL3 2.9 bpw) on one DGX Spark with TensorFold
 
 This guide sets up **DeepSeek-V4.1-Flash-1214** (763B MoE) on **one** NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified
-memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold) with 26 modular patches (`0001`–`0026`).
+memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold) v1.4.7 with the [TP=1 patch set](patches-v147/).
 Backbone routed experts are served through a zero-copy unified-memory LFU/LRU NVMe slab cache (`O_DIRECT` Linux AIO)
 with GPU+NVMe hit/miss overlap, while the external 189 GiB Engram tables stream from NVMe via `io_uring`.
 
 Read this first:
 
-- The server has no authentication by default. Keep `HOST=127.0.0.1`, or place an authenticated proxy in front of it.
+- Keep `HOST=127.0.0.1`. For network access, configure `TENSORFOLD_API_KEY` outside the repository and use TLS. `--metrics-open` leaves metrics public.
 - Check the licenses of the model weights, engine, and optional dependencies before use.
 - Clients must validate tool names and arguments before executing any tool call.
 
@@ -19,15 +19,12 @@ Read this first:
 |---|---|
 | Target model | `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (EXL3 `mul1`, 2.92 bpw avg, 199 GiB, 41 shards, 0.00985 KL) |
 | External Engram | `model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors` from `deepseek-ai/DeepSeek-V4.1-Flash-1214` (packed to 189 GiB on NVMe) |
-| Engine | `ashhart/TensorFold` @ `daf2383523218288dd4b77584db144568b1f9b25` + 26 patches (`0001`–`0026`) |
+| Engine | TensorFold `v1.4.7` (`beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082`) with the TP=1 patch |
 | API | OpenAI + Anthropic compatible: `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/models`, `/metrics` |
 | Streams & KV | 4 concurrent slots × 262,144 context (1M shared compressed KV pool = 1.75 GiB + 253 MiB extra buffers = 2,043/2,044 MiB in display carveout when `spark-attic` is running) + VMM paged RoPE + 1 GiB RAM LCP prefix cache |
-| Expert slab cache | 89.0 GiB budget with display carveout (86 GiB without): 83.1 GiB Pool A (6,722 / 15,360 routed experts, 43.8% resident, persisted LFU `experts.freq`, ~96–97% steady-state decode hit rate, 1.10 ms/layer) + 5.9 GiB double-buffered Pool B for Layer-Major `M=8` prefill |
-| Decode (1 request, 512 tok, T=0, thinking off) | **27.5 tok/s** code mean (peak **47.9 tok/s**), **17.8 tok/s** prose mean (peak **20.4 tok/s**) |
-| Cold prefill (Layer-Major `M=8`) | 2K: **120** · 8K: **457** · 16K: **828** · 32K: **1,177** · 64K: **1,244–1,284 tok/s** (51–53 s TTFT) |
-| Concurrent (512-tok essays, end-to-end) | 1 slot: **16.8** · 2 slots: **24.1** (12.1/req) · 4 slots: **35.5 tok/s** (9.0/req) |
-| Quality (BenchLoop v0.2.3, 81 tasks, thinking on) | **Quality 85.7** (`instructfollow` 94.5, `coding` 93.8, `toolcall` 90.0, `reasonmath` 77.0, `dataextract` 73.3) in 40.1 min (96.0% LFU hit, 1.55 ms/layer) |
-| Multimodal & tools | Native vision tower (up to 8 images/req, `bias_vl`), parallel tool calling, grounding markers (`0073`), xgrammar structured output, thinking |
+| Expert slab cache | 89.0 GiB budget with display carveout (86 GiB without): 83.1 GiB Pool A (6,722 / 15,360 routed experts, 43.8% resident, persisted LFU `experts.freq`) + 5.9 GiB double-buffered Pool B for Layer-Major `M=8` prefill |
+| Native vision | Up to 16 images per request |
+| Decode | 27.7 tok/s for code and 17.4 tok/s for prose. See [measurements](#7-measurements). |
 
 ## 2. Requirements
 
@@ -40,17 +37,10 @@ Read this first:
 
 | File | Purpose |
 |---|---|
-| `0001` | TP=1 zero-copy GB10 unified-memory LFU/LRU NVMe expert slab cache (`expert_slab.zig`, `O_DIRECT` AIO, auto-packs `experts.nvme` + `experts.idx`, persists `experts.freq`) |
-| `0002`–`0003` | `sm_121` EXL3 kernels (`IDX_IOTA`, `ROT_FOLD`), K4 scratch aliasing, 4K workspace retain, depth overhead pricing, LCP session resume |
-| `0004` | Native vision stack (`dsv41_vision` CUDA kernels, `bias_vl`, image planner & host tests) |
-| `0005`–`0007` | Layer-Major `M=8` prefill (`forward_prefill_lm.zig`) + `<=1024`-row sparse prefill, CUDA Graphs with `expert_slab` via `cuLaunchHostFunc`, zero-copy `DEVICEMAP` `tp/pick` + spin-wait |
-| `0008`–`0009` | DeepSeek-V4.1-Flash-1214 grounding markers (`tokenize_prompt`) and float-linear support for plain `engram.wkv.weight` |
-| `0010`–`0014` | cuBLASLt plain BF16, `x3ld_epi` L2-discard, `sm_121` FP8 QMMA `pfdense`, 512-entry `io_uring` Engram + zero-tombstone cache + APST keepalive, `COPY_FIRST` + OpenAI prediction copy-drafting, `dense3` GB10 split-K, `attn P=2` 80KB + SWA direct + fused mHC boundary |
-| `0015`–`0017` | Split hit/miss MoE GPU+NVMe overlap + early parallel L1/L14 Engram prefetch, warm-preload LFU aging/grace tuning, `SharedFeedbackLost` fix, `pfdense` K10 wave fill, short-ctx indexer skip, 4-warp `rot_in` |
-| `0018`–`0019` | GPU EMC, native CUDA `draft_chain`, exact Tier-1/2 BF16 nucleus sampling, Markov rescue, `TCP_NODELAY`/SSE, CED mHC await, bounded program caches, Anthropic budget, cut-tool-call withholding |
-| `0020`–`0022` | Shared-first uids, cache-aware cold-expert tail pruning with weight renorm & free-ride rescue, optional STBLarge L->L+1 look-ahead & `accept_heat` toggles |
-| `0023` | Bank-conflict-free SMEM XOR reduction + `float2`/`float4` vectorization in `x3ld_epi.cu` & `dense3.cu`, plus opt-in `TF_DSV41_NON_BOS_GUARD` (masks 22 `1214` BOS-spine experts for `pos > 0`; `pos == 0` untouched) |
-| `0024`–`0026` | Single-Spark RAM pack (carveout extra +253 MiB, `expert_rows=64`, temp arenas + `malloc_trim`, 64 MiB `L.ix.stream` + alias, lazy Markov host mirror, VMM paged RoPE with Layer-Major range mapping) + `sm_121` FP8 E4M3 routed MoE prefill (`0101`), `K2=5/6` fixed-width `x3gm3`, `L2::128B`, `e4m3x2` `pfdense`, `NW=4` narrow router, `x3ld_epi` trims, L20 identity candidates |
+| `patches-v147/dsv41-tp1-nvme.patch` | Combined engine patch with CUDA kernels, Engram I/O, scheduling, vision and cancellation handling |
+| `patches-v147/expert_slab.zig` | NVMe expert cache |
+| `patches-v147/forward_prefill_lm.zig` | Layer-major prefill |
+| `results.json` | Measurements for the benchmark card |
 | `generate-assets-tp1.sh` | Self-contained TP=1 generator for `engram-token-map.bin`, `rope.bin`, `sigs.json`, `needs.json`, and all 150 `sm_121` Triton AOT cubins (`aot/`) |
 | `pfdense-table.json` | Tuned `sm_121` `pfdense` dispatch table |
 | `serve-dsv41.sh` | Portable start script with measured TP=1 settings |
@@ -58,31 +48,28 @@ Read this first:
 
 ## 4. Build
 
-Apply all 26 patches in order to `ashhart/TensorFold` commit **`daf2383523218288dd4b77584db144568b1f9b25`**:
+Start in the root of this recipe repository. Use a clean checkout. Do not combine patch sets.
 
 ```bash
+set -eu
+export RECIPE="$PWD/deepseek-v4.1-flash"
 export ROOT="$HOME/tf-dsv41"
 mkdir -p "$ROOT/bin" "$ROOT/lib" "$ROOT/share" "$ROOT/assets-tp1" "$ROOT/models" \
          "$ROOT/engram-packed-1214" "$ROOT/experts-1214-2.9bpw"
 cd "$ROOT"
 
-git clone https://github.com/ashhart/TensorFold.git upstream
-git -C upstream checkout --detach daf2383523218288dd4b77584db144568b1f9b25
-for p in "$REPO_DIR/deepseek-v4.1-flash/patches"/00*.patch; do
-  git -C upstream apply --check "$p" && git -C upstream apply "$p" || exit 1
-done
-
+git clone --depth 1 --branch v1.4.7 https://github.com/ashhart/TensorFold.git upstream
 cd upstream
-nvcc -fatbin -O3 -std=c++17 -gencode=arch=compute_121,code=sm_121 \
-  -o "$ROOT/share/tp_mailbox.fatbin" zig/src/fabric/tp/mailbox.cu
+test "$(git rev-parse HEAD)" = beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082
+p="$RECIPE/patches-v147"
+git apply --index "$p/dsv41-tp1-nvme.patch"
+cp "$p/expert_slab.zig" "$p/forward_prefill_lm.zig" zig/src/families/deepseek_v41/
 
-zig build dsv41-serve \
+zig build test-lane-status-host test-dsv41-sampling-launch-host test-dsv41-env-host test-dsv41-draft test-dsv41-kv -j1
+zig build dsv41-serve -Dsm=121 -Doptimize=ReleaseSafe \
   -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
-  -Dtp-fatbin="$ROOT/share/tp_mailbox.fatbin" -Dsm=121 \
-  -Doptimize=ReleaseFast --prefix "$ROOT" -j4
-
-zig build dsv41-assets dsv41-engram-pack \
-  -Doptimize=ReleaseFast --prefix "$ROOT" -j4
+  --prefix "$ROOT" -j4
+zig build dsv41-assets dsv41-engram-pack -Doptimize=ReleaseSafe --prefix "$ROOT" -j4
 ```
 
 Optional grammar library (`libtfgrammar.so` for structured output and required tool calls):
@@ -124,6 +111,7 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 Run `generate-assets-tp1.sh` (requires Python with `torch` and `triton`, e.g. from a CUDA 13 PyTorch venv or container):
 
 ```bash
+cd "$RECIPE"
 cp pfdense-table.json "$ROOT/assets-tp1/pfdense-table.json"
 chmod +x generate-assets-tp1.sh
 ROOT="$ROOT" ./generate-assets-tp1.sh
@@ -133,7 +121,7 @@ What `generate-assets-tp1.sh` executes (pinned commits):
 
 1. `tf-dsv41-token-map --tokenizer "$MODEL_DIR/tokenizer.json" --config "$MODEL_DIR/config.json" --output "$ASSETS_DIR/engram-token-map.bin"`
 2. Fetches the build-only Python reference tree (`ashhart/TensorFold` @ `c4646171139ee8a3c38103eaa1699dad226ec12b` + 3 reference patches from `jayleaton/deepseek-v41-tensorfold-spark` @ `391d677b300d9b53e64f4265a261c0b329ea58e0`) and the generator scripts (`jayleaton/deepseek-v41-tensorfold-spark` @ `c2ff5c723979b258dd40dbbc8177d19b2911ee45`, `engine/zig/tools/zig/`).
-3. `PYTHONPATH="$REF_DIR/src" python3 "$TOOLS_DIR/dsv41_rope_tables.py" --config "$MODEL_DIR/config.json" --rows 264192 --out "$ASSETS_DIR/rope.bin"` (`262144 + 2048` rows).
+3. `PYTHONPATH="$REF_DIR/src" python3 "$TOOLS_DIR/dsv41_rope_tables.py" --config "$MODEL_DIR/config.json" --rows 266240 --out "$ASSETS_DIR/rope.bin"` (`262144 + 4096` rows).
 4. `python3 "$TOOLS_DIR/triton_fill.py" sigs --py "$REF_DIR/src" --out "$ASSETS_DIR/sigs.json"`.
 5. Runs `tf-dsv41-assets aot-needs "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json"` with `TF_TP_WORLD=1 TF_TP_RANK=0` and the serving env flags, then compiles all 150 `sm_121` cubins:
    `python3 "$TOOLS_DIR/triton_fill.py" compile --py "$REF_DIR/src" --needs "$ASSETS_DIR/needs.json" --options "$TOOLS_DIR/dsv41_triton_options.json" --arch 121 --have "$ASSETS_DIR/aot" --out "$ASSETS_DIR/aot"`.
@@ -147,7 +135,7 @@ per-expert file (~184 GiB) so one `O_DIRECT` read fetches `[w1 | w3 | w2]` toget
 ## 6. Run
 
 ```bash
-cp serve-dsv41.sh "$ROOT/serve-dsv41.sh" && chmod +x "$ROOT/serve-dsv41.sh"
+cp "$RECIPE/serve-dsv41.sh" "$ROOT/serve-dsv41.sh" && chmod +x "$ROOT/serve-dsv41.sh"
 "$ROOT/serve-dsv41.sh"                  # foreground; binds 127.0.0.1:8000 by default
 ```
 
@@ -166,44 +154,29 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: applicatio
 }'
 ```
 
-## 7. Measured results (one DGX Spark, GB10, 128 GB)
+## 7. Measurements
 
-Measured with `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (199 GiB + 189 GiB Engram), 89.0 GiB slab budget
-(1.75 GiB KV pool + 253 MiB extra buffers = 2,043/2,044 MiB in display carveout via `spark-attic`), `TF_DSV41_NON_BOS_GUARD=1`,
-`TF_DSV41_SLAB_PRUNE_MAX=0.12`, `TF_DSV41_SLAB_PRUNE_COV=0.80`, `TF_DSV41_EXPERT_TOPP=0.85`, DSpark drafts on:
+[Raw results](results.json) for one DGX Spark, 2.92 bpw, 89 GiB expert cache and `spark-attic`.
+Decode uses the mean of three 512-token runs at temperature 0 with thinking off.
+The code rate was **27.7 tok/s**. The prose rate was **17.4 tok/s**.
 
-### Decode (one request, 512 tokens, `temperature=0`, mean of 3 runs, thinking off)
+Cold prompts used unique text. The table shows median input lengths, time to first token and prefill rates.
 
-| Workload | Mean tok/s | Peak warm tok/s |
+| Target | Actual tokens | First token | Prefill (tok/s) |
+|---|---:|---:|---:|
+| 2K | 1,862 | 16.2 s | 115 |
+| 8K | 7,417 | 17.6 s | 423 |
+| 16K | 14,709 | 18.9 s | 779 |
+| 32K | 29,382 | 25.1 s | 1,171 |
+| 64K | 58,875 | 46.4 s | 1,269 |
+
+Concurrent 512-token essays, including time to first token:
+
+| Streams | Total tok/s | Mean tok/s per request |
 |---|---:|---:|
-| Code | **27.5 tok/s** | **47.9 tok/s** |
-| Prose | **17.8 tok/s** | **20.4 tok/s** |
-
-### Cold prefill (unique text, no cache hit, Layer-Major `M=8`)
-
-| Prompt length | First token (TTFT) | Prefill tok/s |
-|---|---:|---:|
-| 2K (`2,052` tok) | 17.1 s | 120 tok/s |
-| 8K (`8,228` tok) | 18.0 s | 457 tok/s |
-| 16K (`16,591` tok) | 20.0 s | 828 tok/s |
-| 32K (`32,838` tok) | 27.9 s | 1,177 tok/s |
-| 64K (`65,743` tok) | **52.8 s** | **1,244 tok/s** |
-
-Warm follow-up turns resume 98%+ of the prompt from the RAM LCP prefix cache in ~2 s.
-
-### Concurrent requests (end-to-end, 4 slots, 512-token essays)
-
-| Streams | Total tok/s | Per request |
-|---|---:|---:|
-| 1 | 16.8 tok/s | 16.8 tok/s |
-| 2 | 24.1 tok/s | 12.1 tok/s |
-| 4 | **35.5 tok/s** | 9.0 tok/s |
-
-### Quality (BenchLoop v0.2.3, 81 tasks, thinking on)
-
-| Overall Quality | `instructfollow` | `coding` | `toolcall` | `reasonmath` | `dataextract` | Runtime | Slab stats |
-|---:|---:|---:|---:|---:|---:|---:|---|
-| **85.7** | 94.5 | 93.8 | 90.0 | 77.0 | 73.3 | 40.1 min | 96.0% LFU hit, 1.55 ms/layer |
+| 1 | 17.4 | 17.4 |
+| 2 | 24.4 | 12.3 |
+| 4 | 35.4 | 9.0 |
 
 ## 8. Key settings
 
@@ -220,13 +193,17 @@ Warm follow-up turns resume 98%+ of the prompt from the RAM LCP prefix cache in 
 | `TF_DSV41_PF_LM_BATCH` | `8` | Layer-Major prefill segment batch size (reuses Pool B across 8×4K segments, bit-exact) |
 | `TF_DSV41_ENGRAM_AIO`, `TF_DSV41_ENGRAM_CACHE` | `1`, `524288` | 512-entry `io_uring`/AIO Engram streaming with zero-tombstone cache and APST keepalive |
 | `TF_DSV41_DEPTH_OVERHEAD_MS` | `35` | NVMe-overhead-aware DSpark speculative draft depth pricing |
-| `TF_DSV41_IMAGES`, `TF_DSV41_BIAS_VL` | `native`, `$MODEL_DIR` | Native CUDA vision tower (up to 8 images/req) |
+| `TF_DSV41_VISION_MAX_IMAGES` | `16` | Maximum images per request |
+| `TF_DSV41_ARENA`, `TF_DSV41_EX_STACKS` | `pack`, `1` | Pack boot buffers and reuse expert stacks |
+| `TF_DSV41_CUDA_FUSE_DEC` | `1` | Use native CUDA for Engram fusion |
+| `TF_DSV41_DRAFT_AUTOSKIP` | `0` | Keep speculative drafting enabled |
+| `TF_DSV41_PREFILL_DECODE_ROWS`, `TF_DSV41_PREFILL_OLDEST_PCT` | `512`, `25` | Limit prefill work during decode and reserve a share for the oldest eligible prompt |
 
 ## 9. Troubleshooting
 
 | Symptom | Action |
 |---|---|
-| Patches fail to apply | Check out exact upstream commit `daf2383523218288dd4b77584db144568b1f9b25` |
+| Patches fail to apply | Check out exact upstream commit `beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082` |
 | First boot takes several minutes | Normal once: `expert_slab` packs `experts.nvme` (~184 GiB) on first start; subsequent boots warm-preload in ~16 s |
 | Low `MemAvailable` during long prefills | Lower `TF_DSV41_EXPERT_CACHE_GIB` (e.g., `84` without display carveout) |
 | `libnccl.so.2` or `libtfgrammar.so` not found | Add CUDA 13 `lib64`, NCCL `lib`, and `$ROOT/lib` to `LD_LIBRARY_PATH` |
