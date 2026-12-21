@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 324" width="960" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">Muse Glimmer 1.5 30B on one DGX Spark</title>
+  <desc id="desc">Two 131,072-token streams. Four images per request. KV uses 2,024 of 2,044 MiB of display memory.</desc>
+  <rect width="960" height="324" rx="20" fill="#101d30"/>
+  <g font-family="DejaVu Sans, sans-serif" fill="#f5f9ff">
+    <text x="36" y="46" font-size="16" letter-spacing="2" fill="#78ead0">DGX SPARK  /  GB10  /  NVFP4 + DFlash-2</text>
+    <text x="36" y="99" font-size="40" font-weight="bold">Muse Glimmer 1.5 30B</text>
+    <g font-size="30" font-weight="bold">
+      <text x="36" y="165">2 × 131,072</text>
+      <text x="358" y="165">19.88 GiB</text>
+      <text x="660" y="165">4 images</text>
+    </g>
+    <g font-size="17" fill="#bdcde5">
+      <text x="36" y="194">Streams × tokens</text>
+      <text x="358" y="194">Model memory</text>
+      <text x="660" y="194">Per request</text>
+    </g>
+    <text x="36" y="253" font-size="19">Display memory for FP8 KV</text>
+    <text x="924" y="253" text-anchor="end" font-size="19">2,024 / 2,044 MiB</text>
+    <rect x="36" y="273" width="888" height="13" rx="6" fill="#40516b"/>
+    <rect x="36" y="273" width="879.3" height="13" rx="6" fill="#78ead0"/>
+  </g>
+</svg>

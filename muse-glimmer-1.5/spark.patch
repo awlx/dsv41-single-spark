@@ -1,0 +1,238 @@
+diff --git a/zig/src/cuda_dense/device_fail_test.zig b/zig/src/cuda_dense/device_fail_test.zig
+index 7a227e32f307..06d27316f57e 100644
+--- a/zig/src/cuda_dense/device_fail_test.zig
++++ b/zig/src/cuda_dense/device_fail_test.zig
+@@ -192,5 +192,5 @@ test "a sampled row over NaN or an infinity is refused before any draw reads it,
+     k.draws = .{ .draw_fn = function(&d, 2), .draw_ids_fn = function(&d, 9), .logprob_rows_fn = function(&d, 9), .topk_slices_fn = function(&d, 9), .topk_merge_fn = function(&d, 9) };
+     var greedy: [draws.ring + mdl.round_rows]bool = @splat(true);
+-    var x: draws.Draws = .{ .d = &d, .k = &k, .s = s, .vocab = 512, .tok = buffer(&d, 0, 64), .picks = buffer(&d, 64, 128), .greedy = &greedy, .meta = buffer(&d, 512, 64) };
++    var x: draws.Draws = .{ .d = &d, .k = &k, .s = s, .vocab = 512, .tok = buffer(&d, 0, 64), .picks = buffer(&d, 64, 128), .greedy = &greedy, .meta = buffer(&d, 512, 64), .row_rules = buffer(&d, 576, 128), .row_meta = buffer(&d, 704, 64) };
+     const Pick = cuda.tree_round.Pick;
+     var picks = [2]Pick{ .{ .token = 3, .nonfinite = 0 }, .{ .token = 4, .nonfinite = 0 } };
+diff --git a/zig/src/cuda_dense/dflash2.zig b/zig/src/cuda_dense/dflash2.zig
+index bafb6d400a9b..23b775f6e8ed 100644
+--- a/zig/src/cuda_dense/dflash2.zig
++++ b/zig/src/cuda_dense/dflash2.zig
+@@ -171,5 +171,5 @@ test "the published Nanbeige draft spans the served context and a block" {
+ }
+
+-test "lanes admission counts a slot's draft caches: keys and values, 5 layers, 8327 rows of 1024 at context 8192" {
++test "lanes admission counts a slot's draft caches: keys and values, 5 layers and one absorb chunk at context 8192" {
+     const a = std.testing.allocator;
+     const io = std.testing.io;
+@@ -180,5 +180,5 @@ test "lanes admission counts a slot's draft caches: keys and values, 5 layers, 8
+     defer a.free(dir);
+     const c = try readConfig(a, io, dir, 3072, 166144, 44, 8192);
+-    const slot: usize = 2 * 5 * (8200 - 1 + 128) * 1024 * 2;
++    const slot: usize = 2 * 5 * (8200 - 1 + draft_ops.absorb_rows) * 1024 * 2;
+     try std.testing.expectEqual(slot, draft_ops.Ops.slotBytes(c));
+     var g: dw.Graph = undefined;
+diff --git a/zig/src/cuda_dense/model.zig b/zig/src/cuda_dense/model.zig
+index 0d4ba50f078c..0b9fff239d25 100644
+--- a/zig/src/cuda_dense/model.zig
++++ b/zig/src/cuda_dense/model.zig
+@@ -51,4 +51,7 @@ pub const Model = struct {
+     slots: usize = 0, // streams with a table row: none until attach
+     pages: usize = 0, // pages in the arena
++    carve: ?cuda.Carveout = null,
++    full_span: ?DeviceBuffer = null,
++    swa_span: ?DeviceBuffer = null,
+     arena: u64 = 0, // [page][full_layer][K, V][512][kvRowElems]
+     table: u64 = 0, // int32 [slots][perSlot()]: slot s's full-pool page ids in position order
+@@ -195,5 +198,34 @@ pub const Model = struct {
+     }
+
++    pub fn reserveCarveout(m: *Model) !u64 {
++        const want = try cuda.carveout.requested(.read(false, @import("sys").environment.Process{})) orelse return 0;
++        m.carve = try cuda.Carveout.from(m.d, want);
++        const full = m.perSlot() * m.pageBytes();
++        const ring = if (m.g.swa_layers > 0) m.g.swaRingPages() * m.swaPageBytes() else 0;
++        if (full + ring > m.carve.?.bytes()) return error.CarveoutTooSmall;
++        return full + ring;
++    }
++
++    fn releaseSpans(m: *Model) void {
++        if (m.carve) |*c| {
++            if (m.swa_span) |b| c.give(b);
++            if (m.full_span) |b| c.give(b);
++        }
++        m.swa_span = null;
++        m.full_span = null;
++    }
++
++    fn kvArena(m: *Model, bytes: usize, span: *?DeviceBuffer) !u64 {
++        if (m.carve) |*c| {
++            const b = try c.take(bytes) orelse return error.CarveoutTooSmall;
++            span.* = b;
++            return b.ptr;
++        }
++        return m.alloc(bytes);
++    }
++
+     pub fn deinit(m: *Model) void {
++        m.releaseSpans();
++        if (m.carve) |*c| c.close();
+         for (m.buffers.items) |*b| b.free();
+         m.buffers.deinit(m.gpa);
+@@ -209,5 +241,5 @@ pub const Model = struct {
+         errdefer m.undo(s, mark);
+         const bytes = pool * m.pageBytes();
+-        m.arena = try m.alloc(bytes);
++        m.arena = try m.kvArena(bytes, &m.full_span);
+         try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, bytes, s.handle), "cuMemsetD8Async");
+         const slots = extra + 1;
+@@ -222,5 +254,5 @@ pub const Model = struct {
+             const ring_pages = m.g.swaRingPages();
+             const swa_bytes = slots * ring_pages * m.swaPageBytes();
+-            m.swa_arena = try m.alloc(swa_bytes);
++            m.swa_arena = try m.kvArena(swa_bytes, &m.swa_span);
+             try m.d.check(m.d.api.cuMemsetD8Async(m.swa_arena, 0, swa_bytes, s.handle), "cuMemsetD8Async");
+             m.swa_table = try m.alloc(slots * per * 4);
+@@ -234,4 +266,5 @@ pub const Model = struct {
+         }
+         try s.synchronize();
++        if (m.carve) |*c| std.log.info("dense KV in display carveout: {d} bytes of {d}", .{ c.bytes() - c.freeBytes(), c.bytes() });
+         m.slots = slots;
+         m.pages = pool;
+@@ -241,4 +274,5 @@ pub const Model = struct {
+     fn undo(m: *Model, s: cuda.Stream, mark: usize) void {
+         cuda.completion.drain(m.d, s, "the dense engine's page arena fill did not drain before it was freed");
++        m.releaseSpans();
+         while (m.buffers.items.len > mark) {
+             var b = m.buffers.pop().?;
+diff --git a/zig/src/cuda_dense/native.zig b/zig/src/cuda_dense/native.zig
+index a3be8c509f2f..865cc6e94db7 100644
+--- a/zig/src/cuda_dense/native.zig
++++ b/zig/src/cuda_dense/native.zig
+@@ -172,4 +172,5 @@ fn WithTower(comptime R: type, comptime T: type) type {
+             /// --vision: what the server's image requests reach (native/cuda_vision_offer.zig).
+             vision: ?*T = null,
++            carved_bytes: u64 = 0,
+         };
+         pub const OpenedDrafter = struct {
+@@ -180,7 +181,11 @@ fn WithTower(comptime R: type, comptime T: type) type {
+         };
+
+-        /// The checkpoint, the tower with --vision, the kernels, the scratch; streams' pages come with attach.
++        /// Reserve the loan before admission. Only KV planes, not page tables, live outside RAM.
+         pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+-            return C.loaded(Loaded, try C.open(gpa, io, ctx, dir, kernels, o));
++            const own = try C.open(gpa, io, ctx, dir, kernels, o);
++            var loaded = C.loaded(Loaded, own);
++            errdefer loaded.deinit(loaded.ctx);
++            loaded.carved_bytes = try own.m.reserveCarveout();
++            return loaded;
+         }
+
+diff --git a/zig/src/cuda_dense/native_test.zig b/zig/src/cuda_dense/native_test.zig
+index 344ab7fb4c07..4bc76eba9162 100644
+--- a/zig/src/cuda_dense/native_test.zig
++++ b/zig/src/cuda_dense/native_test.zig
+@@ -39,5 +39,5 @@ test "Native emits the host decls a dense family takes and no others" {
+     try std.testing.expectEqualStrings("tiny_dense", N.model_type);
+     try std.testing.expect(N.keeps_no_prompts and !N.reasoning and !N.takes_drafter);
+-    try std.testing.expectEqual(@as(u32, 16), N.window_rows);
++    try std.testing.expectEqual(@as(u32, 64), N.window_rows);
+     try std.testing.expectEqual(@as(u32, 2304), N.prompt_rows);
+     try std.testing.expectEqual(@as(u32, 1), N.max_segments);
+@@ -48,5 +48,6 @@ test "Native emits the host decls a dense family takes and no others" {
+
+ test "a recipe with a tower adds exactly the vision decls and fields the host reads, the rest as text-only" {
+-    try std.testing.expect(comptime exactly(V, text_decls, .{ "default_image_tokens", "visionBytes" }));
++    try std.testing.expect(comptime exactly(V, text_decls, .{ "default_image_tokens", "visionBytes", "OpenedDrafter", "openDrafter" }));
++    try std.testing.expect(!V.takes_drafter);
+     try std.testing.expect(@FieldType(V.Options, "vision") == ?Fake.Limits);
+     try std.testing.expect(@FieldType(V.Loaded, "vision") == ?*Fake);
+diff --git a/zig/src/cuda_dense/pages.zig b/zig/src/cuda_dense/pages.zig
+index 8da689a1e6f8..4b34f0b6fb42 100644
+--- a/zig/src/cuda_dense/pages.zig
++++ b/zig/src/cuda_dense/pages.zig
+@@ -82,9 +82,9 @@ test "dots' page: 512 rows of 28 layers' keys and values at 2 x 128 dims, 14 MiB
+ test "a request holds its prompt, its reply and the verify window in whole pages" {
+     try std.testing.expectEqual(@as(usize, 1), pagesFor(1, 1));
+-    try std.testing.expectEqual(@as(usize, 1), pagesFor(400, 96));
+-    try std.testing.expectEqual(@as(usize, 2), pagesFor(400, 97));
++    try std.testing.expectEqual(@as(usize, 1), pagesFor(400, 48));
++    try std.testing.expectEqual(@as(usize, 2), pagesFor(400, 49));
+     try std.testing.expectEqual(@as(usize, 65), pagesFor(32768, 0));
+     try std.testing.expectEqual(@as(usize, 65), perSlot(32768));
+-    try std.testing.expectEqual(@as(usize, 1), perSlot(496));
+-    try std.testing.expectEqual(@as(usize, 2), perSlot(497));
++    try std.testing.expectEqual(@as(usize, 1), perSlot(448));
++    try std.testing.expectEqual(@as(usize, 2), perSlot(449));
+ }
+diff --git a/zig/src/families/dflash/drafter.zig b/zig/src/families/dflash/drafter.zig
+index 060a55fe839e..742df993fe62 100644
+--- a/zig/src/families/dflash/drafter.zig
++++ b/zig/src/families/dflash/drafter.zig
+@@ -369,5 +369,5 @@ fn drafterType(comptime L: type, comptime capacity: ?usize) type {
+                 break :blk d.graph.config.block;
+             };
+-            if (d.batched and (d.source.taps_stacked != null or d.source.taps_stacked_rows != null) and holds.len >= 2 and absorbs.len <= 32 and holds.len <= 32) {
++            if (d.batched and (d.source.taps_stacked != null or d.source.taps_stacked_rows != null) and holds.len >= 2 and absorbs.len <= round_capacity and holds.len <= round_capacity) {
+                 if (try d.draftRoundBatched(absorbs, holds, shared_blk, stream_cap)) return;
+             }
+diff --git a/zig/src/families/muse_glimmer_nvfp4/dflash2.zig b/zig/src/families/muse_glimmer_nvfp4/dflash2.zig
+index d71ff43c9017..e2dd164d10ec 100644
+--- a/zig/src/families/muse_glimmer_nvfp4/dflash2.zig
++++ b/zig/src/families/muse_glimmer_nvfp4/dflash2.zig
+@@ -576,4 +576,6 @@ pub const Ops = struct {
+                 .mlp_conv = .{ .projection = mc_p, .base = mc_b },
+             };
++            // Keep graph tensor views valid; discard only file-backed pages after upload.
++            for (ckp.files.items) |*file| file.release(ckp.gpa);
+         }
+
+diff --git a/zig/src/families/muse_glimmer_nvfp4/weights.zig b/zig/src/families/muse_glimmer_nvfp4/weights.zig
+index 58552f2540ce..297e617d0569 100644
+--- a/zig/src/families/muse_glimmer_nvfp4/weights.zig
++++ b/zig/src/families/muse_glimmer_nvfp4/weights.zig
+@@ -279,12 +279,4 @@ pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Str
+     defer packer.unload();
+
+-    // Staging buffers sized for NVFP4/FP8 linears (BF16 lm_head uses a short-lived temp buffer).
+-    const max_c_bytes = @max(c.vocab * (c.hidden / 2), c.intermediate * (c.hidden / 2));
+-    const max_s_bytes = @max(c.vocab * (c.hidden / 16), c.intermediate * (c.hidden / 16));
+-    var stage_c = try Buffer.alloc(d, max_c_bytes);
+-    defer stage_c.free();
+-    var stage_s = try Buffer.alloc(d, max_s_bytes);
+-    defer stage_s.free();
+-
+     var w: Weights = .{ .gpa = a, .cfg = c };
+     errdefer w.deinit();
+@@ -310,9 +302,18 @@ pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Str
+     }
+
++    ck.release();
++
+     // 2. Final norm (standard RMSNorm, NOT +1.0)
+     w.norm = try uploadNorm(&w, d, &ck, try std.fmt.bufPrint(&nb, "{s}.norm.weight", .{prefix}), c.hidden, false);
+
+     // 3. Untied lm_head (W4A16_NVFP4 or BF16)
+-    w.head = try uploadLinear(&w, d, s, &packer, stage_c, stage_s, &ck, "lm_head", c.vocab, c.hidden, false);
++    {
++        var codes = try Buffer.alloc(d, c.vocab * (c.hidden / 2));
++        defer codes.free();
++        var scales = try Buffer.alloc(d, c.vocab * (c.hidden / 16));
++        defer scales.free();
++        w.head = try uploadLinear(&w, d, s, &packer, codes, scales, &ck, "lm_head", c.vocab, c.hidden, false);
++    }
++    ck.release();
+
+     // 4. 52 Decoder layers (NVFP4 or mixed FP8-attn + NVFP4-MLP)
+@@ -320,4 +321,9 @@ pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Str
+     const qw = c.qWidth();
+     const kvw = c.kvWidth();
++    const width = @max(c.intermediate, qw, kvw);
++    var stage_c = try Buffer.alloc(d, width * (c.hidden / 2));
++    defer stage_c.free();
++    var stage_s = try Buffer.alloc(d, width * (c.hidden / 16));
++    defer stage_s.free();
+     for (w.layers, 0..) |*L, i| {
+         const q_w = try uploadLinear(&w, d, s, &packer, stage_c, stage_s, &ck, try std.fmt.bufPrint(&nb, "{s}.layers.{d}.self_attn.q_proj", .{ prefix, i }), qw, c.hidden, false);
+@@ -346,3 +352,5 @@ pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Str
+             .mlp_down_act = md_w.act,
+         };
++        // Each projection has finished uploading. The GPU and file cache share RAM on GB10.
++        ck.release();
+     }

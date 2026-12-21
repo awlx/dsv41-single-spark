@@ -61,6 +61,7 @@ TensorFold requires an API key for other addresses.
 | [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | `v1.4.5` (`c922e13982`) + 4 patches | **45.9 / 30.5 tok/s** | **1,333 tok/s** at 133,247 tokens | 4 slots, 524K window (FP8 paged KV + 64 GiB disk cache) | **87.2** quality |
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
 | [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4) | `8ee0dcfa1c48` + [Nano patches](./mistral-5-nano/#build) | **66.17 / 51.08 tok/s** | **2,906.04 / 2,567.21 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
+| [`muse-glimmer-1.5/`](./muse-glimmer-1.5/) | **Muse Glimmer 1.5 30B** (NVFP4, DFlash-2, vision) | `40b2bb87bfd8` + Mia and Spark patches | — | — | 2 × 131,072 tokens, 4 images per request | — |
 
 ## Security and licenses
 
