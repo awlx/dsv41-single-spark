@@ -1,5 +1,5 @@
 [Unit]
-Description=DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw + Native Vision + Zero-Copy NVMe Expert Slab on DGX Spark
+Description=DeepSeek-V4.1-Flash-1214 EXL3 + Native Vision on one DGX Spark
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=10min

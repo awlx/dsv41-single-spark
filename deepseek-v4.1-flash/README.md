@@ -1,9 +1,24 @@
-# DeepSeek-V4.1-Flash-1214 (EXL3 2.9 bpw) on one DGX Spark with TensorFold
+# DeepSeek-V4.1-Flash-1214 on one DGX Spark with TensorFold
 
 This guide sets up **DeepSeek-V4.1-Flash-1214** (763B MoE) on **one** NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified
 memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold) v1.4.7 with the [TP=1 patch set](patches-v147/).
-Backbone routed experts are served through a zero-copy unified-memory LFU/LRU NVMe slab cache (`O_DIRECT` Linux AIO)
-with GPU+NVMe hit/miss overlap, while the external 189 GiB Engram tables stream from NVMe via `io_uring`.
+Select one of two models. Both use the same engine build.
+
+| | 1.55 bpw (recommended) | 2.92 bpw |
+|---|---|---|
+| Model | [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark) | [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) |
+| Start script | `serve-dsv41-155.sh` | `serve-dsv41.sh` |
+| Experts | All in RAM | RAM cache, the rest streams from NVMe |
+| Engram | Streams from NVMe | Streams from NVMe |
+| Context | 4 slots share 1M tokens, up to 1M per request | 4 slots share 1M tokens, up to 262K per request |
+| Code / prose | **76.2 / 35.0 tok/s** | 27.7 / 17.4 tok/s |
+| Four requests | **82.8 tok/s** | 35.4 tok/s |
+| Prefill, about 59K tokens | **1,905 tok/s** | 1,269 tok/s |
+| BenchLoop 0.2.3 quality | 84.6 | 84.5 to 86.1 |
+| Disk space | About 300 GiB | About 600 GiB |
+| `spark-attic` | Required | Optional |
+
+Both models need a fast local NVMe SSD during inference.
 
 Read this first:
 
@@ -11,9 +26,9 @@ Read this first:
 - Check the licenses of the model weights, engine, and optional dependencies before use.
 - Clients must validate tool names and arguments before executing any tool call.
 
-![DeepSeek-V4.1-Flash-1214 benchmark card](card.png)
+![DeepSeek-V4.1-Flash-1214 1.55 bpw benchmark card](card.png)
 
-## 1. What you get
+## 1. What you get with 2.92 bpw
 
 | Item | Value |
 |---|---|
@@ -29,7 +44,9 @@ Read this first:
 ## 2. Requirements
 
 - One NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory) with a fast PCIe Gen4/Gen5 NVMe SSD (~5+ GB/s read).
-- Disk space: ~600 GiB free (~199 GiB EXL3 checkpoint + ~184 GiB packed `experts.nvme` + ~189 GiB packed Engram shards; raw Engram safetensors can be deleted after packing).
+- Disk space for 2.92 bpw: ~600 GiB free (~199 GiB EXL3 checkpoint + ~184 GiB packed `experts.nvme` + ~189 GiB packed Engram shards; raw Engram safetensors can be deleted after packing).
+- Disk space for 1.55 bpw: ~300 GiB (~109 GiB checkpoint + ~189 GiB packed Engram shards). Packing needs ~189 GiB more for the raw Engram shards.
+- For 1.55 bpw: no desktop session and no other GPU process. About 4 GiB of memory stays free.
 - Build tools: Zig **0.17.0** (aarch64 Linux), CUDA 13 toolkit (`nvcc`), NCCL 2 (`libnccl.so.2`), `git`, `python3` with `torch` and `triton` (for the one-time `rope.bin` / Triton AOT asset step).
 - Optional: xgrammar **v0.2.8** (`libtfgrammar.so`) for structured output and required tool calls; libjpeg-turbo `3.1.4.1` and libwebp `1.6.0` for JPEG/WebP vision inputs; `spark-attic` display carveout daemon (+2,044 MiB device memory for the 1.75 GiB KV pool).
 
@@ -40,10 +57,11 @@ Read this first:
 | `patches-v147/dsv41-tp1-nvme.patch` | Combined engine patch with CUDA kernels, Engram I/O, scheduling, vision and cancellation handling |
 | `patches-v147/expert_slab.zig` | NVMe expert cache |
 | `patches-v147/forward_prefill_lm.zig` | Layer-major prefill |
-| `results.json` | Measurements for the benchmark card |
-| `generate-assets-tp1.sh` | Self-contained TP=1 generator for `engram-token-map.bin`, `rope.bin`, `sigs.json`, `needs.json`, and all 150 `sm_121` Triton AOT cubins (`aot/`) |
+| `results-155.json`, `results.json` | Measurements for 1.55 bpw and 2.92 bpw |
+| `generate-assets-tp1.sh` | Self-contained TP=1 generator for `engram-token-map.bin`, `rope.bin`, `sigs.json`, `needs.json`, and all `sm_121` Triton AOT cubins (`aot/`) |
 | `pfdense-table.json` | Tuned `sm_121` `pfdense` dispatch table |
-| `serve-dsv41.sh` | Portable start script with measured TP=1 settings |
+| `serve-dsv41-155.sh`, `serve-dsv41.sh` | Start scripts for 1.55 bpw and 2.92 bpw |
+| `reliability.py` | Checks tool calls, JSON output, images, long prompts, cancellation and free memory |
 | `dsv41.service` | Portable systemd user unit |
 
 ## 4. Build
@@ -84,7 +102,21 @@ cp "$ROOT/grammar-out/native/lib/libtfgrammar.so" "$ROOT/lib/"
 
 ## 5. Download weights and pack Engram & assets
 
-### 5.1 Download the 2.9 bpw EXL3 checkpoint (199 GiB)
+### 5.1 Download a checkpoint
+
+For 1.55 bpw (109 GiB):
+
+```bash
+hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark \
+  --revision 79cfc0c795b7a4035e0ea4f74bc79d8fd47cb7a0 \
+  --local-dir "$ROOT/models/dsv41-1214-mia-1.55bpw"
+(cd "$ROOT/models/dsv41-1214-mia-1.55bpw" && sha256sum --quiet -c SHA256SUMS)
+```
+
+At this revision, the check reports `README.md: FAILED`. The list has an old hash for that file.
+All other files must pass.
+
+For 2.92 bpw (199 GiB):
 
 ```bash
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
@@ -112,12 +144,22 @@ Run `generate-assets-tp1.sh` (requires Python with `torch` and `triton`, e.g. fr
 
 ```bash
 cd "$RECIPE"
-cp pfdense-table.json "$ROOT/assets-tp1/pfdense-table.json"
 chmod +x generate-assets-tp1.sh
+
+# 1.55 bpw, 1M context
+mkdir -p "$ROOT/assets-tp1-155"
+cp pfdense-table.json "$ROOT/assets-tp1-155/"
+ROOT="$ROOT" MODEL_DIR="$ROOT/models/dsv41-1214-mia-1.55bpw" ASSETS_DIR="$ROOT/assets-tp1-155" \
+  TF_DSV41_CONTEXT=1048576 SERVE_SCRIPT="$RECIPE/serve-dsv41-155.sh" ./generate-assets-tp1.sh
+
+# 2.92 bpw, 262K context
+cp pfdense-table.json "$ROOT/assets-tp1/"
 ROOT="$ROOT" ./generate-assets-tp1.sh
 ```
 
-What `generate-assets-tp1.sh` executes (pinned commits):
+With `SERVE_SCRIPT`, the generator reads the settings from the start script.
+
+What `generate-assets-tp1.sh` executes for 2.92 bpw (pinned commits):
 
 1. `tf-dsv41-token-map --tokenizer "$MODEL_DIR/tokenizer.json" --config "$MODEL_DIR/config.json" --output "$ASSETS_DIR/engram-token-map.bin"`
 2. Fetches the build-only Python reference tree (`ashhart/TensorFold` @ `c4646171139ee8a3c38103eaa1699dad226ec12b` + 3 reference patches from `jayleaton/deepseek-v41-tensorfold-spark` @ `391d677b300d9b53e64f4265a261c0b329ea58e0`) and the generator scripts (`jayleaton/deepseek-v41-tensorfold-spark` @ `c2ff5c723979b258dd40dbbc8177d19b2911ee45`, `engine/zig/tools/zig/`).
@@ -126,7 +168,7 @@ What `generate-assets-tp1.sh` executes (pinned commits):
 5. Runs `tf-dsv41-assets aot-needs "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json"` with `TF_TP_WORLD=1 TF_TP_RANK=0` and the serving env flags, then compiles all 150 `sm_121` cubins:
    `python3 "$TOOLS_DIR/triton_fill.py" compile --py "$REF_DIR/src" --needs "$ASSETS_DIR/needs.json" --options "$TOOLS_DIR/dsv41_triton_options.json" --arch 121 --have "$ASSETS_DIR/aot" --out "$ASSETS_DIR/aot"`.
 
-### 5.4 Expert slab (`experts.nvme` + `experts.idx`)
+### 5.4 Expert slab (`experts.nvme` + `experts.idx`), 2.92 bpw only
 
 Built automatically on first server start inside `TF_DSV41_EXPERT_PACK` (`$ROOT/experts-1214-2.9bpw`) as a 4 KiB-aligned
 per-expert file (~184 GiB) so one `O_DIRECT` read fetches `[w1 | w3 | w2]` together. Warm LFU frequencies persist in
@@ -135,7 +177,8 @@ per-expert file (~184 GiB) so one `O_DIRECT` read fetches `[w1 | w3 | w2]` toget
 ## 6. Run
 
 ```bash
-cp "$RECIPE/serve-dsv41.sh" "$ROOT/serve-dsv41.sh" && chmod +x "$ROOT/serve-dsv41.sh"
+# 1.55 bpw. For 2.92 bpw, copy serve-dsv41.sh instead.
+cp "$RECIPE/serve-dsv41-155.sh" "$ROOT/serve-dsv41.sh" && chmod +x "$ROOT/serve-dsv41.sh"
 "$ROOT/serve-dsv41.sh"                  # foreground; binds 127.0.0.1:8000 by default
 ```
 
@@ -154,7 +197,35 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: applicatio
 }'
 ```
 
+Then run `python3 reliability.py` on the Spark. It uses `TENSORFOLD_API_KEY` if it is set.
+Set `LONG_WORDS=20000,440000` to test a prompt of about 856K tokens.
+
 ## 7. Measurements
+
+### 1.55 bpw, 1M context
+
+[Raw results](results-155.json) for one DGX Spark with `spark-attic`.
+Decode uses the mean of three 512-token runs at temperature 0 with thinking off.
+
+| Target | Actual tokens | First token | Prefill (tok/s) |
+|---|---:|---:|---:|
+| 2K | 1,840 | 1.5 s | 1,243 |
+| 8K | 7,328 | 4.3 s | 1,722 |
+| 16K | 14,685 | 8.0 s | 1,843 |
+| 32K | 29,381 | 15.3 s | 1,921 |
+| 64K | 58,834 | 30.9 s | 1,905 |
+
+| Streams | Total tok/s | Mean tok/s per request |
+|---|---:|---:|
+| 1 | 33.1 | 33.1 |
+| 2 | 53.3 | 26.7 |
+| 4 | 82.8 | 20.8 |
+
+The reliability test passed. A prompt of 855,762 tokens took 649 s and gave the correct answer.
+The lowest free memory was 3.8 GiB. One request near 1M tokens uses the full KV pool. Other requests then wait.
+BenchLoop 0.2.3 quality was 84.6 in two runs at 262K context.
+
+### 2.92 bpw, 262K context
 
 [Raw results](results.json) for one DGX Spark, 2.92 bpw, 89 GiB expert cache and `spark-attic`.
 Decode uses the mean of three 512-token runs at temperature 0 with thinking off.
@@ -178,7 +249,7 @@ Concurrent 512-token essays, including time to first token:
 | 2 | 24.4 | 12.3 |
 | 4 | 35.4 | 9.0 |
 
-## 8. Key settings
+## 8. Key settings for 2.92 bpw
 
 | Setting | Default | Purpose |
 |---|---|---|
@@ -205,7 +276,8 @@ Concurrent 512-token essays, including time to first token:
 |---|---|
 | Patches fail to apply | Check out exact upstream commit `beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082` |
 | First boot takes several minutes | Normal once: `expert_slab` packs `experts.nvme` (~184 GiB) on first start; subsequent boots warm-preload in ~16 s |
-| Low `MemAvailable` during long prefills | Lower `TF_DSV41_EXPERT_CACHE_GIB` (e.g., `84` without display carveout) |
+| 1.55 bpw does not start or runs out of memory | Start `spark-attic`. Stop the desktop session and other GPU processes. Run `echo 1 > /proc/sys/vm/compact_memory` as root. If necessary, set `TF_DSV41_CONTEXT=262144` |
+| Low `MemAvailable` during long prefills with 2.92 bpw | Lower `TF_DSV41_EXPERT_CACHE_GIB` (e.g., `84` without display carveout) |
 | `libnccl.so.2` or `libtfgrammar.so` not found | Add CUDA 13 `lib64`, NCCL `lib`, and `$ROOT/lib` to `LD_LIBRARY_PATH` |
 | `O_DIRECT` open fails on `experts.nvme` | Place `TF_DSV41_EXPERT_PACK` on a local filesystem that supports `O_DIRECT` (ext4/xfs on NVMe, not tmpfs/overlayfs) |
 
@@ -214,4 +286,4 @@ Concurrent 512-token essays, including time to first token:
 - Engine: [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (Apache-2.0). Patches are derived work under the same license.
 - Kernel, vision, sampling, RAM-pack, and `io_uring` Engram ports from [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks), and [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark).
 - Triton AOT & RoPE generator scripts from [jayleaton/deepseek-v41-tensorfold-spark](https://github.com/jayleaton/deepseek-v41-tensorfold-spark).
-- Model: `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT) and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` (MIT, ExLlamaV3 by turboderp).
+- Model: `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT) and the `Mia-AiLab` EXL3 quants (MIT, ExLlamaV3 by turboderp).

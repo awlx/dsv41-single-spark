@@ -96,6 +96,15 @@ fi
 
 # 5. Enumerate TP=1 (world=1, rank=0) AOT needs under the exact serving env, then compile sm_121 cubins
 echo "[5/5] Enumerating TP=1 AOT needs and compiling sm_121 cubins..."
+if [[ -n "${SERVE_SCRIPT:-}" ]]; then
+  # Read the settings from the start script. Run aot-needs instead of the server.
+  NEEDS_CMD="$(mktemp)"
+  trap 'rm -f "$NEEDS_CMD"' EXIT
+  printf '#!/bin/sh\nexec "%s" aot-needs "%s" "%s"\n' \
+    "$ROOT/bin/tf-dsv41-assets" "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json" > "$NEEDS_CMD"
+  chmod +x "$NEEDS_CMD"
+  DSV41_BIN="$NEEDS_CMD" TF_DSV41_ASSETS="$ASSETS_DIR" TF_DSV41_CONTEXT="$CONTEXT" bash "$SERVE_SCRIPT"
+else
 TF_EXPERIMENTAL=deepseek \
 TF_TP_WORLD=1 \
 TF_TP_RANK=0 \
@@ -156,6 +165,7 @@ TF_DSV41_SAMPLING=1 \
 TF_DSV41_GRAMMAR=1 \
 TF_DSV41_GRAPHS=0 \
   "$ROOT/bin/tf-dsv41-assets" aot-needs "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json"
+fi
 
 "$PYTHON" "$TOOLS_DIR/triton_fill.py" compile \
   --py "$REF_DIR/src" \
