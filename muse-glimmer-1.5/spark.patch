@@ -1,3 +1,355 @@
+diff --git a/zig/src/core/lane_host_load.zig b/zig/src/core/lane_host_load.zig
+index bad0681c32d1..cfd4d71b88de 100644
+--- a/zig/src/core/lane_host_load.zig
++++ b/zig/src/core/lane_host_load.zig
+@@ -109,5 +109,5 @@ pub fn progress(h: *LaneHost, job: *Job) void {
+     take(h, p);
+     const s = &job.stream;
+-    if (s.cached == p.hint or s.reuse_failed) p.sure = true; // a returned chunk has settled the restore
++    if (s.cached >= p.hint or s.reuse_failed) p.sure = true; // a returned chunk has settled the restore
+     if (!h.core.backend.vtable.reports_fill or !p.sure) return; // a start in doubt counts at the report
+     const start = if (s.reuse_failed) 0 else @max(s.cached, p.hint);
+diff --git a/zig/src/core/lane_job.zig b/zig/src/core/lane_job.zig
+index bdfdd2538edd..517184419bda 100644
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -173,5 +173,5 @@ pub const Job = struct {
+         if (!job.started) return store.release(e);
+         job.stream.reuse.saved = null; // the backend restores before its first chunk; a later keep may free it
+-        const ok = !job.stream.reuse_failed and job.stream.cached == e.at;
++        const ok = !job.stream.reuse_failed and job.stream.cached >= e.at; // past it: the engine held more in place
+         if (job.stream.reuse_failed or ok) store.resumedWithReason(e, job.cacheKey(), if (ok) null else job.stream.reuse_error orelse error.RestoreRejected) else store.release(e);
+     }
+diff --git a/zig/src/cuda_dense/backend.zig b/zig/src/cuda_dense/backend.zig
+index 64202a91b72d..33268609f7da 100644
+--- a/zig/src/cuda_dense/backend.zig
++++ b/zig/src/cuda_dense/backend.zig
+@@ -25,4 +25,6 @@ pub const round_rows = mdl.round_rows;
+ pub const max_window = pages.window;
+
++const parking = @import("parked.zig");
++
+ const Lane = struct {
+     slot: usize,
+@@ -43,4 +45,29 @@ const Lane = struct {
+     tap_rows: usize = 0, // rows written in tap_step
+     tap_pos0: u64 = 0, // starting sequence position of those tap_step rows
++    history: std.ArrayList(u32) = .empty, // the prompt, then each kept row's token: what a parked slot is matched by
++    good: u64 = 0, // rows [0, good) are the history's: a later turn may resume there
++    written: u64 = 0, // one past the highest row written to the slot
++    whole: u64 = 0, // the lowest row whose sliding window the slot holds: a restored copy's end
++    tree: bool = false, // the last verify's rows branch: only `keep` says which stay
++    failed: bool = false, // a pass failed: its rows are never parked
++    parkable: bool = false,
++
++    /// A chain verified and never cut by `keep` stays whole.
++    pub fn settle(l: *Lane) void {
++        if (l.tree or l.good != l.base or l.len <= l.base or l.len - l.base > l.rows.items.len) return;
++        l.note(l.rows.items[0..@intCast(l.len - l.base)]);
++    }
++
++    /// `tokens` follow the good rows.
++    fn note(l: *Lane, tokens: []const u32) void {
++        if (!l.parkable) return;
++        l.history.shrinkRetainingCapacity(@intCast(l.good));
++        if (l.history.unusedCapacitySlice().len < tokens.len) {
++            l.parkable = false;
++            return;
++        }
++        l.history.appendSliceAssumeCapacity(tokens);
++        l.good += tokens.len;
++    }
+ };
+
+@@ -72,4 +99,8 @@ pub fn Dense(comptime R: type) type {
+         tap_chunk_rows: usize = 0,
+         tap_step_gen: u64 = 0,
++        parked: [round_rows]?parking.Parked = @splat(null), // finished conversations' rows, in the slots that wrote them
++        parks: u64 = 0,
++        park_on: bool = false, // TF_MG_KEEP_SLOTS, for a recipe that keeps prompt prefixes
++        refill: usize = 0, // TF_MG_KEEP_SLOT_TAPS: rows run again before a resumed prompt's end, for the drafter
+
+         /// The device bytes `init` allocates: the draws and a round's slots' last rows and rules.
+@@ -134,5 +165,7 @@ pub fn Dense(comptime R: type) type {
+                 l.rows.deinit(x.gpa);
+                 l.held.deinit(x.gpa);
++                l.history.deinit(x.gpa);
+             }
++            for (0..x.parked.len) |i| x.unpark(i);
+             if (x.pool) |*p| p.deinit();
+             x.lanes.deinit(x.gpa);
+@@ -154,7 +187,85 @@ pub fn Dense(comptime R: type) type {
+             if (@hasDecl(R, "keeps_copied_prefixes") and R.keeps_copied_prefixes) {
+                 snapshot.warmPool(x.m, x.e.s);
++                x.park_on = envRows("TF_MG_KEEP_SLOTS", 1) != 0;
++                x.refill = envRows("TF_MG_KEEP_SLOT_TAPS", 0);
++                if (x.park_on) try x.pool.?.joinReclaim(.{ .ctx = x, .call = reclaimParked });
+             }
+         }
+
++        fn envRows(name: [*:0]const u8, default: usize) usize {
++            const v = std.c.getenv(name) orelse return default;
++            return std.fmt.parseInt(usize, std.mem.span(v), 10) catch default;
++        }
++
++        /// The pool asks for pages: the oldest parked conversations give theirs back.
++        fn reclaimParked(ctx: *anyopaque, want: usize) bool {
++            const x: *D = @ptrCast(@alignCast(ctx));
++            const p = &x.pool.?;
++            while (p.available() < want) x.unpark(parking.oldest(&x.parked) orelse return false);
++            return true;
++        }
++
++        /// Slot `slot`'s parked rows go, and the slot is free.
++        fn unpark(x: *D, slot: usize) void {
++            var k = x.parked[slot] orelse return;
++            x.parked[slot] = null;
++            x.free[slot] = true;
++            for (k.ids) |id| x.pool.?.release(id);
++            k.deinit(x.gpa);
++        }
++
++        /// The finished lane's rows stay in its slot, their pages held for the next turn; false: nothing was kept.
++        fn park(x: *D, s: *const Stream, l: *Lane) bool {
++            if (!x.park_on or !l.parkable or l.failed) return false;
++            if (l.fill == null) l.settle();
++            const n: usize = @intCast(l.good);
++            const held = pages.pagesOf(n);
++            if (n < parking.least or held > l.lease.ids.items.len or n > l.history.items.len) return false;
++            const p = &x.pool.?;
++            const ids = x.gpa.dupe(u32, l.lease.ids.items[0..held]) catch return false;
++            l.history.shrinkRetainingCapacity(n);
++            const tokens = l.history.toOwnedSlice(x.gpa) catch {
++                x.gpa.free(ids);
++                return false;
++            };
++            for (ids) |id| p.retain(id);
++            p.finish(&l.lease);
++            x.parks += 1;
++            x.parked[l.slot] = .{ .tokens = tokens, .ids = ids, .written = l.written, .whole = l.whole, .salt = s.cache_salt, .stamp = x.parks };
++            return true;
++        }
++
++        /// Whether a stream's rows are its tokens' alone: no pixels, audio, injected memory or another machine's prefix.
++        fn plain(s: *const Stream) bool {
++            return s.reuse.hook != null and s.images.len == 0 and s.audios.len == 0 and s.embedding == null and s.readout == null and
++                s.prompt_logprobs == null and !s.memory_active and !s.reuse.remote and !s.reuse.spliced;
++        }
++
++        const Resumed = struct { slot: usize, at: usize, written: u64, whole: u64 };
++
++        /// The parked slot that serves most of `s`'s prompt, past any copied state: its pages leased again, the rest promised.
++        fn adoptParked(x: *D, s: *const Stream, lease: *kv.Lease) !?Resumed {
++            if (!x.park_on or !plain(s)) return null;
++            const prompt = s.prompt();
++            var best: ?Resumed = null;
++            for (x.parked[0..x.m.slots], 0..) |*slot, i| if (slot.*) |*k| {
++                const at = k.reusable(x.m.g, prompt, s.cache_salt, x.refill);
++                if (at > (if (best) |b| b.at else if (s.reuse.saved != null) s.reuse.at else 0)) best = .{ .slot = i, .at = at, .written = k.written, .whole = k.whole };
++            };
++            const b = best orelse return null;
++            const p = &x.pool.?;
++            var k = x.parked[b.slot].?;
++            x.parked[b.slot] = null; // no reclaim below may take it
++            defer k.deinit(x.gpa);
++            errdefer x.free[b.slot] = true;
++            const held = pages.pagesOf(b.at);
++            for (k.ids[held..]) |id| p.release(id);
++            try p.adopt(lease, k.ids[0..held]);
++            errdefer p.finish(lease);
++            try p.promise(lease, pages.pagesFor(prompt.len, s.max_new) - held);
++            try x.m.mapPages(x.e.s, b.slot, k.ids[0..held], 0);
++            return b;
++        }
++
+         /// The pool's free pages in a seeded random order, leased in that order (a check's hook).
+         pub fn shufflePages(x: *D, seed: u64) void {
+@@ -250,5 +361,5 @@ pub fn Dense(comptime R: type) type {
+             if (prompt + max_new > x.m.context) return true;
+             const p = x.pool orelse return false;
+-            return x.freeSlot() != null and p.fits(pages.pagesFor(prompt, max_new));
++            return (x.freeSlot() != null or parking.oldest(&x.parked) != null) and p.fits(pages.pagesFor(prompt, max_new));
+         }
+
+@@ -274,5 +385,6 @@ pub fn Dense(comptime R: type) type {
+         fn takeSlot(x: *D, lease: *kv.Lease, prompt: usize, max_new: usize) !usize {
+             const p = if (x.pool) |*p| p else return error.NoPages;
+-            const slot = x.freeSlot() orelse return error.NoFreeSlot;
++            if (x.freeSlot() == null) x.unpark(parking.oldest(&x.parked) orelse return error.NoFreeSlot);
++            const slot = x.freeSlot().?;
+             try p.promise(lease, pages.pagesFor(prompt, max_new));
+             return slot;
+@@ -286,10 +398,10 @@ pub fn Dense(comptime R: type) type {
+             if (p.len + @as(usize, s.max_new) > x.m.context) return error.PastContext;
+             const got = try x.lanes.getOrPut(x.gpa, s);
++            var resumed: ?Resumed = null;
+             if (!got.found_existing) {
++                errdefer x.lanes.removeByPtr(got.key_ptr);
+                 var lease: kv.Lease = .{};
+-                const slot = x.takeSlot(&lease, p.len, s.max_new) catch |e| {
+-                    x.lanes.removeByPtr(got.key_ptr);
+-                    return e;
+-                };
++                resumed = try x.adoptParked(s, &lease);
++                const slot = if (resumed) |r| r.slot else try x.takeSlot(&lease, p.len, s.max_new);
+                 x.free[slot] = false;
+                 got.value_ptr.* = .{ .slot = slot, .last = x.slot_bufs[2 * slot].ptr, .rule = x.slot_bufs[2 * slot + 1].ptr, .lease = lease };
+@@ -297,4 +409,15 @@ pub fn Dense(comptime R: type) type {
+             const l = got.value_ptr;
+             errdefer x.dropLane(s);
++            if (resumed) |r| {
++                l.written = r.written;
++                l.whole = r.whole;
++            }
++            l.good = if (resumed) |r| r.at else 0;
++            l.parkable = x.park_on and plain(s);
++            l.history.clearRetainingCapacity();
++            if (l.parkable) {
++                try l.history.ensureTotalCapacity(x.gpa, p.len + s.max_new + max_window);
++                l.history.appendSliceAssumeCapacity(p);
++            }
+             try x.reach(l, p.len);
+             if (s.images.len > 0) try x.encodeImages(s, l);
+@@ -307,5 +430,13 @@ pub fn Dense(comptime R: type) type {
+             };
+             s.cached = 0;
+-            l.fill = try x.resumeAt(s, l.slot, p.len);
++            if (resumed) |r| {
++                s.cached = @intCast(r.at);
++                l.fill = r.at;
++                if (!@import("builtin").is_test) std.log.info("dense: slot {d} resumed {d} of {d} prompt tokens in place", .{ r.slot, r.at, p.len });
++            } else {
++                l.fill = try x.resumeAt(s, l.slot, p.len);
++                l.written = l.fill.?;
++                l.whole = l.fill.?;
++            }
+             s.fill_at.store(@intCast(l.fill.?), .monotonic);
+             return l;
+@@ -401,5 +532,11 @@ pub fn Dense(comptime R: type) type {
+             s.fill_at.store(@intCast(end), .monotonic);
+             l.fill = if (done) null else end;
+-            if (done) l.len = p.len;
++            l.good = end;
++            l.written = @max(l.written, end);
++            if (done) {
++                l.len = p.len;
++                l.base = p.len;
++                l.rows.clearRetainingCapacity();
++            }
+             if (s.reuse.hook) |hk| if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) hk.at(hk.ptr, s, @intCast(end));
+             return done;
+@@ -409,6 +546,5 @@ pub fn Dense(comptime R: type) type {
+             const x = self(ptr);
+             const l = try x.opening(s);
+-            errdefer x.dropLane(s);
+-            while (!try x.chunk(s, l)) {}
++            while (!try x.advance(s, l)) {}
+         }
+
+@@ -417,8 +553,8 @@ pub fn Dense(comptime R: type) type {
+             if (!std.mem.eql(u32, x.tap_layers, taps) or x.tap_prompt == null) return error.FeatureTapUnavailable;
+             const l = try x.opening(s);
+-            errdefer x.dropLane(s);
+             while (true) {
+                 const start = l.fill.?;
+-                const done = try x.chunk(s, l);
++                const done = try x.advance(s, l);
++                errdefer x.dropLane(s);
+                 const rb: u32 = @intCast(x.tapRowBytes());
+                 try sink.take(sink.ptr, s, .{ .buffer = x.tap_prompt.?.ptr, .offset = 0, .rows = @intCast(x.tap_chunk_rows), .row_bytes = rb, .space = .device, .dtype = .bf16 }, start);
+@@ -452,6 +588,5 @@ pub fn Dense(comptime R: type) type {
+             const going = if (x.lanes.getPtr(s)) |l| l.fill != null else false;
+             const l = if (going) x.lanes.getPtr(s).? else try x.opening(s);
+-            errdefer x.dropLane(s);
+-            return x.chunk(s, l);
++            return x.advance(s, l);
+         }
+
+@@ -483,6 +618,10 @@ pub fn Dense(comptime R: type) type {
+             if (position != l.len + 1) return error.PositionMismatch;
+             try x.reach(l, l.len + 1);
++            l.settle();
++            errdefer l.failed = true;
+             try x.forward(&.{.{ .slot = l.slot, .p0 = l.len, .tokens = &.{t} }}, false, 0, 1);
++            if (l.good == l.len) l.note(&.{t});
+             l.len += 1;
++            l.written = @max(l.written, l.len);
+             const h = x.draws.handle();
+             try x.draws.rows(l.sampled, l.rule, x.m.s.logits, 0, 1, position, h.at, 0);
+@@ -507,5 +646,8 @@ pub fn Dense(comptime R: type) type {
+                 const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+                 if (w.rows() > max_window) return error.WindowTooWide;
++                l.settle();
+                 l.base = l.len;
++                l.tree = w.parents != null;
++                l.failed = true; // until the round's draws are read
+                 l.rows.clearRetainingCapacity();
+                 try l.rows.append(x.gpa, w.pending);
+@@ -603,4 +745,6 @@ pub fn Dense(comptime R: type) type {
+                 @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
+                 l.len = l.base + n;
++                l.written = @max(l.written, l.len);
++                l.failed = false;
+                 at += n;
+             }
+@@ -623,4 +767,9 @@ pub fn Dense(comptime R: type) type {
+                     } else return error.ChainsOnly;
+                 }
++                if (l.good == l.base and l.parkable) {
++                    var kept: [max_window]u32 = undefined;
++                    for (path, 0..) |r, j| kept[j] = l.rows.items[r];
++                    l.note(kept[0..path.len]);
++                }
+                 l.len = l.base + path.len; // caches are positional: later rows overwrite what the rejected ones wrote
+             }
+@@ -633,4 +782,16 @@ pub fn Dense(comptime R: type) type {
+
+         fn dropLane(x: *D, s: *const Stream) void {
++            x.close(s, false);
++        }
++
++        /// `chunk`, its lane closed when it fails: a cancelled pass's rows are good, any other's go.
++        fn advance(x: *D, s: *Stream, l: *Lane) !bool {
++            return x.chunk(s, l) catch |e| {
++                x.close(s, e == error.Cancelled);
++                return e;
++            };
++        }
++
++        fn close(x: *D, s: *const Stream, may_park: bool) void {
+             if (x.lanes.fetchRemove(s)) |entry| {
+                 var l = entry.value;
+@@ -639,23 +800,24 @@ pub fn Dense(comptime R: type) type {
+                 if (l.feat_buf) |*fb| fb.free();
+                 l.held.deinit(x.gpa);
+-                if (x.pool) |*p| p.finish(&l.lease); // one CUDA stream: a later lease's writes queue behind these reads
++                const kept = may_park and x.park(s, &l);
++                if (!kept) if (x.pool) |*p| p.finish(&l.lease); // one CUDA stream: a later lease's writes queue behind these reads
+                 x.m.unmapPages(l.slot);
+-                x.free[l.slot] = true;
++                x.free[l.slot] = !kept;
+                 l.rows.deinit(x.gpa);
++                l.history.deinit(x.gpa);
+                 if (x.lanes.count() == 0) x.report();
+             }
+         }
+
+-        /// The idle server's line: nothing promised, every page free.
++        /// The idle server's line: nothing promised, every page free or parked.
+         fn report(x: *const D) void {
+             if (@import("builtin").is_test) return;
+             const p = x.pool orelse return;
+             const c = p.census();
+-            const ok = p.idle() and c.free == c.total;
+-            std.log.info("kv pool idle{s}: promised {d}, free {d} == total {d}", .{ if (ok) "" else " (UNEVEN)", c.promised, c.free, c.total });
++            std.log.info("kv pool idle{s}: promised {d}, free {d} + parked {d} == total {d}", .{ if (p.idle()) "" else " (UNEVEN)", c.promised, c.free, c.kept, c.total });
+         }
+
+         fn release(ptr: *anyopaque, s: *Stream) void {
+-            self(ptr).dropLane(s);
++            self(ptr).close(s, true);
+         }
+     };
 diff --git a/zig/src/cuda_dense/device_fail_test.zig b/zig/src/cuda_dense/device_fail_test.zig
 index 7a227e32f307..06d27316f57e 100644
 --- a/zig/src/cuda_dense/device_fail_test.zig
@@ -28,27 +380,30 @@ index bafb6d400a9b..23b775f6e8ed 100644
      try std.testing.expectEqual(slot, draft_ops.Ops.slotBytes(c));
      var g: dw.Graph = undefined;
 diff --git a/zig/src/cuda_dense/model.zig b/zig/src/cuda_dense/model.zig
-index 0d4ba50f078c..0b9fff239d25 100644
+index 0d4ba50f078c..5435a0b88883 100644
 --- a/zig/src/cuda_dense/model.zig
 +++ b/zig/src/cuda_dense/model.zig
-@@ -51,4 +51,7 @@ pub const Model = struct {
+@@ -51,4 +51,8 @@ pub const Model = struct {
      slots: usize = 0, // streams with a table row: none until attach
      pages: usize = 0, // pages in the arena
 +    carve: ?cuda.Carveout = null,
 +    full_span: ?DeviceBuffer = null,
 +    swa_span: ?DeviceBuffer = null,
++    credited: u64 = 0, // KV bytes admission counted outside RAM: attach must place that many
      arena: u64 = 0, // [page][full_layer][K, V][512][kvRowElems]
      table: u64 = 0, // int32 [slots][perSlot()]: slot s's full-pool page ids in position order
-@@ -195,5 +198,34 @@ pub const Model = struct {
+@@ -195,5 +199,36 @@ pub const Model = struct {
      }
 
-+    pub fn reserveCarveout(m: *Model) !u64 {
++    /// The loan opened, and the KV bytes of `streams` full windows it will hold: admission counts those outside RAM.
++    pub fn reserveCarveout(m: *Model, streams: usize) !u64 {
 +        const want = try cuda.carveout.requested(.read(false, @import("sys").environment.Process{})) orelse return 0;
 +        m.carve = try cuda.Carveout.from(m.d, want);
 +        const full = m.perSlot() * m.pageBytes();
 +        const ring = if (m.g.swa_layers > 0) m.g.swaRingPages() * m.swaPageBytes() else 0;
 +        if (full + ring > m.carve.?.bytes()) return error.CarveoutTooSmall;
-+        return full + ring;
++        m.credited = @min(@max(streams, 1), m.carve.?.bytes() / (full + ring)) * (full + ring);
++        return m.credited;
 +    }
 +
 +    fn releaseSpans(m: *Model) void {
@@ -74,34 +429,36 @@ index 0d4ba50f078c..0b9fff239d25 100644
 +        if (m.carve) |*c| c.close();
          for (m.buffers.items) |*b| b.free();
          m.buffers.deinit(m.gpa);
-@@ -209,5 +241,5 @@ pub const Model = struct {
+@@ -209,5 +244,7 @@ pub const Model = struct {
          errdefer m.undo(s, mark);
          const bytes = pool * m.pageBytes();
 -        m.arena = try m.alloc(bytes);
++        // fewer pages than credited: the difference went to the prompt cache, which is RAM the plan never had
++        if (bytes + (extra + 1) * @as(u64, if (m.g.swa_layers > 0) m.g.swaRingPages() * m.swaPageBytes() else 0) < m.credited) return error.CarveoutUnderfilled;
 +        m.arena = try m.kvArena(bytes, &m.full_span);
          try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, bytes, s.handle), "cuMemsetD8Async");
          const slots = extra + 1;
-@@ -222,5 +254,5 @@ pub const Model = struct {
+@@ -222,5 +259,5 @@ pub const Model = struct {
              const ring_pages = m.g.swaRingPages();
              const swa_bytes = slots * ring_pages * m.swaPageBytes();
 -            m.swa_arena = try m.alloc(swa_bytes);
 +            m.swa_arena = try m.kvArena(swa_bytes, &m.swa_span);
              try m.d.check(m.d.api.cuMemsetD8Async(m.swa_arena, 0, swa_bytes, s.handle), "cuMemsetD8Async");
              m.swa_table = try m.alloc(slots * per * 4);
-@@ -234,4 +266,5 @@ pub const Model = struct {
+@@ -234,4 +271,5 @@ pub const Model = struct {
          }
          try s.synchronize();
 +        if (m.carve) |*c| std.log.info("dense KV in display carveout: {d} bytes of {d}", .{ c.bytes() - c.freeBytes(), c.bytes() });
          m.slots = slots;
          m.pages = pool;
-@@ -241,4 +274,5 @@ pub const Model = struct {
+@@ -241,4 +279,5 @@ pub const Model = struct {
      fn undo(m: *Model, s: cuda.Stream, mark: usize) void {
          cuda.completion.drain(m.d, s, "the dense engine's page arena fill did not drain before it was freed");
 +        m.releaseSpans();
          while (m.buffers.items.len > mark) {
              var b = m.buffers.pop().?;
 diff --git a/zig/src/cuda_dense/native.zig b/zig/src/cuda_dense/native.zig
-index a3be8c509f2f..865cc6e94db7 100644
+index a3be8c509f2f..2cab47590700 100644
 --- a/zig/src/cuda_dense/native.zig
 +++ b/zig/src/cuda_dense/native.zig
 @@ -172,4 +172,5 @@ fn WithTower(comptime R: type, comptime T: type) type {
@@ -120,10 +477,16 @@ index a3be8c509f2f..865cc6e94db7 100644
 +            const own = try C.open(gpa, io, ctx, dir, kernels, o);
 +            var loaded = C.loaded(Loaded, own);
 +            errdefer loaded.deinit(loaded.ctx);
-+            loaded.carved_bytes = try own.m.reserveCarveout();
++            loaded.carved_bytes = try own.m.reserveCarveout(o.lanes);
 +            return loaded;
          }
 
+@@ -355,4 +360,5 @@ pub fn Core(comptime R: type) type {
+                 error.ParallelPastRound => std.fmt.comptimePrint("--parallel: {s} on CUDA holds at most {d} streams (a round's rows): serve --parallel {d} or fewer, or auto", .{ name, backend.round_rows, backend.round_rows }),
+                 error.NoStreamFits => "the CUDA memory budget fits no " ++ name ++ " stream after the weights: lower --context, free device memory, or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB",
++                error.CarveoutUnderfilled => "the prompt cache leaves too few KV pages to fill the display carveout's credit: lower --prompt-cache-gib or --parallel",
+                 error.UnsupportedDenseHeadDim => "this " ++ name ++ " checkpoint's attention head dim is not 64 or 128, the two the CUDA dense engine's attention kernels take",
+                 error.UnsupportedDenseGroup => "this " ++ name ++ " checkpoint's query heads a KV head are not an even count of at most 16, the groups the CUDA dense engine's attention kernels take",
 diff --git a/zig/src/cuda_dense/native_test.zig b/zig/src/cuda_dense/native_test.zig
 index 344ab7fb4c07..4bc76eba9162 100644
 --- a/zig/src/cuda_dense/native_test.zig
@@ -161,6 +524,466 @@ index 8da689a1e6f8..4b34f0b6fb42 100644
 +    try std.testing.expectEqual(@as(usize, 1), perSlot(448));
 +    try std.testing.expectEqual(@as(usize, 2), perSlot(449));
  }
+diff --git a/zig/src/cuda_dense/parked.zig b/zig/src/cuda_dense/parked.zig
+new file mode 100644
+index 000000000000..25373af53d04
+--- /dev/null
++++ b/zig/src/cuda_dense/parked.zig
+@@ -0,0 +1,124 @@
++//! A finished text stream's KV rows left in its slot for the next turn: no copy, and pages any other stream may reclaim.
++const std = @import("std");
++const pages = @import("pages.zig");
++const Geometry = @import("recipe.zig").Geometry;
++
++/// Shorter prefixes are cheap to read again and would only push a long conversation out.
++pub const least = 8192;
++/// Rows a resume may drop from the end; a larger cut is another conversation, whose rows stay.
++pub const most_rewind = 4096;
++
++pub const Parked = struct {
++    tokens: []u32, // the token of every valid row [0, tokens.len)
++    ids: []u32, // the pool pages that hold them, in position order
++    written: u64, // one past the highest row ever written here: what the sliding ring has overwritten
++    whole: u64 = 0, // the lowest row a resume may start at: a restored copy brought only the window before it
++    salt: ?u64, // the cache salt its rows belong to
++    stamp: u64, // when it was parked: the oldest goes first
++
++    pub fn deinit(p: *Parked, gpa: std.mem.Allocator) void {
++        gpa.free(p.tokens);
++        gpa.free(p.ids);
++        p.* = undefined;
++    }
++
++    /// Whether the sliding ring still holds the window before row `at`.
++    fn windowIntact(p: *const Parked, g: Geometry, at: usize) bool {
++        if (g.swa_layers == 0) return true;
++        if (at < p.whole) return false;
++        const written = p.written + pages.window; // a verify may write padding past its rows
++        return written -| g.swaRingPages() * pages.page_rows <= at -| g.swa_window;
++    }
++
++    /// Rows of `prompt` this slot can serve, 0 when none. `refill` rows before the prompt's end run again for a drafter.
++    pub fn reusable(p: *const Parked, g: Geometry, prompt: []const u32, salt: ?u64, refill: usize) usize {
++        if (p.salt != salt or prompt.len == 0) return 0;
++        const n = @min(p.tokens.len, prompt.len - 1); // one row runs, for the first token's logits
++        const at = std.mem.indexOfDiff(u32, p.tokens[0..n], prompt[0..n]) orelse n;
++        if (at < least or p.tokens.len - at > most_rewind or !p.windowIntact(g, at)) return 0;
++        const back = @min(at, prompt.len -| refill);
++        return if (back >= least and p.windowIntact(g, back)) back else at;
++    }
++};
++
++/// The oldest parked slot, or null.
++pub fn oldest(slots: []const ?Parked) ?usize {
++    var best: ?usize = null;
++    for (slots, 0..) |s, i| if (s) |p| {
++        if (best == null or p.stamp < slots[best.?].?.stamp) best = i;
++    };
++    return best;
++}
++
++const t = std.testing;
++
++fn geometry(swa: usize) Geometry {
++    return .{ .hidden = 256, .layers = 4, .heads = 4, .kv_heads = 2, .head_dim = 64, .vocab = 512, .eps = 1e-6, .context = 131072, .acc = 512, .wide = 1024, .mid = 512, .swa_layers = swa, .swa_window = if (swa > 0) 2048 else 0 };
++}
++
++test "a next turn resumes at its first new row, and always runs one row" {
++    var tokens: [20000]u32 = undefined;
++    for (&tokens, 0..) |*v, i| v.* = @intCast(i);
++    const p: Parked = .{ .tokens = tokens[0..16000], .ids = &.{}, .written = 16010, .salt = null, .stamp = 0 };
++    const g = geometry(3);
++    try t.expectEqual(@as(usize, 16000), p.reusable(g, &tokens, null, 0));
++    try t.expectEqual(@as(usize, 15999), p.reusable(g, tokens[0..16000], null, 0)); // the same prompt again
++    try t.expectEqual(@as(usize, 0), p.reusable(g, &tokens, 7, 0)); // another salt's rows
++    try t.expectEqual(@as(usize, 0), p.reusable(g, tokens[0..0], null, 0));
++    var changed = tokens;
++    changed[15500] = 1;
++    try t.expectEqual(@as(usize, 15500), p.reusable(g, &changed, null, 0));
++    changed[9000] = 1;
++    try t.expectEqual(@as(usize, 0), p.reusable(g, &changed, null, 0)); // another conversation: its rows stay
++}
++
++test "a cut the sliding ring has overwritten is refused, and the last intact one is not" {
++    var tokens: [40000]u32 = undefined;
++    for (&tokens, 0..) |*v, i| v.* = @intCast(i);
++    const g = geometry(3);
++    const ring = g.swaRingPages() * pages.page_rows;
++    const written: u64 = 30000;
++    const first = written + pages.window - ring + g.swa_window; // the lowest row whose window survives
++    const p: Parked = .{ .tokens = tokens[0..30000], .ids = &.{}, .written = written, .salt = null, .stamp = 0 };
++    var changed = tokens;
++    changed[first] = 0;
++    try t.expectEqual(@as(usize, first), p.reusable(g, &changed, null, 0));
++    changed[first - 1] = 0;
++    try t.expectEqual(@as(usize, 0), p.reusable(g, &changed, null, 0));
++    // rows once written past the kept ones count: they overwrote the ring as well
++    const far: Parked = .{ .tokens = tokens[0..30000], .ids = &.{}, .written = 34100, .salt = null, .stamp = 0 };
++    try t.expectEqual(@as(usize, 0), far.reusable(g, &tokens, null, 0));
++    try t.expectEqual(@as(usize, 30000), far.reusable(geometry(0), &tokens, null, 0)); // no sliding layer
++}
++
++test "rows before a restored copy's own were never here: no resume below it" {
++    var tokens: [20000]u32 = undefined;
++    for (&tokens, 0..) |*v, i| v.* = @intCast(i);
++    const p: Parked = .{ .tokens = tokens[0..16385], .ids = &.{}, .written = 16385, .whole = 16384, .salt = null, .stamp = 0 };
++    const g = geometry(3);
++    var changed = tokens;
++    changed[16384] = 0;
++    try t.expectEqual(@as(usize, 16384), p.reusable(g, &changed, null, 0));
++    changed[14336] = 0;
++    try t.expectEqual(@as(usize, 0), p.reusable(g, &changed, null, 0));
++    try t.expectEqual(@as(usize, 16385), p.reusable(g, tokens[0..16500], null, 2048)); // nor a refill
++    try t.expectEqual(@as(usize, 14336), p.reusable(geometry(0), &changed, null, 0)); // full attention copies every row
++}
++
++test "a drafter's refill backs off only as far as the ring allows" {
++    var tokens: [40000]u32 = undefined;
++    for (&tokens, 0..) |*v, i| v.* = @intCast(i);
++    const p: Parked = .{ .tokens = tokens[0..30000], .ids = &.{}, .written = 30000, .salt = null, .stamp = 0 };
++    const g = geometry(3);
++    try t.expectEqual(@as(usize, 28148), p.reusable(g, tokens[0..30196], null, 2048));
++    try t.expectEqual(@as(usize, 30000), p.reusable(g, tokens[0..35000], null, 2048)); // enough new rows already
++    try t.expectEqual(@as(usize, 30000), p.reusable(g, tokens[0..30196], null, 9000)); // past the ring: no back-off
++}
++
++test "the oldest slot goes first" {
++    var slots: [3]?Parked = @splat(null);
++    try t.expectEqual(@as(?usize, null), oldest(&slots));
++    slots[0] = .{ .tokens = &.{}, .ids = &.{}, .written = 0, .salt = null, .stamp = 9 };
++    slots[2] = .{ .tokens = &.{}, .ids = &.{}, .written = 0, .salt = null, .stamp = 4 };
++    try t.expectEqual(@as(?usize, 2), oldest(&slots));
++}
+diff --git a/zig/src/cuda_dense/parked_lane_test.zig b/zig/src/cuda_dense/parked_lane_test.zig
+new file mode 100644
+index 000000000000..7e3bd877abbd
+--- /dev/null
++++ b/zig/src/cuda_dense/parked_lane_test.zig
+@@ -0,0 +1,302 @@
++//! Finished conversations through the backend on a fake device: parked, resumed in place, evicted, and never leaked.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const mdl = @import("model.zig");
++const kern = @import("kernels.zig");
++const backend = @import("backend.zig");
++const recipe = @import("recipe.zig");
++const pages = @import("pages.zig");
++const fixtures = @import("tiny_test.zig");
++const fail = @import("device_fail_test.zig");
++const Fake = fail.Fake;
++const t = std.testing;
++
++const context = 32768;
++
++/// A tower recipe with no layer work that keeps prompt prefixes.
++const Quiet = struct {
++    const Base = fixtures.TinyTower;
++    const P = @import("pass.zig").Pass(Quiet);
++    pub const name = Base.name;
++    pub const model_type = Base.model_type;
++    pub const formats = Base.formats;
++    pub const default_context = Base.default_context;
++    pub const reasoning = false;
++    pub const keeps_copied_prefixes = true;
++    pub const post_embed: ?fn (*const P) anyerror!void = null;
++    pub const Tower: ?type = fixtures.Fake;
++    pub const Weights = Base.Weights;
++    pub const Kernels = Base.Kernels;
++    pub const geometry = Base.geometry;
++    pub const load = Base.load;
++    pub const weightBytes = Base.weightBytes;
++    pub const head = Base.head;
++    pub const explain = Base.explain;
++    pub fn embed(_: *const P) !void {}
++    pub fn layer(_: *const P, _: usize) !void {}
++    pub fn final(_: *const P) !void {}
++};
++const Dense = backend.Dense(Quiet);
++
++const Rig = struct {
++    d: cuda.Driver,
++    m: mdl.Model = undefined,
++    k: kern.Kernels = undefined,
++    own: Quiet.Kernels = .{},
++    w: Quiet.Weights = .{},
++    l: cuda.qmmf.Lane = fail.lane(),
++    x: Dense = undefined,
++    tower: fixtures.Fake = .{},
++    live: usize = 0,
++
++    fn open(r: *Rig, extra: usize, pool: usize) !void {
++        r.live = Fake.live;
++        var g = fixtures.tiny;
++        g.context = context;
++        g.swa_layers = 1;
++        g.swa_window = 2048;
++        const s: cuda.Stream = .{ .d = &r.d, .handle = Fake.queue };
++        r.m = try mdl.Model.init(t.allocator, &r.d, s, g, context, &r.l);
++        r.x = try Dense.init(t.allocator, &r.d, &r.m, &r.k, &r.own, &r.w, s, &r.tower);
++        try r.x.attach(extra, pool);
++    }
++
++    fn close(r: *Rig) !void {
++        r.x.deinit();
++        r.m.deinit();
++        try t.expectEqual(r.live, Fake.live);
++        cuda.copy_source.dropSpares(&r.d, cuda.copy_source.current());
++    }
++};
++
++fn unhooked(_: *anyopaque, _: *lanes.Stream, _: u32) void {}
++var never = false;
++fn flagged(p: *anyopaque) bool {
++    return @as(*bool, @ptrCast(@alignCast(p))).*;
++}
++
++/// A request over `prompt`: `run` prefills until fewer than a chunk is left, `cancel` ends it there.
++const Request = struct {
++    s: lanes.Stream,
++    stop: bool = false,
++
++    fn init(q: *Request, prompt: []const u32, images: []const recipe.Image, salt: ?u64) !void {
++        q.* = .{ .s = undefined };
++        q.s = try lanes.Stream.init(t.allocator, .{ .id = "park", .prompt = prompt, .max_new = 64, .images = images, .cache_salt = salt, .reuse = .{ .hook = .{ .ptr = &never, .at = unhooked } }, .cancel_check = .{ .ptr = &q.stop, .check = flagged } });
++    }
++
++    fn step(q: *Request, x: *Dense) !void {
++        const b = x.backend();
++        try t.expect(!try b.vtable.prefill_step.?(b.ptr, &q.s, 0));
++    }
++
++    fn run(q: *Request, x: *Dense) !void {
++        while (q.s.prompt_len - q.s.fill_at.load(.monotonic) > mdl.prompt_rows + 512) try q.step(x);
++    }
++
++    fn cancel(q: *Request, x: *Dense) !void {
++        q.stop = true;
++        const b = x.backend();
++        try t.expectError(error.Cancelled, b.vtable.prefill_step.?(b.ptr, &q.s, 0));
++    }
++
++    fn deinit(q: *Request) void {
++        q.s.deinit(t.allocator);
++    }
++};
++
++fn count(buf: []u32, seed: u32) void {
++    for (buf, 0..) |*v, i| v.* = @intCast((i * 7 + seed) % 499);
++}
++
++test "a cancelled pass parks its rows, the next turn resumes there, and its pages stay promisable" {
++    var r: Rig = .{ .d = Fake.driver() };
++    try r.open(1, 130);
++    const x = &r.x;
++    var turn: [24000]u32 = undefined;
++    count(&turn, 1);
++    const prompt = turn[0..20000];
++    var a: Request = undefined;
++    try a.init(prompt, &.{}, null);
++    try a.run(x);
++    const at = a.s.fill_at.load(.monotonic);
++    try a.cancel(x);
++    a.deinit();
++    try t.expect(x.parked[0] != null and !x.free[0] and x.lanes.count() == 0);
++    try t.expectEqual(@as(usize, at), x.parked[0].?.tokens.len);
++    try t.expectEqual(pages.pagesOf(at), x.pool.?.reclaimable());
++    try t.expect(x.pool.?.idle() and x.pool.?.fits(130)); // the ledger still sees the whole pool
++
++    var b: Request = undefined;
++    try b.init(&turn, &.{}, null);
++    defer b.deinit();
++    const held = x.parked[0].?.ids[0];
++    try b.step(x);
++    try t.expectEqual(at, b.s.cached);
++    const l = x.lanes.getPtr(&b.s).?;
++    try t.expectEqual(@as(usize, 0), l.slot);
++    try t.expectEqual(held, l.lease.ids.items[0]); // the same page, not a copy
++    try t.expectEqual(pages.pagesFor(turn.len, 64), l.lease.ids.items.len + l.lease.promised);
++    try t.expect(x.parked[0] == null and x.pool.?.reclaimable() == 0);
++    x.backend().vtable.release(x.backend().ptr, &b.s);
++    try r.close();
++}
++
++test "a reply's kept rows join the history: the next turn resumes after them" {
++    var r: Rig = .{ .d = Fake.driver() };
++    try r.open(1, 130);
++    const x = &r.x;
++    const be = x.backend();
++    var turn: [20000]u32 = undefined;
++    count(&turn, 3);
++    const n = 12000;
++    var a: Request = undefined;
++    try a.init(turn[0..n], &.{}, null);
++    try a.run(x);
++    const l = x.lanes.getPtr(&a.s).?;
++    // the prompt's last chunk, then two rounds: one cut after three rows, one kept whole with no call
++    l.fill = null;
++    l.len = n;
++    l.base = n;
++    l.good = n;
++    try l.rows.appendSlice(t.allocator, turn[n..][0..3]);
++    try l.rows.append(t.allocator, 498);
++    l.len = n + 4;
++    l.written = n + 4;
++    const w = [_]lanes.backend.Window{.{ .stream = &a.s, .pending = turn[n], .held = 0, .tokens = &.{}, .positions = &.{}, .parents = null }};
++    try be.vtable.keep(be.ptr, &w, &.{&.{ 0, 1, 2 }});
++    try t.expectEqual(@as(u64, n + 3), l.good);
++    l.settle();
++    try t.expectEqual(@as(u64, n + 3), l.good); // settled once only
++    l.base = l.len;
++    l.rows.clearRetainingCapacity();
++    try l.rows.appendSlice(t.allocator, turn[n + 3 ..][0..2]);
++    l.len = n + 5;
++    be.vtable.release(be.ptr, &a.s);
++    a.deinit();
++    try t.expectEqualSlices(u32, turn[0 .. n + 5], x.parked[0].?.tokens);
++    try t.expectEqual(@as(u64, n + 4), x.parked[0].?.written);
++
++    var b: Request = undefined;
++    try b.init(&turn, &.{}, null);
++    defer b.deinit();
++    try b.step(x);
++    try t.expectEqual(@as(u32, n + 5), b.s.cached);
++    be.vtable.release(be.ptr, &b.s);
++    try r.close();
++}
++
++test "a failed round, short prompts, images and another salt are never parked or resumed" {
++    var r: Rig = .{ .d = Fake.driver() };
++    try r.open(1, 130);
++    const x = &r.x;
++    const be = x.backend();
++    var prompt: [20000]u32 = undefined;
++    count(&prompt, 5);
++    var a: Request = undefined;
++    try a.init(&prompt, &.{}, null);
++    try a.run(x);
++    x.lanes.getPtr(&a.s).?.failed = true;
++    be.vtable.release(be.ptr, &a.s);
++    a.deinit();
++    try t.expect(x.free[0] and x.pool.?.reclaimable() == 0);
++    try a.init(prompt[0..6000], &.{}, null);
++    try a.run(x);
++    try a.cancel(x);
++    a.deinit();
++    try t.expect(x.free[0]);
++    try a.init(&prompt, &.{}, 9);
++    try a.run(x);
++    try a.cancel(x);
++    a.deinit();
++    try t.expect(x.parked[0] != null);
++    try a.init(&prompt, &.{}, null); // no salt: it reads its own prompt, in the free slot
++    try a.step(x);
++    try t.expectEqual(@as(u32, 0), a.s.cached);
++    try t.expectEqual(@as(usize, 1), x.lanes.getPtr(&a.s).?.slot);
++    be.vtable.release(be.ptr, &a.s);
++    a.deinit();
++    @memset(prompt[3..11], 500);
++    try a.init(&prompt, &.{.{ .pixels = &.{}, .gh = 4, .gw = 4, .at = 3, .tokens = 8 }}, 9);
++    try a.run(x);
++    try a.cancel(x);
++    a.deinit();
++    try t.expect(x.free[1]);
++    try r.close();
++}
++
++test "new conversations take the oldest parked slot, and a promise takes parked pages" {
++    var r: Rig = .{ .d = Fake.driver() };
++    try r.open(1, 90); // two slots, pages for two 20000-token prompts and little more
++    const x = &r.x;
++    const be = x.backend();
++    var p: [4][20000]u32 = undefined;
++    for (&p, 0..) |*q, i| count(q, @intCast(10 + i));
++    var a: Request = undefined;
++    for (p[0..2]) |*q| {
++        try a.init(q, &.{}, null);
++        try a.run(x);
++        try a.cancel(x);
++        a.deinit();
++    }
++    try t.expect(x.parked[0] != null and x.parked[1] != null and !x.free[0] and !x.free[1]);
++    try t.expect(x.admits(20000, 64));
++    try a.init(&p[2], &.{}, null);
++    try a.step(x); // the first conversation goes, the second stays
++    try t.expectEqual(@as(usize, 0), x.lanes.getPtr(&a.s).?.slot);
++    try t.expectEqualSlices(u32, p[1][0..100], x.parked[1].?.tokens[0..100]);
++    be.vtable.release(be.ptr, &a.s);
++    a.deinit();
++    var long: [context - 64]u32 = undefined;
++    count(&long, 20);
++    try a.init(&long, &.{}, null); // 65 pages beside the parked conversation's: it must give them back
++    try a.step(x);
++    try t.expect(x.parked[1] == null and x.free[1]);
++    be.vtable.release(be.ptr, &a.s);
++    a.deinit();
++    try t.expectEqual(@as(usize, 90), x.pool.?.census().free + x.pool.?.census().kept);
++    try r.close();
++}
++
++test "a copied prefix brings only its last window: the parked slot says where it starts" {
++    var r: Rig = .{ .d = Fake.driver() };
++    try r.open(1, 130);
++    const x = &r.x;
++    var prompt: [24000]u32 = undefined;
++    count(&prompt, 31);
++    var a: Request = undefined;
++    try a.init(&prompt, &.{}, null);
++    const S = @import("snapshot.zig").Saved;
++    var copy: S = .{ .at = 12288, .buf = .{ .d = &r.d, .ptr = 0x40000000, .len = 1, .borrowed = true } };
++    a.s.reuse.saved = &copy;
++    a.s.reuse.at = 12288;
++    r.d.api.cuMemcpy2DAsync_v2 = struct {
++        fn f(_: *const cuda.abi.Memcpy2D, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++            return 0;
++        }
++    }.f;
++    try a.step(x);
++    try t.expectEqual(@as(u32, 12288), a.s.cached);
++    try a.cancel(x);
++    a.deinit();
++    const k = x.parked[0].?;
++    try t.expectEqual(@as(u64, 12288), k.whole);
++    prompt[12000] += 1; // before the copy's end: another turn may not resume there
++    try a.init(&prompt, &.{}, null);
++    try a.step(x);
++    try t.expectEqual(@as(u32, 0), a.s.cached);
++    x.backend().vtable.release(x.backend().ptr, &a.s);
++    a.deinit();
++    try r.close();
++}
++
++test "a loan credited for two windows is refused when the pool is smaller" {
++    var r: Rig = .{ .d = Fake.driver() };
++    try r.open(1, 130);
++    r.m.pages = 0;
++    r.m.credited = 131 * r.m.pageBytes() + 2 * r.m.g.swaRingPages() * r.m.swaPageBytes();
++    try t.expectError(error.CarveoutUnderfilled, r.m.attach(.{ .d = &r.d, .handle = Fake.queue }, 1, 130));
++    r.m.pages = 130;
++    try r.close();
++}
+diff --git a/zig/src/cuda_dense/root.zig b/zig/src/cuda_dense/root.zig
+index 284b7d8ef94d..6a7220cb9077 100644
+--- a/zig/src/cuda_dense/root.zig
++++ b/zig/src/cuda_dense/root.zig
+@@ -32,4 +32,6 @@ test {
+     _ = dflash2;
+     _ = dflash2_ops;
++    _ = @import("parked.zig");
++    _ = @import("parked_lane_test.zig");
+     _ = @import("native_test.zig");
+     _ = @import("put_test.zig");
+diff --git a/zig/src/cuda_dense/snapshot.zig b/zig/src/cuda_dense/snapshot.zig
+index 68059493f507..3a318c4a37d5 100644
+--- a/zig/src/cuda_dense/snapshot.zig
++++ b/zig/src/cuda_dense/snapshot.zig
+@@ -277,5 +277,5 @@ test "snapshots compact the tail of every K/V plane and restore into a different
+     d.api.cuMemcpyDtoDAsync_v2 = Fake.whole;
+     d.api.cuMemcpy2DAsync_v2 = Fake.partial;
+-    var ids = [_]u32{ 2, 0, 1, 3 };
++    var ids = [_]u32{ 2, 0, 0, 1, 3, 0 }; // three entries a slot: the verify window crosses a page
+     var caps = [_]usize{ 1024, 1024 };
+     var m: mdl.Model = undefined;
 diff --git a/zig/src/families/dflash/drafter.zig b/zig/src/families/dflash/drafter.zig
 index 060a55fe839e..742df993fe62 100644
 --- a/zig/src/families/dflash/drafter.zig
@@ -230,9 +1053,50 @@ index 58552f2540ce..297e617d0569 100644
 +    defer stage_s.free();
      for (w.layers, 0..) |*L, i| {
          const q_w = try uploadLinear(&w, d, s, &packer, stage_c, stage_s, &ck, try std.fmt.bufPrint(&nb, "{s}.layers.{d}.self_attn.q_proj", .{ prefix, i }), qw, c.hidden, false);
-@@ -346,3 +352,5 @@ pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Str
+@@ -346,4 +352,6 @@ pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Str
              .mlp_down_act = md_w.act,
          };
 +        // Each projection has finished uploading. The GPU and file cache share RAM on GB10.
 +        ck.release();
      }
+
+diff --git a/zig/src/server/recipient_reply.zig b/zig/src/server/recipient_reply.zig
+index c2fdcb4f5c1c..f3c6b4fdf451 100644
+--- a/zig/src/server/recipient_reply.zig
++++ b/zig/src/server/recipient_reply.zig
+@@ -70,5 +70,8 @@ fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error
+         if (spelled.len > 0 and std.ascii.eqlIgnoreCase(spelled, name)) return spelled;
+     }
+-    return null;
++    // The template's examples read `tool.function`, so a plain tool is at times called as `view.view`.
++    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
++    if (dot == 0 or dot + 1 == name.len) return null;
++    return offered(a, name[dot + 1 ..], tools);
+ }
+
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index d08480daa9e5..1103c7e79132 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -281,4 +281,21 @@ test "recipient replies: atem calls become OpenAI calls with schema-typed argume
+ }
+
++test "recipient replies: a plain tool called through a namespace is that tool; an offered dotted name stays its own" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"view\"}},{\"type\":\"function\",\"function\":{\"name\":\"files.read\"}}]")).ok.array;
++    const cases = [_][2]?[]const u8{ .{ "view", "view" }, .{ "view.view", "view" }, .{ "functions.view", "view" }, .{ "files.read", "files.read" }, .{ "read", null }, .{ "view.", null }, .{ ".view", null }, .{ "view.open", null } };
++    for (cases) |c| {
++        const body = try std.fmt.allocPrint(a, "<atem:function_calls>\n<atem:invoke name=\"{s}\">\n<atem:parameter name=\"path\">/a</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", .{c[0].?});
++        const got = try recipient_reply.calls(a, body, c[0].?, tools, .ended);
++        if (c[1]) |want| {
++            const parsed = try tool_parse.parse(a, got.?, tools, null);
++            try std.testing.expectEqual(@as(usize, 1), parsed.calls.?.len);
++            try std.testing.expect(std.mem.indexOf(u8, got.?, try std.fmt.allocPrint(a, "<function={s}>", .{want})) != null);
++        } else try std.testing.expect(got == null);
++    }
++}
++
+ test "recipient replies: whole and streamed chats show the same reasoning, answer and calls" {
+     const cases = [_]struct { reply: []const u8, body: []const u8, content: []const u8, reasoning: []const u8, arguments: []const u8, calls: usize }{

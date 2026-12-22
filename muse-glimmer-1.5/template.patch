@@ -1,0 +1,10 @@
+--- a/scripts/chat_template.jinja
++++ b/scripts/chat_template.jinja
+@@ -290,6 +290,6 @@
+     {%- if _thinking_on -%}
+         {{- '<|start|>assistant to=self<|message|>' -}}
+     {%- else -%}
+-        {{- '<|start|>assistant to=user<|message|>' -}}
++        {{- '<|start|>assistant' -}}
+     {%- endif -%}
+ {%- endif -%}

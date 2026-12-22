@@ -23,8 +23,8 @@ model as root. Check `/run/spark-attic/status.json`. The state must be
 ## Build
 
 Start in this directory. Use a new build directory on local storage.
-Keep the same shell for all steps. Allow 19 GiB of RAM and 2 GiB of swap
-for the build. Do not build while the model runs.
+Keep the same shell for all steps. The stripped build used 11.3 GiB at its
+peak. Allow 13 GiB of RAM. Do not build while the model runs on the same Spark.
 
 ```bash
 set -eu
@@ -38,14 +38,22 @@ cmake -S webp -B webp-build -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build webp-build --target webpdecoder -j2
 cd tf
 zig build test-cuda-dense-host -j1
-zig build native -Dnvcc="$(command -v nvcc)" -Dsm=121 -Doptimize=fast -j1
+zig build native -Dnvcc="$(command -v nvcc)" -Dsm=121 -Doptimize=fast -Dstrip=true -j1
 cd "$work"
 ```
 
 [prepare.sh](prepare.sh) pins TensorFold, Mia's patch and chat template,
 libjpeg-turbo 3.1.4.1 and libwebp 1.6.0. It checks the complete source tree.
-[spark.patch](spark.patch) adapts the drafter and tests, releases file pages
-after weight uploads and reserves display memory before stream admission.
+[spark.patch](spark.patch) does these tasks:
+
+- It adapts the drafter and the tests.
+- It releases file pages after each weight upload.
+- It reserves display memory for both streams before admission.
+- It keeps a finished conversation in its KV slot for the next turn.
+- It accepts a tool name with a namespace, for example `view.view` for `view`.
+
+[template.patch](template.patch) lets the model select a tool when
+`reasoning_effort` is `none`.
 
 ## Run
 
@@ -66,17 +74,41 @@ The server accepts local connections without authentication. Do not expose
 this listener to a network. Check `curl -fsS http://127.0.0.1:8888/v1/models`.
 Stop with Ctrl+C. Check that the daemon has all 2,044 MiB free again.
 
+## Follow-up turns
+
+A finished text conversation stays in its KV slot. The next turn reads only
+its new tokens. This uses no more memory. These limits apply:
+
+- The server keeps two conversations. A new one replaces the oldest.
+- The shared prefix must have at least 8,192 tokens. The next turn can change
+  the last 4,096 tokens or fewer.
+- The server does not keep requests with images in a slot.
+- Requests with a different `cache_salt` do not share a slot.
+
+Set the environment variable `TF_MG_KEEP_SLOTS=0` to stop this function.
+
+## Tool calls
+
+Send OpenAI function tools. With `reasoning_effort` set to `none`, the model can
+write a short reasoning message before a call. The server does not return it.
+
 ## Check the result
 
 Check for 514 pages of 512 rows and two full windows at startup. The model
 used 19.88 GiB. The two KV arenas used 2,121,826,304 bytes of the loan.
 Keep the prompt cache at 256 MiB.
 
-The dense host tests passed 48 cases and skipped one. The server identified
-PNG, JPEG and WebP images. Two concurrent requests each returned the correct
-order of four 2048 × 2048 images. A fifth image gave HTTP 400. The image
-test left at least 4,867 MiB available on a shared Spark. This is not a
-throughput benchmark.
+These results are from a Spark that also served two other models. They are not
+a throughput benchmark.
+
+| Check | Result |
+|---|---|
+| Dense host tests | 60 passed, 1 skipped |
+| First token, 60,219-token prompt | 34.5 s for a full read, 0.24 s for a follow-up turn |
+| Follow-up reply at temperature 0 | Same text as after a full read |
+| Requests that need a tool | 72 of 72 returned calls (`none` and `low`) |
+| Four PNG images in one request | Correct order. A fifth image gives HTTP 400. |
+| Lowest available memory | 4,684 MiB |
 
 ## Licenses
 

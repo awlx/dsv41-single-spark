@@ -11,6 +11,7 @@ fetch() {
 }
 
 fetch mia MiaAI-Lab/Muse-Glimmer-1.5-DGX-Spark 85b03b3de0be1b654b8d3e230f13cfd498602576
+git -C mia apply "$recipe/template.patch"
 fetch jpeg libjpeg-turbo/libjpeg-turbo 9217719d3a58633923b096af4c1d50d304768a64
 fetch webp webmproject/libwebp 4fa21912338357f89e4fd51cf2368325b59e9bd9
 fetch tf ashhart/TensorFold 40b2bb87bfd8d4fe23fb929cb33f5765e6e7cd4f
@@ -21,7 +22,7 @@ git apply --3way --theirs ../mia/zig/patches-upstream/0001-muse-glimmer-1.5-nvfp
 git apply --index "$recipe/spark.patch"
 git diff --cached --check
 tree=$(git write-tree)
-if [[ $tree != 3975f6960b6861d2e70df20da3ea46e04c91cad7 ]]; then
+if [[ $tree != a4a8b538ba1a4ae14e9da7210a6cc88a1b7e3c0d ]]; then
     echo "Unexpected TensorFold source tree: $tree" >&2
     exit 1
 fi

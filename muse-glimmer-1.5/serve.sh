@@ -7,7 +7,8 @@ export TF_CUDA_CARVEOUT_SOCKET=/run/spark-attic/attic.sock
 export TF_CUDA_CARVEOUT_KEY_FILE=/etc/spark-attic/key
 export TF_MEMPOOL_WARM_MIB=0 TF_MG_KV_FP8=1 TF_MG_BUCKET_SNAP=1 TF_QMMF_PDL=1
 export TF_MG_DF2_NODES=63 TF_MG_DF2_CHILDREN=6 TF_MG_DF2_TAU=1.6 TF_MG_DF2_GPU_SELECT=1
-export TENSORFOLD_MEMORY_RESERVE_GIB=5 TENSORFOLD_CUDA_MEMORY_LIMIT_GB=22
+# KV uses display memory and the prompt cache is fixed: this reserve only gates startup.
+export TENSORFOLD_MEMORY_RESERVE_GIB=4 TENSORFOLD_CUDA_MEMORY_LIMIT_GB=22
 export TENSORFOLD_LIBTURBOJPEG="$PWD/jpeg-build/libturbojpeg.so.0"
 export TENSORFOLD_LIBWEBP="$PWD/webp-build/libwebpdecoder.so.3"
 
@@ -24,6 +25,9 @@ for file in "$TENSORFOLD_LIBTURBOJPEG" "$TENSORFOLD_LIBWEBP" \
         exit 1
     fi
 done
+# Files read before startup stay in the page cache. Release only the files of this recipe.
+find "$model" "$model-assistant" tf/.zig-cache tf/zig-out -type f -size +1M -print0 2>/dev/null |
+    while IFS= read -r -d '' file; do dd if="$file" iflag=nocache count=0 status=none || true; done || true
 awk '/^MemAvailable:/ {available = $2} /^MemFree:/ {free = $2}
      END {exit !(available >= 25 * 1048576 && free >= 25.5 * 1048576)}' /proc/meminfo || {
     echo "Need 25 GiB available and 25.5 GiB free." >&2
