@@ -19,12 +19,14 @@ git init "$ROOT/src"
 cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
-for patch in nano speed reuse fair fast stream; do
+for patch in nano speed reuse fair fast stream prefill; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
+cp "$recipe/s8.cuh" "$recipe/s8-decode.cuh" zig/kernels/cuda/
 zig build native -Dsm=121 -Dnvcc="$(command -v nvcc)" -Doptimize=ReleaseSmall -Dstrip=true -j1
-nvcc -O3 -arch=sm_121a --fatbin -include zig/src/families/mistral5/vision.cuh \
+nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a --fatbin \
+  -DNANO_STREAM_LOADS -include zig/src/families/mistral5/vision.cuh \
   zig/kernels/cuda/m5_kernels.cu -o "$ROOT/fatbin/m5_kernels.fatbin"
 nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a \
   -x cu -shared -Xcompiler -fPIC "$recipe/df-sample.cuh" -o "$ROOT/sample.so"
@@ -43,7 +45,7 @@ bash serve.sh
 ```
 
 Use `mistral5-nano` in requests. Keep `TF_NANO_INDEX_64X64` unset.
-The CUDA kernel uses 16 query rows per block.
+The CUDA kernel uses 32 query rows per block.
 
 In a second shell, run each test once on an idle server:
 
@@ -65,15 +67,35 @@ The [stream test](stream-test.py) checks that arguments arrive in several
 fragments and match the complete response. To run the parser tests without
 a GPU, use `zig build test-tekken-stream -j1` in the TensorFold checkout.
 
+## Kernel switches
+
+[serve.sh](serve.sh) sets these switches. Remove one to use the original
+kernel. They do not change the weight precision or the output.
+
+| Switch | Change |
+|---|---|
+| `TF_NANO_L2_EXPERTS` | 128-row expert tiles with L2 prefetch |
+| `TF_NANO_GDP_TILES` | Recurrence in tiles of eight tokens |
+| `TF_NANO_ATTN_AHEAD` | Attention loads one tile ahead |
+| `TF_NANO_INDEX_Q32` | Index scores for 32 queries per key tile |
+| `TF_NANO_FORK` | Shared and routed experts run together in decode |
+
+With all five switches and `NANO_STREAM_LOADS`, cold prefill was 29% faster
+and decode 3% faster than without `prefill.patch`. All 45 test outputs were identical.
+
+`TF_NANO_HEAD_TILES` (0.4 GiB) and `TF_NANO_PLANES` (1.0 GiB) are optional.
+They keep extra weight copies in memory and gave no clear gain here.
+
 ## Measurements
 
-![Decode, cold prefill and concurrent throughput](card-fast.png)
+![Decode, cold prefill and concurrent throughput](card.png)
 
 [Card timings](benchmarks/results.json) include first-token latency for
 concurrent requests. Single-request decode excludes this latency.
+The 128K prompt was measured separately on the same build.
 
-The [sampling probe](benchmarks/sampling.json) measured **79.09 tokens/s**
-with two requests and **132.11 tokens/s** with four. Each rate is the median
+The [sampling probe](benchmarks/sampling.json) measured **81.00 tokens/s**
+with two requests and **133.66 tokens/s** with four. Each rate is the median
 total throughput of three batches. Each request generated 192 tokens
 at temperature 0.7 with `top_k=20`.
 
@@ -81,4 +103,9 @@ at temperature 0.7 with `top_k=20`.
 
 The patches modify [TensorFold](https://github.com/ashhart/TensorFold/tree/8ee0dcfa1c4867d64dad2c03efcf572dc187a76a)
 and adapt [David Kinnes's attention code](https://github.com/davidkinnes/NemoChonk-Nano-95B-DGX-Spark/blob/695361dcb3d430436b0ca6a7b2379e34a7bd2f74/patches/0005-tensorfold-dsa-tc.patch).
+The prefill and decode kernels also adapt work from
+[Loke-60000](https://github.com/Loke-60000/Mistral-5-NemoChonk-Nano-Single-DGX-Spark/tree/e7433a02e2f38c9686e205c4ec264c2f08b9723f)
+and [gunjoh001](https://github.com/gunjoh001/mistral5-nano-dgx-spark-lossless/tree/e97f9bbcc988147011b337fe4562fc11ade9bd65)
+(both Apache-2.0). The idea to run both expert paths together in decode is from
+[spark.cu](https://github.com/andginja/spark.cu/tree/b4737c7ad3d8869e161af2c52c21572cb661f121).
 Keep the [license](LICENSE) and [notices](NOTICE).

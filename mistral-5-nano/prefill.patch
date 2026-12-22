@@ -1,0 +1,688 @@
+diff --git a/zig/kernels/cuda/m5_kernels.cu b/zig/kernels/cuda/m5_kernels.cu
+index 2ac3ac3d..377e3e73 100644
+--- a/zig/kernels/cuda/m5_kernels.cu
++++ b/zig/kernels/cuda/m5_kernels.cu
+@@ -6,6 +6,11 @@
+ #include <cuda_fp8.h>
+ #include <cuda_fp4.h>
+ #include <cub/block/block_scan.cuh>
++#ifdef NANO_STREAM_LOADS
++#define W_LDG __ldcs
++#else
++#define W_LDG __ldg
++#endif
+ // SPDX-License-Identifier: Apache-2.0
+ // Copyright 2026 David Kinnes
+ // Adapted from davidkinnes/NemoChonk-Nano-95B-DGX-Spark, 695361dc, patch 0005.
+@@ -914,7 +919,7 @@ __device__ __forceinline__ void bf16_gemv_impl(
+     if (n >= N) return;
+ 
+     const __nv_bfloat16* w_row = W + (size_t)n * K;
+-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++    float acc[16] = {};
+ 
+     if ((K & 7) == 0) {
+         int K8 = K >> 3;
+@@ -1280,8 +1285,8 @@ __device__ __forceinline__ void mxfp8_gemv_impl(
+         const uint4* x8 = reinterpret_cast<const uint4*>(X);
+         float a0 = 0.0f;
+         for (int c16 = lane; c16 < K16; c16 += 32) {
+-            float scale = e8m0_to_f32(__ldg(ws_row + (c16 >> 1)));
+-            uint4 qv = __ldg(wq16 + c16);
++            float scale = e8m0_to_f32(W_LDG(ws_row + (c16 >> 1)));
++            uint4 qv = W_LDG(wq16 + c16);
+             uint4 xv0 = __ldg(x8 + (c16 << 1));
+             uint4 xv1 = __ldg(x8 + (c16 << 1) + 1);
+             const uint8_t* qb = reinterpret_cast<const uint8_t*>(&qv);
+@@ -1323,8 +1328,8 @@ __device__ __forceinline__ void mxfp8_gemv_impl(
+         const uint4* x8_3 = reinterpret_cast<const uint4*>(X + (size_t)3 * K);
+         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+         for (int c16 = lane; c16 < K16; c16 += 32) {
+-            float scale = e8m0_to_f32(__ldg(ws_row + (c16 >> 1)));
+-            uint4 qv = __ldg(wq16 + c16);
++            float scale = e8m0_to_f32(W_LDG(ws_row + (c16 >> 1)));
++            uint4 qv = W_LDG(wq16 + c16);
+             uint32_t qw[4] = { qv.x, qv.y, qv.z, qv.w };
+             float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+             #pragma unroll
+@@ -1370,10 +1375,10 @@ __device__ __forceinline__ void mxfp8_gemv_impl(
+         return;
+     }
+ 
+-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++    float acc[16] = {};
+     for (int c16 = lane; c16 < K16; c16 += 32) {
+-        float scale = e8m0_to_f32(__ldg(ws_row + (c16 >> 1)));
+-        uint4 qv = __ldg(wq16 + c16);
++        float scale = e8m0_to_f32(W_LDG(ws_row + (c16 >> 1)));
++        uint4 qv = W_LDG(wq16 + c16);
+         const uint8_t* qb = reinterpret_cast<const uint8_t*>(&qv);
+         float wf[16];
+         #pragma unroll
+@@ -1431,8 +1436,8 @@ __device__ __forceinline__ void mxfp8_gemv_m1_impl(
+     const uint4* x8 = reinterpret_cast<const uint4*>(X);
+     float a0 = 0.0f;
+     for (int c16 = lane; c16 < K16; c16 += 32) {
+-        float scale = e8m0_to_f32(__ldg(ws_row + (c16 >> 1)));
+-        uint4 qv = __ldg(wq16 + c16);
++        float scale = e8m0_to_f32(W_LDG(ws_row + (c16 >> 1)));
++        uint4 qv = W_LDG(wq16 + c16);
+         uint32_t qw[4] = { qv.x, qv.y, qv.z, qv.w };
+         float loc = 0.0f;
+         #pragma unroll
+@@ -2569,8 +2574,8 @@ extern "C" __global__ void m5_moe_mxfp4_fc1_act(
+ 
+     float acc = 0.0f;
+     for (int g = lane; g < KG; g += 32) {
+-        float scale = e8m0_to_f32(__ldg(s_row + g));
+-        uint4 packed = __ldg(w_row16 + g);
++        float scale = e8m0_to_f32(W_LDG(s_row + g));
++        uint4 packed = W_LDG(w_row16 + g);
+         const float* xg = s_x + (g << 5);
+         float gsum = 0.0f;
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&packed);
+@@ -2625,8 +2630,8 @@ extern "C" __global__ void m5_moe_mxfp4_fc2_part(
+ 
+     float acc = 0.0f;
+     for (int g = lane; g < KG; g += 32) {
+-        float scale = e8m0_to_f32(__ldg(s_row + g));
+-        uint4 packed = __ldg(w_row16 + g);
++        float scale = e8m0_to_f32(W_LDG(s_row + g));
++        uint4 packed = W_LDG(w_row16 + g);
+         const __nv_bfloat162* mg = reinterpret_cast<const __nv_bfloat162*>(s_mid + (g << 5));
+         float gsum = 0.0f;
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&packed);
+@@ -3032,8 +3037,8 @@ extern "C" __global__ void m5_mxfp4_gemv_f32(
+         }
+     } else {
+         for (int g = lane; g < KG; g += 32) {
+-            float scale = e8m0_to_f32(__ldg(s_row + g));
+-            uint4 packed = __ldg(w_row16 + g);
++            float scale = e8m0_to_f32(W_LDG(s_row + g));
++            uint4 packed = W_LDG(w_row16 + g);
+             const uint8_t* wb = reinterpret_cast<const uint8_t*>(&packed);
+             float gsum = 0.0f;
+             #pragma unroll
+@@ -3521,8 +3526,8 @@ __device__ __forceinline__ void moe_mxfp4_fc2_grouped_nt(
+     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+ 
+     for (int g = lane; g < KG; g += 32) {
+-        float scale = e8m0_to_f32(__ldg(s_row + g));
+-        uint4 packed = __ldg(w_row16 + g);
++        float scale = e8m0_to_f32(W_LDG(s_row + g));
++        uint4 packed = W_LDG(w_row16 + g);
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&packed);
+         float gsum[NT];
+         #pragma unroll
+@@ -3636,8 +3641,8 @@ extern "C" __global__ void m5_moe_mxfp4_fc2_grouped(
+         }
+     }
+     for (; g < KG; g += 32) {
+-        float sc = e8m0_to_f32(__ldg(s_row + g));
+-        uint4 packed = __ldg(w_row16 + g);
++        float sc = e8m0_to_f32(W_LDG(s_row + g));
++        uint4 packed = W_LDG(w_row16 + g);
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&packed);
+         float gsum = 0.0f;
+         #pragma unroll
+@@ -5790,8 +5795,8 @@ extern "C" __global__ void m5_mxfp8_gemv_m8_fused4(
+     for (int m = 0; m < 8; ++m) xptrs[m] = reinterpret_cast<const uint4*>(X + (size_t)m * K);
+     float acc[8] = {0,0,0,0,0,0,0,0};
+     for (int k16 = lane; k16 < K16; k16 += 32) {
+-        uint4 qv = __ldg(wq4 + k16);
+-        float sc = e8m0_to_f32(__ldg(ws_row + (k16 >> 1)));
++        uint4 qv = W_LDG(wq4 + k16);
++        float sc = e8m0_to_f32(W_LDG(ws_row + (k16 >> 1)));
+         uint32_t qw[4] = { qv.x, qv.y, qv.z, qv.w };
+         float wf[16];
+         #pragma unroll
+@@ -5998,8 +6003,8 @@ extern "C" __global__ void m5_dequant_bf12_to_bf16(
+     uint4* dst4 = reinterpret_cast<uint4*>(out_bf16 + (size_t)n * K);
+ 
+     for (int k8 = lane; k8 < K8; k8 += 32) {
+-        uint2 sm2 = __ldg(sm_row + k8);
+-        uint32_t ec = __ldg(ec_row + k8);
++        uint2 sm2 = W_LDG(sm_row + k8);
++        uint32_t ec = W_LDG(ec_row + k8);
+         uint32_t has_f = ((ec & 0x77777777u) + 0x11111111u) & (ec & 0x88888888u);
+         uint16_t b[8];
+         if (__builtin_expect(has_f == 0u, 1)) {
+@@ -6121,15 +6126,15 @@ __device__ __forceinline__ void bf12_gemv_mc_row(
+     };
+     int k8 = lane;
+     for (; k8 + 32 < K8; k8 += 64) {
+-        uint2 sm2_0 = __ldg(sm_row + k8);
+-        uint32_t ec_0 = __ldg(ec_row + k8);
+-        uint2 sm2_1 = __ldg(sm_row + k8 + 32);
+-        uint32_t ec_1 = __ldg(ec_row + k8 + 32);
++        uint2 sm2_0 = W_LDG(sm_row + k8);
++        uint32_t ec_0 = W_LDG(ec_row + k8);
++        uint2 sm2_1 = W_LDG(sm_row + k8 + 32);
++        uint32_t ec_1 = W_LDG(ec_row + k8 + 32);
+         step_chunk(k8, sm2_0, ec_0);
+         step_chunk(k8 + 32, sm2_1, ec_1);
+     }
+     for (; k8 < K8; k8 += 32) {
+-        step_chunk(k8, __ldg(sm_row + k8), __ldg(ec_row + k8));
++        step_chunk(k8, W_LDG(sm_row + k8), W_LDG(ec_row + k8));
+     }
+     #pragma unroll
+     for (int m = 0; m < MC; ++m) {
+@@ -6196,8 +6201,8 @@ __device__ __forceinline__ void bf12_gemv_gen_impl(
+     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+ 
+     for (int k8 = lane; k8 < K8; k8 += 32) {
+-        uint2 sm2 = __ldg(sm_row + k8);
+-        uint32_t ec = __ldg(ec_row + k8);
++        uint2 sm2 = W_LDG(sm_row + k8);
++        uint32_t ec = W_LDG(ec_row + k8);
+         uint32_t has_f = ((ec & 0x77777777u) + 0x11111111u) & (ec & 0x88888888u);
+         float wf[8];
+         if (__builtin_expect(has_f == 0u, 1)) {
+@@ -6681,8 +6686,8 @@ __device__ __forceinline__ float bf12_dot_row_warp(
+     const uint32_t* ec_row = W_ec + (size_t)v * K8;
+     float a = 0.0f;
+     for (int k8 = lane; k8 < K8; k8 += 32) {
+-        uint2 sm2 = __ldg(sm_row + k8);
+-        uint32_t ec = __ldg(ec_row + k8);
++        uint2 sm2 = W_LDG(sm_row + k8);
++        uint32_t ec = W_LDG(ec_row + k8);
+         uint32_t has_f = ((ec & 0x77777777u) + 0x11111111u) & (ec & 0x88888888u);
+         float wf[8];
+         if (__builtin_expect(has_f == 0u, 1)) {
+@@ -7431,8 +7436,8 @@ extern "C" __global__ void m5_mxfp4_gemv_f32_batched(
+ 
+     float acc[8] = {0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f};
+     for (int g = lane; g < KG; g += 32) {
+-        float scale = e8m0_to_f32(__ldg(s_row + g));
+-        uint4 packed = __ldg(w_row16 + g);
++        float scale = e8m0_to_f32(W_LDG(s_row + g));
++        uint4 packed = W_LDG(w_row16 + g);
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&packed);
+         float w_f[32];
+         #pragma unroll
+@@ -8109,11 +8114,11 @@ extern "C" __global__ void m5_uint2_g64_gemv_f32(
+     };
+     int g = lane;
+     if (g < KG) {
+-        uint4 q_cur = __ldg(q_row + g);
+-        __half2 m_cur = __ldg(ms_row + g);
++        uint4 q_cur = W_LDG(q_row + g);
++        __half2 m_cur = W_LDG(ms_row + g);
+         for (; g + 32 < KG; g += 32) {
+-            uint4 q_nxt = __ldg(q_row + g + 32);
+-            __half2 m_nxt = __ldg(ms_row + g + 32);
++            uint4 q_nxt = W_LDG(q_row + g + 32);
++            __half2 m_nxt = W_LDG(ms_row + g + 32);
+             proc_u2(g, q_cur, m_cur);
+             q_cur = q_nxt; m_cur = m_nxt;
+         }
+@@ -8164,8 +8169,8 @@ extern "C" __global__ void m5_uint2_g64_gemv_f32_batched(
+     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+ 
+     for (int g = lane; g < KG; g += 32) {
+-        uint4 qv = __ldg(q_row + g);
+-        float2 ms = __half22float2(__ldg(ms_row + g));
++        uint4 qv = W_LDG(q_row + g);
++        float2 ms = __half22float2(W_LDG(ms_row + g));
+         uint32_t qw[4] = { qv.x, qv.y, qv.z, qv.w };
+         float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
+         const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&s_x[0][g * 64]);
+@@ -8363,7 +8368,7 @@ extern "C" __global__ void m5_mxfp4_gemv_bf16_gen(
+ 
+     for (int g = lane; g < KG; g += 32) {
+         uint4 pv = __ldg(w_row + g);
+-        float sc = e8m0_to_f32(__ldg(s_row + g));
++        float sc = e8m0_to_f32(W_LDG(s_row + g));
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&pv);
+         for (int m = 0; m < M; ++m) {
+             float gsum = 0.0f;
+@@ -8405,7 +8410,7 @@ extern "C" __global__ void m5_dequant_mxfp4_to_bf16(
+     __nv_bfloat16* out = dst + (size_t)n * K;
+     for (int g = lane; g < KG; g += 32) {
+         uint4 pv = __ldg(w_row + g);
+-        float sc = e8m0_to_f32(__ldg(s_row + g));
++        float sc = e8m0_to_f32(W_LDG(s_row + g));
+         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&pv);
+         __nv_bfloat16* og = out + (g << 5);
+         #pragma unroll
+@@ -8505,3 +8510,6 @@ extern "C" __global__ void m5_gather_rows_bf16(
+         d[j] = __ldg(s + j);
+     }
+ }
++
++#include "s8.cuh"
++#include "s8-decode.cuh"
+diff --git a/zig/src/families/mistral5/engine.zig b/zig/src/families/mistral5/engine.zig
+index 32b41f80..256f4189 100644
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -124,6 +124,7 @@ pub const Engine = struct {
+     route_ready: cuda.Event,
+     expert_ready: cuda.Event,
+     overlap: bool,
++    fork_decode: bool,
+     use_graphs: bool,
+     max_seq: usize,
+     max_batch: usize,
+@@ -313,6 +314,7 @@ pub const Engine = struct {
+             .route_ready = route_ready,
+             .expert_ready = expert_ready,
+             .overlap = std.c.getenv("TF_NANO_OVERLAP") != null,
++            .fork_decode = std.c.getenv("TF_NANO_FORK") != null,
+             .use_graphs = use_graphs,
+             .max_seq = max_seq,
+             .max_batch = max_batch,
+@@ -537,6 +539,27 @@ pub const Engine = struct {
+         return self.enqueueForwardCore(slot, 0, 1, T, verify_all_logits, compute_logits, parity);
+     }
+ 
++    fn sharedExpert(self: *Engine, m: anytype, T: usize, shared_h: usize) !void {
++        const k = self.k;
++        const cfg = self.cfg;
++        const D = cfg.dim;
++        try k.linear(self.d_normed.ptr, m.shared_w1, self.d_ffn_mid.ptr, T, shared_h, D, false, self.stream);
++        try k.clampedRelu2(self.d_ffn_mid.ptr, self.d_ffn_mid.ptr, T * shared_h, cfg.clamp_scale, self.stream);
++        try k.linear(self.d_ffn_mid.ptr, m.shared_w2, self.d_shared_out.ptr, T, D, shared_h, false, self.stream);
++    }
++
++    fn groupedExperts(self: *Engine, m: anytype, T: usize, stream: cuda.Stream) !void {
++        const k = self.k;
++        const cfg = self.cfg;
++        try k.moeGroupUniqueResident(self.d_topk_ids.ptr, m.w1_codes, m.stride_w1_codes, m.w1_scales, m.stride_w1_scales, m.w2_codes, m.stride_w2_codes, m.w2_scales, m.stride_w2_scales, m.w2_col_codes, m.stride_w2_col_codes, m.w2_col_scales, m.stride_w2_col_scales, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w1_ptrs.ptr, self.d_s1_ptrs.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, T, cfg.moe_topk, stream);
++        try k.moeMxfp4Fc1Grouped(self.d_latent_in.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w1_ptrs.ptr, self.d_s1_ptrs.ptr, self.d_moe_mid.ptr, T * cfg.moe_topk, cfg.moe_expert_hidden_dim, cfg.moe_latent_dim, cfg.clamp_scale, stream);
++        if (m.w2_col_codes != 0) {
++            try k.moeMxfp4Fc2SparseGrouped(self.d_moe_mid.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, self.d_topk_weights.ptr, self.d_moe_part.ptr, T * cfg.moe_topk, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, stream);
++        } else {
++            try k.moeMxfp4Fc2Grouped(self.d_moe_mid.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, self.d_topk_weights.ptr, self.d_moe_part.ptr, T * cfg.moe_topk, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, stream);
++        }
++    }
++
+     /// Unified forward core:
+     ///   - batch_B == 0: single-stream on `slot` (T tokens sequentially)
+     ///   - batch_B > 0 : multi-stream shared-round across `batch_B` independent slots, `batch_TPS` (1 or 2) tokens/stream (`T = batch_B * batch_TPS`)!
+@@ -578,7 +601,8 @@ pub const Engine = struct {
+ 
+             var ssd_ptrs_buf: [64]residency_mod.ExpertPtrs = undefined;
+             var ssd_prefetched = false;
+-            const parallel = self.overlap and T >= 128 and spec.ffn == .moe and cfg.moe_shortcut_pos1 and
++            const fork = self.fork_decode and T >= 2 and T <= 8;
++            const parallel = ((self.overlap and T >= 128) or fork) and spec.ffn == .moe and cfg.moe_shortcut_pos1 and
+                 self.ssd_cache == null and !self.w.experts_h2 and !self.w.experts_h3 and
+                 self.route_saliency == null and parity == null;
+             errdefer if (parallel) self.expert_stream.synchronize() catch |err| {
+@@ -626,7 +650,7 @@ pub const Engine = struct {
+                 try k.linear(self.d_shortcut.ptr, m.down_proj, self.d_latent_in.ptr, T, cfg.moe_latent_dim, D, false, self.stream);
+                 try self.route_ready.record(self.stream);
+                 try self.expert_stream.wait(self.route_ready);
+-                try self.expertTiles(m, T, self.expert_stream);
++                if (fork) try self.groupedExperts(m, T, self.expert_stream) else try self.expertTiles(m, T, self.expert_stream);
+                 try self.expert_ready.record(self.expert_stream);
+             }
+             if (!pre_normed) {
+@@ -902,6 +926,9 @@ pub const Engine = struct {
+                         try k.wideWrite(self.d_streams.ptr, self.d_shared_out.ptr, self.d_routed_out.ptr, bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, T, D, cfg.num_residuals, cfg.max_forget, self.stream);
+                     } else {
+                         if (parallel) {
++                            if (fork) {
++                                try self.sharedExpert(&m, T, shared_h);
++                            }
+                             try self.stream.wait(self.expert_ready);
+                         } else {
+                         try k.linear(router_in, m.gate, self.d_router_logits.ptr, T, m.num_experts, D, true, self.stream);
+@@ -968,14 +995,7 @@ pub const Engine = struct {
+                                 }
+                             }
+                         } else if (T >= 2 and T <= 16) {
+-                            const use_sp = (m.w2_col_codes != 0);
+-                            try k.moeGroupUniqueResident(self.d_topk_ids.ptr, m.w1_codes, m.stride_w1_codes, m.w1_scales, m.stride_w1_scales, m.w2_codes, m.stride_w2_codes, m.w2_scales, m.stride_w2_scales, m.w2_col_codes, m.stride_w2_col_codes, m.w2_col_scales, m.stride_w2_col_scales, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w1_ptrs.ptr, self.d_s1_ptrs.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, T, cfg.moe_topk, self.stream);
+-                            try k.moeMxfp4Fc1Grouped(self.d_latent_in.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w1_ptrs.ptr, self.d_s1_ptrs.ptr, self.d_moe_mid.ptr, T * cfg.moe_topk, cfg.moe_expert_hidden_dim, cfg.moe_latent_dim, cfg.clamp_scale, self.stream);
+-                            if (use_sp) {
+-                                try k.moeMxfp4Fc2SparseGrouped(self.d_moe_mid.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, self.d_topk_weights.ptr, self.d_moe_part.ptr, T * cfg.moe_topk, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, self.stream);
+-                            } else {
+-                                try k.moeMxfp4Fc2Grouped(self.d_moe_mid.ptr, self.d_u_count.ptr, self.d_u_mask.ptr, self.d_u_slots.ptr, self.d_w2_ptrs.ptr, self.d_s2_ptrs.ptr, self.d_topk_weights.ptr, self.d_moe_part.ptr, T * cfg.moe_topk, cfg.moe_latent_dim, cfg.moe_expert_hidden_dim, self.stream);
+-                            }
++                            try self.groupedExperts(&m, T, self.stream);
+                         } else if (T > 16) {
+                             try self.expertTiles(&m, T, self.stream);
+                         } else {
+@@ -996,9 +1016,9 @@ pub const Engine = struct {
+                         try k.moeReduceRms(self.d_moe_part.ptr, m.routed_norm, self.d_latent_norm.ptr, T, cfg.moe_topk, cfg.moe_latent_dim, cfg.norm_eps, self.stream);
+                         try k.linear(self.d_latent_norm.ptr, m.up_proj, self.d_routed_out.ptr, T, D, cfg.moe_latent_dim, false, self.stream);
+ 
+-                        try k.linear(self.d_normed.ptr, m.shared_w1, self.d_ffn_mid.ptr, T, shared_h, D, false, self.stream);
+-                        try k.clampedRelu2(self.d_ffn_mid.ptr, self.d_ffn_mid.ptr, T * shared_h, cfg.clamp_scale, self.stream);
+-                        try k.linear(self.d_ffn_mid.ptr, m.shared_w2, self.d_shared_out.ptr, T, D, shared_h, false, self.stream);
++                        if (!(parallel and fork)) {
++                            try self.sharedExpert(&m, T, shared_h);
++                        }
+ 
+                         if (bi + 1 < cfg.blocks.len) {
+                             const nspec = cfg.blocks[bi + 1];
+diff --git a/zig/src/families/mistral5/kernels.zig b/zig/src/families/mistral5/kernels.zig
+index f34876ec..63fa526d 100644
+--- a/zig/src/families/mistral5/kernels.zig
++++ b/zig/src/families/mistral5/kernels.zig
+@@ -6,6 +6,7 @@ const abi = cuda.abi;
+ pub const LinearWeight = struct {
+     data: abi.DevicePtr = 0,          // BF16 ptr, MXFP8 q ptr, OR BF12 sm ptr
+     scale: abi.DevicePtr = 0,         // != 0 => MXFP8 (E4M3 + UE8M0)
++    plane: abi.DevicePtr = 0,        // optional 128-row tiles of MXFP8 codes and scales
+     bf12_ec: abi.DevicePtr = 0,       // != 0 => BF12 100% bit-exact lossless compressed!
+     bf12_esc_off: abi.DevicePtr = 0,
+     bf12_esc_kv: abi.DevicePtr = 0,
+@@ -15,6 +16,8 @@ pub const LinearWeight = struct {
+ 
+ pub const LmInt5Weight = struct {
+     qlo: abi.DevicePtr = 0,  // [V, K/2] uint8 (4-bit lo nibbles)
++    tiled: abi.DevicePtr = 0, // optional 16-row tiles for the integer screen
++    byte_err: abi.DevicePtr = 0,
+     qhi: abi.DevicePtr = 0,  // [V, K/32] u32 (1-bit hi mask)
+     s: abi.DevicePtr = 0,    // [V, K/64] fp16 (group=64 scale)
+     err: abi.DevicePtr = 0,  // [V] f32 exact Cauchy-Schwarz error bound
+@@ -82,6 +85,26 @@ pub const Kernels = struct {
+     f_gdp_conv_silu_snap: cuda.Function,
+     f_gdp_householder3: cuda.Function,
+     f_gdp_prompt: cuda.Function,
++    f_s8_fc1: cuda.Function,
++    f_s8_fc2: cuda.Function,
++    f_s8_fc2_col: cuda.Function,
++    f_s8_gdp_prompt: cuda.Function,
++    f_s8_dsa_attn: cuda.Function,
++    f_s8_ix_score: cuda.Function,
++    f_s8_pack_planes: cuda.Function,
++    f_s8_plane_m4: cuda.Function,
++    f_s8_plane_m5: cuda.Function,
++    f_s8_plane_m8: cuda.Function,
++    f_s8_plane_r2_m4: cuda.Function,
++    f_s8_lm_tile: cuda.Function,
++    f_s8_lm_pack: cuda.Function,
++    f_s8_lm_error: cuda.Function,
++    f_s8_lm_screen_m8: cuda.Function,
++    f_s8_lm_screen_m16: cuda.Function,
++    s8_experts: bool,
++    s8_gdp: bool,
++    s8_attn: bool,
++    s8_index: bool,
+     f_gdp_householder3_snap: cuda.Function,
+     f_gdp_o_norm: cuda.Function,
+     f_dsa_kv_write_fp8: cuda.Function,
+@@ -279,6 +302,26 @@ pub const Kernels = struct {
+             .f_gdp_conv_silu_snap = try module.function("m5_gdp_conv_silu_snap"),
+             .f_gdp_householder3 = try module.function("m5_gdp_householder3"),
+             .f_gdp_prompt = try module.function("m5_gdp_prompt"),
++            .f_s8_fc1 = try module.function("s8_fc1"),
++            .f_s8_fc2 = try module.function("s8_fc2"),
++            .f_s8_fc2_col = try module.function("s8_fc2_col"),
++            .f_s8_gdp_prompt = try module.function("s8_gdp_prompt"),
++            .f_s8_dsa_attn = try module.function("s8_dsa_attn"),
++            .f_s8_ix_score = try module.function("s8_ix_score"),
++            .f_s8_pack_planes = try module.function("s8_pack_planes"),
++            .f_s8_plane_m4 = try module.function("s8_plane_m4"),
++            .f_s8_plane_m5 = try module.function("s8_plane_m5"),
++            .f_s8_plane_m8 = try module.function("s8_plane_m8"),
++            .f_s8_plane_r2_m4 = try module.function("s8_plane_r2_m4"),
++            .f_s8_lm_tile = try module.function("s8_lm_tile"),
++            .f_s8_lm_pack = try module.function("s8_lm_pack"),
++            .f_s8_lm_error = try module.function("s8_lm_error"),
++            .f_s8_lm_screen_m8 = try module.function("s8_lm_screen_m8"),
++            .f_s8_lm_screen_m16 = try module.function("s8_lm_screen_m16"),
++            .s8_experts = std.c.getenv("TF_NANO_L2_EXPERTS") != null,
++            .s8_gdp = std.c.getenv("TF_NANO_GDP_TILES") != null,
++            .s8_attn = std.c.getenv("TF_NANO_ATTN_AHEAD") != null,
++            .s8_index = std.c.getenv("TF_NANO_INDEX_Q32") != null,
+             .f_gdp_householder3_snap = try module.function("m5_gdp_householder3_snap"),
+             .f_gdp_o_norm = try module.function("m5_gdp_o_norm"),
+             .f_dsa_kv_write_fp8 = try module.function("m5_dsa_kv_write_fp8"),
+@@ -568,6 +611,26 @@ pub const Kernels = struct {
+         try launch(self.f_add_rms_norm, .{ .x = @intCast(T) }, .{ .x = 256 }, &args, stream);
+     }
+ 
++    pub fn packPlanes(self: *const Kernels, w: *LinearWeight, dest: abi.DevicePtr, rows: usize, cols: usize, stream: cuda.Stream) !void {
++        var args: cuda.Args = .{};
++        args.add(w.data); args.add(w.scale); args.add(dest); args.add(@as(i32, @intCast(cols)));
++        try launch(self.f_s8_pack_planes, .{ .x = @intCast(rows / 128), .y = @intCast(cols / 512) }, .{ .x = 256 }, &args, stream);
++        w.plane = dest;
++    }
++
++    pub fn lmByteError(self: *const Kernels, weights: abi.DevicePtr, codes: abi.DevicePtr, scales: abi.DevicePtr, out: abi.DevicePtr, rows: usize, cols: usize, stream: cuda.Stream) !void {
++        var args: cuda.Args = .{};
++        args.add(weights); args.add(codes); args.add(scales); args.add(out);
++        args.add(@as(i32, @intCast(rows))); args.add(@as(i32, @intCast(cols)));
++        try launch(self.f_s8_lm_error, .{ .x = @intCast((rows + 7) / 8) }, .{ .x = 256 }, &args, stream);
++    }
++
++    pub fn tileLmHead(self: *const Kernels, lm: LmInt5Weight, rows: usize, stream: cuda.Stream) !void {
++        var args: cuda.Args = .{};
++        args.add(lm.qlo); args.add(lm.tiled); args.add(lm.s);
++        try launch(self.f_s8_lm_tile, .{ .x = @intCast(rows / 16), .y = 6 }, .{ .x = 256 }, &args, stream);
++    }
++
+     pub fn linear(self: *const Kernels, x: abi.DevicePtr, w: LinearWeight, y: abi.DevicePtr, M: usize, N: usize, K: usize, out_f32: bool, stream: cuda.Stream) !void {
+         if (w.mxfp4_s != 0) {
+             if (!out_f32 and M <= 16) {
+@@ -626,6 +689,15 @@ pub const Kernels = struct {
+             return self.linearBf16Ptr(x, self.dequant_scratch.ptr, y, M, N, K, out_f32, stream);
+         }
+         if (w.scale != 0) {
++            if (w.plane != 0 and !out_f32 and (M == 4 or M == 5 or M == 8)) {
++                const two = M == 8 or N == 4096 and M == 4;
++                const f = if (M == 8) self.f_s8_plane_m8 else if (M == 5) self.f_s8_plane_m5 else if (two) self.f_s8_plane_r2_m4 else self.f_s8_plane_m4;
++                const rows: usize = if (two) 16 else 8;
++                var args: cuda.Args = .{};
++                args.add(x); args.add(w.plane); args.add(y);
++                args.add(@as(i32, @intCast(N))); args.add(@as(i32, @intCast(K)));
++                return launch(f, .{ .x = @intCast(N / rows) }, .{ .x = 256 }, &args, stream);
++            }
+             if (M <= 16) {
+                 const warps: usize = if (N <= 256) 1 else 8;
+                 if ((K & 15) == 0 and ((M >= 1 and M <= 8 and !out_f32) or (M == 1 or M == 4 or M == 5 or M == 6 or M == 8))) {
+@@ -819,7 +891,11 @@ pub const Kernels = struct {
+         args.add(@as(i32, if (has_lb) 1 else 0));
+         args.add(lb);
+         if (snap == 0 and T >= 128 and num_hh == 3) {
+-            try launch(self.f_gdp_prompt, .{ .x = @intCast(n_heads), .y = 8 }, .{ .x = 128 }, &args, stream);
++            if (self.s8_gdp) {
++                try launch(self.f_s8_gdp_prompt, .{ .x = @intCast(n_heads), .y = 2 }, .{ .x = 256 }, &args, stream);
++            } else {
++                try launch(self.f_gdp_prompt, .{ .x = @intCast(n_heads), .y = 8 }, .{ .x = 128 }, &args, stream);
++            }
+         } else {
+             try launch(if (snap != 0) self.f_gdp_householder3_snap else self.f_gdp_householder3, .{ .x = @intCast(n_heads), .y = 2 }, .{ .x = 128 }, &args, stream);
+         }
+@@ -907,8 +983,12 @@ pub const Kernels = struct {
+             if (tiled) score.add(@as(i32, @intCast(count)));
+             score.add(scores);
+             if (tiled) {
++                if (self.s8_index) {
++                    try launch(self.f_s8_ix_score, .{ .x = 128, .y = @intCast((count + 31) / 32) }, .{ .x = 256 }, &score, stream);
++                } else {
+                 const tile: usize = if (std.c.getenv("TF_NANO_INDEX_64X64") != null) 64 else 16;
+                 try launch(self.f_ix_score_tc, .{ .x = 128, .y = @intCast((count + tile - 1) / tile) }, .{ .x = @intCast(tile * 8) }, &score, stream);
++                }
+             } else {
+                 try launch(self.f_ix_score, .{ .x = 128, .y = @intCast(count) }, .{ .x = 256 }, &score, stream);
+             }
+@@ -945,7 +1025,7 @@ pub const Kernels = struct {
+         args.add(d_start_pos);
+         args.add(@as(i32, @intCast(topk)));
+         if (T >= 16 and n_heads == 16 and topk_indices != 0) {
+-            try launch(self.f_dsa_attn_tc, .{ .x = @intCast(T) }, .{ .x = 128 }, &args, stream);
++            try launch(if (self.s8_attn) self.f_s8_dsa_attn else self.f_dsa_attn_tc, .{ .x = @intCast(T) }, .{ .x = 128 }, &args, stream);
+         } else {
+             try launch(self.f_dsa_attn_fp8, .{ .x = @intCast(n_heads), .y = @intCast(T) }, .{ .x = 256 }, &args, stream);
+         }
+@@ -1219,6 +1299,8 @@ pub const Kernels = struct {
+         args.add(mid_out);
+         args.add(@as(i32, @intCast(H_exp))); args.add(@as(i32, @intCast(D_lat)));
+         args.add(@as(i32, @intCast(topk))); args.add(clamp_scale);
++        if (self.s8_experts and H_exp % 128 == 0 and D_lat % 256 == 0)
++            return launch(self.f_s8_fc1, .{ .x = @intCast(H_exp / 128), .y = 512, .z = 2 }, .{ .x = 256 }, &args, stream);
+         const stripes: u32 = if (H_exp % 64 == 0 and D_lat % 32 == 0) 2 else 1;
+         try launch(self.f_moe_mxfp4_fc1_prefill, .{ .x = @intCast((H_exp + 63) / 64), .y = 512, .z = stripes }, .{ .x = 128 }, &args, stream);
+     }
+@@ -1231,6 +1313,8 @@ pub const Kernels = struct {
+         args.add(base_s2); args.add(@as(u64, @intCast(stride_s2)));
+         args.add(topk_weights); args.add(moe_part);
+         args.add(@as(i32, @intCast(D_lat))); args.add(@as(i32, @intCast(H_exp)));
++        if (self.s8_experts and D_lat % 128 == 0 and H_exp % 256 == 0)
++            return launch(self.f_s8_fc2, .{ .x = @intCast(D_lat / 128), .y = 512, .z = 2 }, .{ .x = 256 }, &args, stream);
+         const stripes: u32 = if (D_lat % 64 == 0 and H_exp % 32 == 0) 8 else 1;
+         try launch(self.f_moe_mxfp4_fc2_prefill, .{ .x = @intCast((D_lat + 63) / 64), .y = 512, .z = stripes }, .{ .x = 128 }, &args, stream);
+     }
+@@ -1242,6 +1326,8 @@ pub const Kernels = struct {
+         args.add(base_s2_col); args.add(@as(u64, @intCast(stride_s2_col)));
+         args.add(topk_weights); args.add(moe_part);
+         args.add(@as(i32, @intCast(D_lat))); args.add(@as(i32, @intCast(H_exp)));
++        if (self.s8_experts and D_lat % 128 == 0 and H_exp % 256 == 0)
++            return launch(self.f_s8_fc2_col, .{ .x = @intCast(D_lat / 128), .y = 512, .z = 2 }, .{ .x = 256 }, &args, stream);
+         const stripes: u32 = if (D_lat % 64 == 0 and H_exp % 32 == 0) 8 else 1;
+         try launch(self.f_moe_mxfp4_fc2_col_prefill, .{ .x = @intCast((D_lat + 63) / 64), .y = 512, .z = stripes }, .{ .x = 128 }, &args, stream);
+     }
+@@ -1490,6 +1576,8 @@ pub const Kernels = struct {
+         M: usize, V: usize, K: usize,
+         stream: cuda.Stream,
+     ) !void {
++        // The scaled signed bytes use the candidate buffer until the filter runs.
++        const screen = lm_int5.tiled != 0 and M >= 4 and M <= 16 and K == 3072 and V % 64 == 0;
+         // 0. Compute ||X[m]||_2 and reset lb / cand_cnt
+         {
+             var a0: cuda.Args = .{};
+@@ -1498,7 +1586,15 @@ pub const Kernels = struct {
+             try launch(self.f_vec_l2_norms_bf16, .{ .x = @intCast(M) }, .{ .x = 256 }, &a0, stream);
+         }
+         // 1. Ultra-fast INT5(g64, 529 MB) 4+1 bit-split sweep (~2.3 ms for M=1..8!)
+-        {
++        if (screen) {
++            var a: cuda.Args = .{};
++            a.add(x); a.add(d_cand_ids); a.add(x_norms); a.add(@as(i32, @intCast(M)));
++            try launch(self.f_s8_lm_pack, .{ .x = @intCast(M) }, .{ .x = 256 }, &a, stream);
++            var b: cuda.Args = .{};
++            b.add(d_cand_ids); b.add(lm_int5.tiled); b.add(lm_int5.s); b.add(approx_logits); b.add(d_lb);
++            b.add(@as(i32, @intCast(V))); b.add(@as(i32, @intCast(M)));
++            try launch(if (M <= 8) self.f_s8_lm_screen_m8 else self.f_s8_lm_screen_m16, .{ .x = @intCast(V / 64) }, .{ .x = 128 }, &b, stream);
++        } else {
+             var a1: cuda.Args = .{};
+             a1.add(x); a1.add(lm_int5.qlo); a1.add(lm_int5.qhi); a1.add(lm_int5.s); a1.add(lm_int5.err);
+             a1.add(x_norms); a1.add(approx_logits); a1.add(d_lb);
+@@ -1531,7 +1627,7 @@ pub const Kernels = struct {
+         // 2. Cauchy-Schwarz survivor filter (~0.02 ms)
+         {
+             var a2: cuda.Args = .{};
+-            a2.add(approx_logits); a2.add(lm_int5.err); a2.add(x_norms); a2.add(d_lb);
++            a2.add(approx_logits); a2.add(if (screen) lm_int5.byte_err else lm_int5.err); a2.add(x_norms); a2.add(d_lb);
+             a2.add(d_cand_ids); a2.add(d_cand_cnt);
+             a2.add(@as(i32, @intCast(M))); a2.add(@as(i32, @intCast(V)));
+             try launch(self.f_lm_int8_filter, .{ .x = @intCast((V + 255) / 256), .y = @intCast(M) }, .{ .x = 256 }, &a2, stream);
+diff --git a/zig/src/families/mistral5/weights.zig b/zig/src/families/mistral5/weights.zig
+index ed3435ac..15d32577 100644
+--- a/zig/src/families/mistral5/weights.zig
++++ b/zig/src/families/mistral5/weights.zig
+@@ -170,6 +170,7 @@ pub const ModelWeights = struct {
+     mxfp8_buf: ?cuda.DeviceBuffer,
+     bf12_buf: ?cuda.DeviceBuffer,
+     lm_int5_buf: ?cuda.DeviceBuffer,
++    plane_buf: ?cuda.DeviceBuffer,
+     experts_buf: ?cuda.DeviceBuffer,
+     w2_col_buf: ?cuda.DeviceBuffer,
+     draft_lm_buf: ?cuda.DeviceBuffer,
+@@ -194,6 +195,7 @@ pub const ModelWeights = struct {
+         if (self.mxfp8_buf) |*mb| mb.free();
+         if (self.bf12_buf) |*b12| b12.free();
+         if (self.lm_int5_buf) |*li| li.free();
++        if (self.plane_buf) |*b| b.free();
+         if (self.experts_buf) |*eb| eb.free();
+         if (self.w2_col_buf) |*wc| wc.free();
+         if (self.draft_lm_buf) |*db| db.free();
+@@ -709,13 +711,17 @@ pub const ModelWeights = struct {
+             const qhi_sz: usize = 0;
+             const s_sz = std.mem.alignForward(usize, (lm_elems_i5 / 64) * 2, 256);
+             const e_sz = std.mem.alignForward(usize, cfg.vocab_size * 4, 256);
+-            lm_int5_total = qlo_sz + qhi_sz + s_sz + e_sz;
++            const tiled_sz = if (std.c.getenv("TF_NANO_HEAD_TILES") != null and cfg.dim == 3072 and cfg.vocab_size % 64 == 0) qlo_sz + s_sz else 0;
++            const base_sz = qlo_sz + qhi_sz + s_sz + e_sz;
++            lm_int5_total = base_sz + if (tiled_sz != 0) tiled_sz + e_sz else 0;
+             lm_int5_buf = try cuda.DeviceBuffer.alloc(driver, lm_int5_total);
+             lm_int5 = .{
+                 .qlo = lm_int5_buf.?.ptr,
+                 .qhi = lm_int5_buf.?.ptr + qlo_sz,
+                 .s = lm_int5_buf.?.ptr + qlo_sz + qhi_sz,
+                 .err = lm_int5_buf.?.ptr + qlo_sz + qhi_sz + s_sz,
++                .tiled = if (tiled_sz != 0) lm_int5_buf.?.ptr + base_sz else 0,
++                .byte_err = if (tiled_sz != 0) lm_int5_buf.?.ptr + base_sz + tiled_sz else 0,
+             };
+         }
+         errdefer if (lm_int5_buf) |*li| li.free();
+@@ -1196,6 +1202,7 @@ pub const ModelWeights = struct {
+                             bj.cols,
+                             q_stream,
+                         );
++                        if (lm_int5.tiled != 0) try kernels.lmByteError(d_b12_stage.ptr, lm_int5.qlo + row0 * (bj.cols / 2), lm_int5.s + row0 * (bj.cols / 64) * 2, lm_int5.byte_err + row0 * 4, take_rows, bj.cols, q_stream);
+                         if (mtp.loaded) {
+                             if (use_shortlist) {
+                                 const sl = draft_shortlist.?;
+@@ -1256,6 +1263,10 @@ pub const ModelWeights = struct {
+                     try q_stream.synchronize();
+                     row0 += take_rows;
+                 }
++                if (bj.is_lm_head and lm_int5.tiled != 0) {
++                    try kernels.tileLmHead(lm_int5, bj.rows, q_stream);
++                    try q_stream.synchronize();
++                }
+             }
+         }
+ 
+@@ -1490,6 +1501,36 @@ pub const ModelWeights = struct {
+         _ = &w2_col_buf;
+         errdefer if (w2_col_buf) |*wc| wc.free();
+ 
++        // Extra row-tiled copies for decode. Prefill keeps the original layout.
++        var plane_buf: ?cuda.DeviceBuffer = null;
++        errdefer if (plane_buf) |*b| b.free();
++        var plane_total: usize = 0;
++        if (std.c.getenv("TF_NANO_PLANES") != null) {
++            for (0..2) |pass| {
++                var at: usize = 0;
++                for (blocks, cfg.blocks) |*block, spec| {
++                    const pair = if (spec.ffn == .moe)
++                        [2]*km.LinearWeight{ &block.moe.shared_w1, &block.moe.shared_w2 }
++                    else
++                        [2]*km.LinearWeight{ &block.dense_ffn.w1, &block.dense_ffn.w2 };
++                    const hidden: usize = if (spec.ffn == .moe) cfg.moe_expert_hidden_dim * cfg.moe_num_shared else cfg.hidden_dim;
++                    if (pair[0].scale == 0 or pair[1].scale == 0 or cfg.dim % 512 != 0 or hidden % 512 != 0) continue;
++                    const bytes = cfg.dim * hidden / 32 * 33;
++                    if (pass == 1) {
++                        try kernels.packPlanes(pair[0], plane_buf.?.ptr + at, hidden, cfg.dim, q_stream);
++                        try kernels.packPlanes(pair[1], plane_buf.?.ptr + at + bytes, cfg.dim, hidden, q_stream);
++                    }
++                    at += 2 * bytes;
++                }
++                if (pass == 0) {
++                    if (at == 0) break;
++                    plane_total = at;
++                    plane_buf = try cuda.DeviceBuffer.alloc(driver, at);
++                }
++            }
++            try q_stream.synchronize();
++        }
++
+         var timer_ts1: std.c.timespec = undefined;
+         _ = std.c.clock_gettime(.MONOTONIC, &timer_ts1);
+         const dt_ns: i128 = (@as(i128, timer_ts1.sec) - @as(i128, timer_ts0.sec)) * 1_000_000_000 +
+@@ -1501,6 +1542,7 @@ pub const ModelWeights = struct {
+             .mxfp8_buf = mxfp8_buf,
+             .bf12_buf = bf12_buf,
+             .lm_int5_buf = lm_int5_buf,
++            .plane_buf = plane_buf,
+             .experts_buf = experts_buf,
+             .w2_col_buf = w2_col_buf,
+             .draft_lm_buf = draft_lm_buf,
+@@ -1515,7 +1557,7 @@ pub const ModelWeights = struct {
+             .mtp = mtp,
+             .experts_h2 = (quant_mode == .h2),
+             .experts_h3 = (quant_mode == .h3),
+-            .total_bytes = trunk_cursor + mxfp8_cursor + bf12_cursor + lm_int5_total + exp_cursor + w2_col_total + mtp_mxfp4_cursor + (if (mtp.loaded) draft_lm_total else 0),
++            .total_bytes = trunk_cursor + mxfp8_cursor + bf12_cursor + lm_int5_total + plane_total + exp_cursor + w2_col_total + mtp_mxfp4_cursor + (if (mtp.loaded) draft_lm_total else 0),
+             .load_ms = @as(f64, @floatFromInt(dt_ns)) / 1e6,
+         };
+     }

@@ -19,6 +19,8 @@ docker run --rm --network host --gpus all --user "$(id -u):$(id -g)" \
   -e TF_NANO_MTP_DEPTH=5 -e TF_NANO_PREFILL_8192=1 \
   -e TF_NANO_COST=1 -e TF_NANO_SAMPLE_ONCE=1 -e TF_NANO_OVERLAP=1 \
   -e TF_NANO_SHARED_PREFIX=1 -e TF_NANO_COPY_BACKOFF=1 \
+  -e TF_NANO_L2_EXPERTS=1 -e TF_NANO_GDP_TILES=1 -e TF_NANO_ATTN_AHEAD=1 \
+  -e TF_NANO_INDEX_Q32=1 -e TF_NANO_FORK=1 \
   -e TENSORFOLD_CUDA_MEMORY_LIMIT_GB=88 -e TENSORFOLD_NO_UPDATE_CHECK=1 -e HF_HUB_OFFLINE=1 \
   -v "$binary:/tensorfold-native:ro" -v "$root/fatbin:/nano/fatbin:ro" \
   -v "$root/sample.so:/nano/sample.so:ro" \
