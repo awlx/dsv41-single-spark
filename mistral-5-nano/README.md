@@ -19,7 +19,7 @@ git init "$ROOT/src"
 cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
-for patch in nano speed reuse fair fast stream prefill; do
+for patch in nano speed reuse fair fast stream prefill reply; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
@@ -62,6 +62,10 @@ python3 fast-probe.py
 Collect argument fragments by call index. Wait for `finish_reason: tool_calls`
 and a complete stream. Validate the tool name and JSON before you run the
 tool. Discard incomplete calls. An empty text fragment can indicate progress.
+
+The server writes earlier tool calls with the JSON separators of
+`mistral_common`. Without `reply.patch`, tool calls in long chats can lose a
+quote and fail.
 
 The [stream test](stream-test.py) checks that arguments arrive in several
 fragments and match the complete response. To run the parser tests without

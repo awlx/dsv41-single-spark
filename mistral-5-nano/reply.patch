@@ -1,0 +1,195 @@
+diff --git a/zig/build/cuda_server_host.zig b/zig/build/cuda_server_host.zig
+index f0b314ea..dd7e694e 100644
+--- a/zig/build/cuda_server_host.zig
++++ b/zig/build/cuda_server_host.zig
+@@ -26,7 +26,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
+     _ = @import("server.zig").addTo(b, pair_server, host, .debug);
+     b.step("test-pair-health-host", "Pair failure status, public health and follower owner shutdown without sockets").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pair_server, .filters = &.{"pair failure:"} })).step);
+     const server_json = @import("server.zig").addTo(b, server_tests, host, .debug);
+-    b.step("test-tekken-stream", "Nano tool stream checks").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"tekken_reply.test."} })).step);
++    b.step("test-tekken-stream", "Nano tool stream checks").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "tekken_reply.test.", "tekken_prompt.test.Tekken writes tools" } })).step);
+     b.step("test-http-deadline-speech-host", "Pipelined request budgets, HTTP limits and X-Cfg-Gamma for every f32").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "http deadline:", "HTTP limits:", "speech metadata:" } })).step);
+     b.step("test-cache-why-host", "Cache miss metadata, metrics and unchanged replies with diagnostics off").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"cache why:"} })).step);
+     b.step("test-parallel-tool-order-host", "Flash Next's positional tool results in call order on every backend").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "parallel tool order:", "Flash Next positional tool results" } })).step);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index a75633b9..343642e8 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -526,8 +526,8 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     defer if (gen.incremental) |*s| s.deinit();
+     defer if (sink != null and srv.text.vtable.format == .tekken) {
+         const r = gen.tekken;
+-        log.line("tekken stream tokens={d} deltas={d} argument_bytes={d} calls={d} mode={s} recovered={d} repeat_period={d}", .{
+-            gen.collected.items.len, r.deltas, r.arg_bytes, r.closed, @tagName(r.mode), r.recovered, r.repeated,
++        log.line("tekken stream tokens={d} deltas={d} argument_bytes={d} calls={d} mode={s} recovered={d} repeat_period={d} malformed={d}", .{
++            gen.collected.items.len, r.deltas, r.arg_bytes, r.closed, @tagName(r.mode), r.recovered, r.repeated, r.malformed,
+         });
+     };
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index f116c49a..3a2cbea8 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -358,7 +358,7 @@ pub const Generation = struct {
+         const content_tokens = if (g.grammar.keepsTrailing(g.ignore_eos)) g.collected.items else reply_text.stripTrailing(g.collected.items, g.ends);
+         const raw = if (g.incremental != null) "" else try g.srv.text.decode(a, content_tokens);
+         const inkling = @import("chat_inkling2.zig").enabled(g.srv);
+-        const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .tekken) try @import("tekken_reply.zig").read(g, content_tokens, true) else if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
++        const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .tekken) try @import("tekken_reply.zig").read(g, content_tokens, true, !std.mem.eql(u8, reason, "stop")) else if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
+         if (g.srv.text.vtable.format == .tekken) try @import("tekken_reply.zig").finishStream(g, native.?.calls != null);
+         if (g.srv.text.vtable.format == .tekken and g.required and g.max_tokens != 0 and native.?.calls == null and std.mem.eql(u8, reason, "stop"))
+             return cx.fail(.server, "Mistral 5 did not complete a valid required tool call", .{});
+diff --git a/zig/src/server/tekken_prompt.zig b/zig/src/server/tekken_prompt.zig
+index 772f8976..c7b2e54f 100644
+--- a/zig/src/server/tekken_prompt.zig
++++ b/zig/src/server/tekken_prompt.zig
+@@ -4,6 +4,8 @@ const json = @import("json");
+ const mt = @import("model_text.zig");
+ const A = std.mem.Allocator;
+ const V = json.Value;
++// mistral_common separators. With compact history the model drops the quote after a list.
++const spaced: json.Options = .{ .ascii = false };
+ 
+ const Builder = struct {
+     a: A,
+@@ -28,7 +30,7 @@ const Builder = struct {
+                     try b.tag("[IMG]");
+                 } else try b.data(p.strField("text") orelse return error.Template);
+             },
+-            else => try b.data(try json.stringify(b.a, v, .{ .ascii = false, .compact = true })),
++            else => try b.data(try json.stringify(b.a, v, spaced)),
+         }
+     }
+ };
+@@ -62,7 +64,7 @@ pub fn render(_: *anyopaque, a: A, messages: V, opts: mt.RenderOptions, problem:
+     }
+     if (offered) {
+         try b.tag("[AVAILABLE_TOOLS]");
+-        try b.data(try json.stringify(a, tools, .{ .ascii = false, .compact = true }));
++        try b.data(try json.stringify(a, tools, spaced));
+         try b.tag("[/AVAILABLE_TOOLS]");
+     }
+     for (messages.array[first..]) |m| {
+@@ -93,7 +95,7 @@ pub fn render(_: *anyopaque, a: A, messages: V, opts: mt.RenderOptions, problem:
+                     if (args == .string and args.string.len != 0) {
+                         try b.data(args.string);
+                     } else if (args == .object) {
+-                        try b.data(try json.stringify(a, args, .{ .ascii = false, .compact = true }));
++                        try b.data(try json.stringify(a, args, spaced));
+                     } else try b.data("{}");
+                 }
+             };
+@@ -120,6 +122,20 @@ pub fn render(_: *anyopaque, a: A, messages: V, opts: mt.RenderOptions, problem:
+     return .{ .text = b.bytes.items, .spans = b.spans.items };
+ }
+ 
++test "Tekken writes tools and earlier calls with the reference separators" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const msgs = (try json.parse(a,
++        \\[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"grep","arguments":{"paths":["é"],"glob":"*.go"}}}]}]
++    )).ok;
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"grep\"}}]")).ok;
++    var problem: []const u8 = "";
++    const out = try render(&arena, a, msgs, .{ .tools = tools }, &problem);
++    try std.testing.expect(std.mem.indexOf(u8, out.text, "[TOOL_CALLS]grep[ARGS]{\"paths\": [\"é\"], \"glob\": \"*.go\"}</s>") != null);
++    try std.testing.expect(std.mem.indexOf(u8, out.text, "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"grep\"}}][/AVAILABLE_TOOLS]") != null);
++}
++
+ test "Tekken preserves tool results and only the template emits an image marker" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/server/tekken_reply.zig b/zig/src/server/tekken_reply.zig
+index 288b8d5a..e5f56c98 100644
+--- a/zig/src/server/tekken_reply.zig
++++ b/zig/src/server/tekken_reply.zig
+@@ -30,6 +30,8 @@ pub const Reader = struct {
+     last_delta: usize = 0,
+     recovered: usize = 0,
+     repeated: usize = 0,
++    lenient: bool = false,
++    malformed: usize = 0,
+ 
+     fn offered(r: *const Reader, a: A, tools: []const V) A.Error!?[]const u8 {
+         const name = std.mem.trim(u8, r.name.items, " \r\n\t");
+@@ -41,9 +43,15 @@ pub const Reader = struct {
+     fn call(r: *Reader, a: A, tools: []const V) A.Error!bool {
+         const name = try r.offered(a, tools) orelse return false;
+         const raw = std.mem.trim(u8, r.args.items, " \r\n\t");
+-        switch (try json.parse(a, raw)) {
+-            .ok => |v| if (v != .object) return false,
+-            .err => return false,
++        const valid = switch (try json.parse(a, raw)) {
++            .ok => |v| v == .object,
++            .err => false,
++        };
++        if (!valid) {
++            // The client already has these bytes. Finish the call so that its
++            // JSON error reaches the model instead of ending the reply.
++            if (!r.lenient or raw.len == 0 or raw[0] != '{') return false;
++            r.malformed += 1;
+         }
+         const f = try json.newObject(a);
+         try f.put(a, "name", .{ .string = try a.dupe(u8, name) });
+@@ -163,7 +171,8 @@ fn cycle(ids: []const u32) usize {
+     return 0;
+ }
+ 
+-pub fn read(g: anytype, ids: []const u32, finished: bool) A.Error!Result {
++/// ``cut``: the token limit ended the reply, so its last call is incomplete.
++pub fn read(g: anytype, ids: []const u32, finished: bool, cut: bool) A.Error!Result {
+     const text = g.srv.text;
+     const r = &g.tekken;
+     if (!r.started and g.chat and g.required and g.tools.len > 0) {
+@@ -174,6 +183,8 @@ pub fn read(g: anytype, ids: []const u32, finished: bool) A.Error!Result {
+         }
+     }
+     r.started = true;
++    const partial = if (g.sink) |sink| !g.required and incremental(g, sink) else false;
++    r.lenient = partial;
+     while (r.at < ids.len) : (r.at += 1) {
+         const id = ids[r.at];
+         const bytes = (try text.tokenBytes(g.a, id)) orelse continue;
+@@ -187,6 +198,7 @@ pub fn read(g: anytype, ids: []const u32, finished: bool) A.Error!Result {
+         }
+     }
+     if (finished) try r.append(g.a, "", true);
++    r.lenient = partial and !cut;
+     const accepted = finished and r.mode == .args and try r.call(g.a, g.tools) and
+         (g.stops.strings.len == 0 or g.stops.matched(try text.decode(g.a, ids)) == null);
+     return .{
+@@ -199,7 +211,7 @@ pub fn read(g: anytype, ids: []const u32, finished: bool) A.Error!Result {
+ }
+ 
+ pub fn stream(g: anytype, sink: chat.Sink) chat.Failure!void {
+-    const result = try read(g, reply.stripTrailing(g.collected.items, g.ends), false);
++    const result = try read(g, reply.stripTrailing(g.collected.items, g.ends), false, false);
+     const r = &g.tekken;
+     if (r.mode == .invalid or (r.mode == .name and r.name.items.len > 1024)) return error.Failed;
+     if (r.repeated == 0) r.repeated = cycle(g.collected.items);
+@@ -392,9 +404,23 @@ test "Tekken long tool stream reports progress before EOS and refuses a truncate
+             try std.testing.expectError(error.Failed, finishStream(&g, false));
+         }
+         try g.collected.append(a, 2);
+-        const result = try read(&g, g.collected.items, true);
++        const result = try read(&g, g.collected.items, true, false);
+         try std.testing.expect(result.calls.?.len == 1);
+         try finishStream(&g, true);
+         try std.testing.expect(g.ends_seen == @as(usize, @intFromBool(!single)));
+     }
++    // Bad JSON finishes as a call for a streaming client. A cut or required call stays refused.
++    for ([_][3]bool{ .{ false, false, true }, .{ true, false, false }, .{ false, true, false } }) |c| {
++        var g: Request = .{ .a = a, .tools = tools, .required = c[1] };
++        g.sink = .{ .ctx = &g, .call = Request.ignore, .stream_event = Request.record };
++        try g.tekken.name.appendSlice(a, "save");
++        g.tekken.mode = .args;
++        g.tekken.started = true;
++        try g.collected.appendSlice(a, &.{ 0, 1 });
++        try stream(&g, g.sink.?);
++        const result = try read(&g, g.collected.items, true, c[0]);
++        try std.testing.expect((result.calls != null) == c[2]);
++        if (c[2]) try finishStream(&g, true) else try std.testing.expectError(error.Failed, finishStream(&g, false));
++        try std.testing.expect(g.ends_seen == @as(usize, @intFromBool(c[2])) and g.tekken.malformed == g.ends_seen);
++    }
+ }
