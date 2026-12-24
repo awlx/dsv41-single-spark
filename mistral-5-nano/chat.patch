@@ -1,0 +1,1300 @@
+diff --git a/zig/kernels/cuda/m5_kernels.cu b/zig/kernels/cuda/m5_kernels.cu
+index 377e3e73..c3af881e 100644
+--- a/zig/kernels/cuda/m5_kernels.cu
++++ b/zig/kernels/cuda/m5_kernels.cu
+@@ -8513,3 +8513,5 @@ extern "C" __global__ void m5_gather_rows_bf16(
+ 
+ #include "s8.cuh"
+ #include "s8-decode.cuh"
++#include "s9.cuh"
++#include "s9-draft.cuh"
+diff --git a/zig/kernels/cuda/s9-draft.cuh b/zig/kernels/cuda/s9-draft.cuh
+new file mode 100644
+index 00000000..9cd10209
+--- /dev/null
++++ b/zig/kernels/cuda/s9-draft.cuh
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: Apache-2.0
++// Full-context attention for the draft head. All 16 heads share one key and
++// value stream, so each block loads a tile once. Drafts are proposals: the
++// target model verifies every one.
++#pragma once
++
++constexpr int S9_SHARDS = 96;
++struct S9Part { float peak, sum, acc[256]; };
++
++extern "C" __global__ void __launch_bounds__(256) s9_draft_attn(
++    const __nv_bfloat16* Q, const uint8_t* kv, size_t slot_bytes, const int* slots,
++    const int* positions, S9Part* parts) {
++    constexpr int KEYS = 32, ROW = 528;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, row = blockIdx.y;
++    const int n = (slots ? positions[row] : positions[0] + row) + 1;
++    if (slots) kv += size_t(slots[row]) * slot_bytes;
++    __align__(16) __shared__ uint8_t tile[2][KEYS][ROW];
++    float q[2][8], acc[2][8], peak[2], sum[2];
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const uint4 v = __ldg(reinterpret_cast<const uint4*>(Q + ((size_t(row)*16 + warp*2 + h) * 256)) + lane);
++        const auto* p = reinterpret_cast<const __nv_bfloat162*>(&v);
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float2 f = __bfloat1622float2(p[i]);
++            q[h][2*i] = f.x * 0.0625f;
++            q[h][2*i+1] = f.y * 0.0625f;
++        }
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) acc[h][i] = 0;
++        peak[h] = -1e30f;
++        sum[h] = 0;
++    }
++    auto load = [&](int stage, int first) {
++        for (int i = tid; i < KEYS*ROW/16; i += 256)
++            s8::async16(&tile[stage][0][0] + i*16, kv + size_t(first)*ROW + i*16, first + i/33 < n);
++        s8::commit();
++    };
++    int stage = 0;
++    if (blockIdx.x*KEYS < n) load(0, blockIdx.x*KEYS);
++    for (int first = blockIdx.x*KEYS; first < n; first += gridDim.x*KEYS) {
++        const int next = first + gridDim.x*KEYS;
++        if (next < n) {
++            load(stage^1, next);
++            asm volatile("cp.async.wait_group 1;" ::: "memory");
++        } else s8::wait();
++        __syncthreads();
++        const int count = min(KEYS, n - first);
++        for (int j = 0; j < count; ++j) {
++            const uint8_t* r = tile[stage][j];
++            const float* scales = reinterpret_cast<const float*>(r + 512);
++            const float ks = scales[lane >> 4], vs = scales[2 + (lane >> 4)];
++            const uint2 kw = reinterpret_cast<const uint2*>(r)[lane];
++            const uint2 vw = reinterpret_cast<const uint2*>(r + 256)[lane];
++            float k[8], v[8];
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                __nv_fp8_e4m3 a, b;
++                a.__x = uint8_t((i < 4 ? kw.x : kw.y) >> (8*(i&3)));
++                b.__x = uint8_t((i < 4 ? vw.x : vw.y) >> (8*(i&3)));
++                k[i] = float(a) * ks;
++                v[i] = float(b) * vs;
++            }
++            #pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                float dot = 0;
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) dot = fmaf(q[h][i], k[i], dot);
++                const float score = m5_attention_score(dot);
++                if (score > peak[h]) {
++                    const float keep = expf(peak[h] - score);
++                    sum[h] *= keep;
++                    #pragma unroll
++                    for (int i = 0; i < 8; ++i) acc[h][i] *= keep;
++                    peak[h] = score;
++                }
++                const float p = expf(score - peak[h]);
++                sum[h] += p;
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) acc[h][i] = fmaf(p, v[i], acc[h][i]);
++            }
++        }
++        __syncthreads();
++        stage ^= 1;
++    }
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        S9Part* part = parts + (size_t(row)*16 + warp*2 + h) * S9_SHARDS + blockIdx.x;
++        if (!lane) { part->peak = peak[h]; part->sum = sum[h]; }
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) part->acc[lane*8 + i] = acc[h][i];
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) s9_draft_merge(const S9Part* parts, __nv_bfloat16* out) {
++    const size_t at = size_t(blockIdx.y)*16 + blockIdx.x;
++    parts += at * S9_SHARDS;
++    float peak = -1e30f, sum = 0, acc = 0;
++    for (int s = 0; s < S9_SHARDS; ++s) if (parts[s].sum > 0) peak = fmaxf(peak, parts[s].peak);
++    for (int s = 0; s < S9_SHARDS; ++s) if (parts[s].sum > 0) {
++        const float f = expf(parts[s].peak - peak);
++        sum = fmaf(parts[s].sum, f, sum);
++        acc = fmaf(parts[s].acc[threadIdx.x], f, acc);
++    }
++    out[at*256 + threadIdx.x] = __float2bfloat16(sum > 0 ? acc / sum : 0.f);
++}
+diff --git a/zig/kernels/cuda/s9.cuh b/zig/kernels/cuda/s9.cuh
+new file mode 100644
+index 00000000..5d015e35
+--- /dev/null
++++ b/zig/kernels/cuda/s9.cuh
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: Apache-2.0
++// Decode index scores. One block reads each key once and scores every query
++// row of a slot. The arithmetic order is that of m5_ix_score, so the scores
++// match bit for bit. The shared read follows the idea in MiaAI-Lab/
++// NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark 0b5803fd (Apache-2.0).
++#pragma once
++
++template <int ROWS>
++__device__ __forceinline__ void s9_score(
++    const __nv_bfloat16* queries, const __nv_bfloat16* weights, const uint8_t* cache,
++    const int* slots, const int* positions, int capacity, int row0, unsigned* scores) {
++    constexpr int KEYS = 4;
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    int ends[ROWS], end = 0;
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r) {
++        const int e = (slots ? positions[row0+r] : positions[0] + row0 + r) + 1;
++        ends[r] = e > 2048 ? e : 0;
++        end = max(end, ends[r]);
++    }
++    if (!end) return;
++    const uint8_t* keys = cache + (slots ? size_t(slots[row0])*capacity*132 : 0);
++    __nv_bfloat162 q[ROWS][4][2];
++    float w[ROWS][4];
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r)
++        #pragma unroll
++        for (int h = 0; h < 4; ++h) {
++            const auto* p = reinterpret_cast<const __nv_bfloat162*>(queries + (4*(row0+r)+h)*128 + lane*4);
++            q[r][h][0] = p[0];
++            q[r][h][1] = p[1];
++            w[r][h] = float(weights[(row0+r)*4+h]);
++        }
++    for (int base = (blockIdx.x*8 + warp)*KEYS; base < end; base += gridDim.x*8*KEYS) {
++        unsigned packed[KEYS];
++        float scale[KEYS];
++        #pragma unroll
++        for (int i = 0; i < KEYS; ++i) {
++            // Reading past the last key is safe up to the slot's capacity.
++            const uint8_t* row = keys + size_t(min(base+i, end-1))*132;
++            packed[i] = __ldcs(reinterpret_cast<const unsigned*>(row) + lane);
++            scale[i] = __ldcs(reinterpret_cast<const float*>(row+128));
++        }
++        #pragma unroll
++        for (int i = 0; i < KEYS; ++i) {
++            const int j = base + i;
++            float k[4];
++            #pragma unroll
++            for (int b = 0; b < 4; ++b) {
++                __nv_fp8_e4m3 v;
++                v.__x = uint8_t(packed[i] >> (8*b));
++                k[b] = float(v)*scale[i];
++            }
++            #pragma unroll
++            for (int r = 0; r < ROWS; ++r) {
++                float score = 0;
++                #pragma unroll
++                for (int h = 0; h < 4; ++h) {
++                    const float2 a = __bfloat1622float2(q[r][h][0]), c = __bfloat1622float2(q[r][h][1]);
++                    float dot = fmaf(a.x, k[0], 0.f);
++                    dot = fmaf(a.y, k[1], dot);
++                    dot = fmaf(c.x, k[2], dot);
++                    dot = fmaf(c.y, k[3], dot);
++                    dot = warp_sum(dot);
++                    score = fmaf(w[r][h], fmaxf(dot, 0.f), score);
++                }
++                if (!lane && j < ends[r]) {
++                    const unsigned u = __float_as_uint(score == 0 ? 0.f : score);
++                    scores[size_t(row0+r)*capacity + j] = u ^ ((u >> 31) ? ~0u : 0x80000000u);
++                }
++            }
++        }
++    }
++}
++
++#define S9_SCORE(N) \
++extern "C" __global__ void __launch_bounds__(256) s9_ix_score_##N( \
++    const __nv_bfloat16* q, const __nv_bfloat16* w, const uint8_t* cache, const int* slots, \
++    const int* positions, int capacity, unsigned* scores) { \
++    s9_score<N>(q, w, cache, slots, positions, capacity, blockIdx.y*N, scores); \
++}
++S9_SCORE(2) S9_SCORE(3) S9_SCORE(4) S9_SCORE(5) S9_SCORE(6) S9_SCORE(7) S9_SCORE(8)
++#undef S9_SCORE
+diff --git a/zig/src/families/mistral5/engine.zig b/zig/src/families/mistral5/engine.zig
+index 256f4189..71a31355 100644
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -48,66 +48,14 @@ pub const MtpStats = struct {
+ 
+ pub const TokenCallback = *const fn (ctx: *anyopaque, tok_id: u32) void;
+ 
+-pub const MAX_PREFIX_ENTRIES: usize = 16;
+ const snapshot_budget: usize = 4 * 1024 * 1024 * 1024;
++const Prefix = @import("prefix.zig").Store(cuda.DeviceBuffer);
++const prefix_block = @import("prefix.zig").block_tokens;
+ 
+-test "sampled prefix reuse preserves the MTP boundary and reruns the final chunk" {
+-    var ids = [_]u32{ 10, 11, 12, 13 };
+-    const entry = PrefixEntry{ .used = true, .tokens = &ids, .len = 4, .is_full_prompt = true, .has_mtp = true, .mtp_next_tok = 14 };
+-    try std.testing.expect(entry.reusable(&ids, 4, false, false));
+-    try std.testing.expect(!entry.reusable(&ids, 4, false, true));
+-    try std.testing.expect(entry.reusable(&.{ 10, 11, 12, 13, 14, 15 }, 4, true, true));
+-    try std.testing.expect(!entry.reusable(&.{ 10, 11, 12, 13, 99 }, 4, true, true));
+-    try std.testing.expect(!entry.reusable(&.{ 10, 11, 12, 13, 14 }, 3, true, true));
+-    try std.testing.expect(!entry.reusable(&.{ 10, 11, 99, 13, 14 }, 4, true, true));
+-}
+-
+-const PrefixEntry = struct {
+-    used: bool = false,
+-    lru_tick: u64 = 0,
+-    tokens: []u32 = &.{},
+-    len: usize = 0,
+-    gdp_states: ?cuda.DeviceBuffer = null,
+-    gdp_conv_q: ?cuda.DeviceBuffer = null,
+-    gdp_conv_k: ?cuda.DeviceBuffer = null,
+-    gdp_conv_v: ?cuda.DeviceBuffer = null,
+-    dsa_kv: ?cuda.DeviceBuffer = null,
+-    ix_keys: ?cuda.DeviceBuffer = null,
+-    mtp_kv: ?cuda.DeviceBuffer = null,
+-    has_mtp: bool = false,
+-    mtp_next_tok: u32 = 0,
+-    is_full_prompt: bool = false,
+-    first_tok: u32 = 0,
+-    d1: u32 = 0,
+-    mtp_h_last: ?cuda.DeviceBuffer = null,
+-    sampled_hidden: ?cuda.DeviceBuffer = null,
+-
+-    fn reusable(self: *const PrefixEntry, prompt: []const u32, chunk: usize, draft: bool, sampled: bool) bool {
+-        if (!self.used or self.len > prompt.len or (draft and !self.has_mtp)) return false;
+-        if (self.len == prompt.len) {
+-            // Full snapshots store a greedy token, not the distribution.
+-            if (!self.is_full_prompt or sampled != (self.sampled_hidden != null)) return false;
+-            if (!sampled and draft and self.mtp_h_last == null) return false;
+-        } else {
+-            if (self.len % chunk != 0) return false;
+-            // The final MTP KV row consumed the token *after* the checkpoint.
+-            if (draft and self.mtp_next_tok != prompt[self.len]) return false;
+-        }
+-        return std.mem.eql(u32, self.tokens, prompt[0..self.len]);
+-    }
+-
+-    fn clear(self: *PrefixEntry, gpa: Allocator) void {
+-        if (self.tokens.len > 0) gpa.free(self.tokens);
+-        if (self.gdp_states) |*b| b.free();
+-        if (self.gdp_conv_q) |*b| b.free();
+-        if (self.gdp_conv_k) |*b| b.free();
+-        if (self.gdp_conv_v) |*b| b.free();
+-        if (self.dsa_kv) |*b| b.free();
+-        if (self.ix_keys) |*b| b.free();
+-        if (self.mtp_kv) |*b| b.free();
+-        if (self.mtp_h_last) |*b| b.free();
+-        if (self.sampled_hidden) |*b| b.free();
+-        self.* = .{};
++const Buffers = struct {
++    d: *const cuda.Driver,
++    pub fn alloc(self: Buffers, len: usize) !cuda.DeviceBuffer {
++        return cuda.DeviceBuffer.alloc(self.d, len);
+     }
+ };
+ 
+@@ -146,8 +94,8 @@ pub const Engine = struct {
+     sample_graphs: [8]?cuda.graph.Exec = @splat(null),
+     sample_lib: ?std.DynLib = null,
+     sample_fn: ?SampleFn = null,
+-    prefix_cache: [MAX_PREFIX_ENTRIES]PrefixEntry = @splat(PrefixEntry{}),
+-    prefix_lru_clock: u64 = 0,
++    prefix: Prefix,
++    tail_reuse: bool,
+     prefix_hits: u64 = 0,
+     prefix_saved_tokens: u64 = 0,
+ 
+@@ -178,6 +126,7 @@ pub const Engine = struct {
+     gdp_conv_v: cuda.DeviceBuffer,
+     dsa_kv: cuda.DeviceBuffer,
+     ix_keys: cuda.DeviceBuffer,
++    draft_parts: cuda.DeviceBuffer,
+     ix_scratch: cuda.DeviceBuffer,
+ 
+     // MTP rollback snapshots (4 slots per GDP layer)
+@@ -318,6 +267,8 @@ pub const Engine = struct {
+             .use_graphs = use_graphs,
+             .max_seq = max_seq,
+             .max_batch = max_batch,
++            .prefix = .{ .gpa = gpa, .budget = snapshot_budget, .block_bytes = prefix_block * (cfg.num_dsa_layers * (528 + 132) + 528), .state_bytes = stateBytes(cfg) },
++            .tail_reuse = std.c.getenv("TF_NANO_TAIL_REUSE") != null,
+             .max_slots = max_slots,
+             .h_tok_pin = try cuda.HostBuffer.alloc(driver, 256),
+             .h_pos_pin = try cuda.HostBuffer.alloc(driver, 256),
+@@ -330,6 +281,7 @@ pub const Engine = struct {
+             .gdp_conv_k = try cuda.DeviceBuffer.alloc(driver, cfg.num_gdp_layers * max_slots * conv_k_per_layer),
+             .gdp_conv_v = try cuda.DeviceBuffer.alloc(driver, cfg.num_gdp_layers * max_slots * conv_v_per_layer),
+             .dsa_kv = try cuda.DeviceBuffer.alloc(driver, cfg.num_dsa_layers * max_slots * max_seq * 528),
++            .draft_parts = try cuda.DeviceBuffer.alloc(driver, 8 * kernels_mod.Kernels.draft_part_bytes),
+             .ix_keys = try cuda.DeviceBuffer.alloc(driver, cfg.num_dsa_layers * max_slots * max_seq * 132),
+             .ix_scratch = try cuda.DeviceBuffer.alloc(driver, max_batch * ((D + 128 + 512 + 4) * 2 + 2048 * 4) + kernels_mod.Kernels.index_batch * max_seq * 4),
+             .gdp_states_snap = try cuda.DeviceBuffer.alloc(driver, cfg.num_gdp_layers * snap_slots * gdp_state_per_layer),
+@@ -408,7 +360,7 @@ pub const Engine = struct {
+     }
+ 
+     pub fn deinit(self: *Engine) void {
+-        for (&self.prefix_cache) |*pe| pe.clear(self.gpa);
++        self.prefix.deinit();
+         if (self.m1_graph_exec) |*ge| ge.deinit();
+         for (&self.verify_graphs) |*vg| if (vg.*) |*ge| ge.deinit();
+         for (&self.sample_graphs) |*vg| if (vg.*) |*ge| ge.deinit();
+@@ -430,6 +382,7 @@ pub const Engine = struct {
+         self.gdp_conv_v.free();
+         self.dsa_kv.free();
+         self.ix_keys.free();
++        self.draft_parts.free();
+         self.ix_scratch.free();
+         self.gdp_states_snap.free();
+         self.gdp_conv_q_snap.free();
+@@ -823,7 +776,7 @@ pub const Engine = struct {
+                         self.ix_keys.ptr + ix_slot * self.max_seq * 132,
+                         if (batch_B > 0) self.d_batch_row_slots.ptr else 0,
+                         if (batch_B > 0) self.d_batch_row_pos.ptr else self.d_seq_pos.ptr,
+-                        self.max_seq, T, D, cfg.dsa_norm_eps, self.stream);
++                        self.max_seq, T, if (batch_B > 0) batch_TPS else T, D, cfg.dsa_norm_eps, self.stream);
+                     if (batch_B > 0) {
+                         const kv_base = self.dsa_kv.ptr + spec.dsa_idx * self.max_slots * slot_kv_bytes;
+                         try k.dsaKvWriteFp8Batched(self.d_k.ptr, self.d_v.ptr, kv_base, slot_kv_bytes, self.d_batch_row_slots.ptr, self.d_batch_row_pos.ptr, T, self.stream);
+@@ -1122,7 +1075,9 @@ pub const Engine = struct {
+         }
+ 
+         try k.linear(n_act, mtp.dsa.wq, self.d_q.ptr, T_act, dsa_q_dim, D, false, self.stream);
+-        try k.dsaAttnFp8(self.d_q.ptr, mtp_kv_ptr, 0, self.d_attn_out.ptr, T_act, cfg.n_heads, pos_act, cfg.dsa_topk, self.stream);
++        if (k.s9_draft and T_act <= 8) {
++            try k.draftAttn(self.d_q.ptr, mtp_kv_ptr, 0, 0, pos_act, self.draft_parts.ptr, self.d_attn_out.ptr, T_act, self.stream);
++        } else try k.dsaAttnFp8(self.d_q.ptr, mtp_kv_ptr, 0, self.d_attn_out.ptr, T_act, cfg.n_heads, pos_act, cfg.dsa_topk, self.stream);
+         try k.linear(self.d_attn_out.ptr, mtp.dsa.wo, self.d_mixer_out.ptr, T_act, D, dsa_q_dim, false, self.stream);
+ 
+         try k.addRmsNorm(x_act, self.d_mixer_out.ptr, 0, mtp.ffn_norm, self.d_mtp_res.ptr, self.d_normed.ptr, T_act, D, cfg.norm_eps, self.stream);
+@@ -1883,235 +1838,88 @@ pub const Engine = struct {
+         try k.copySlotSnapU16(self.gdp_conv_v_snap.ptr, self.gdp_conv_v.ptr, slot, 8, slot, self.max_slots, 3 * gdp_v_dim, cfg.num_gdp_layers, self.stream);
+     }
+ 
+-    pub fn savePrefixSnapshot(
+-        self: *Engine,
+-        slot: usize,
+-        tokens: []const u32,
+-        has_mtp: bool,
+-        mtp_next_tok: u32,
+-        is_full_prompt: bool,
+-        first_tok: u32,
+-        d1: u32,
+-        save_mtp_h: bool,
+-        sampled_src: abi.DevicePtr,
+-    ) !void {
+-        if (std.c.getenv("TF_NO_PREFIX_CACHE") != null) return;
+-        const P = tokens.len;
+-        if (P == 0 or P > self.max_seq) return;
+-
+-        // Avoid duplicate entry for the exact same token sequence (upgrade in-place if needed)
+-        var target_idx: usize = 0;
+-        var found_free = false;
+-        var oldest_tick: u64 = std.math.maxInt(u64);
+-        for (&self.prefix_cache, 0..) |*pe, idx| {
+-            if (pe.used and pe.len == P and std.mem.eql(u32, pe.tokens, tokens)) {
+-                // Keep existing entry if it's already as complete or more complete
+-                if ((!is_full_prompt or (pe.is_full_prompt and (pe.sampled_hidden != null) == (sampled_src != 0))) and
+-                    (!has_mtp or (pe.has_mtp and (pe.is_full_prompt or pe.mtp_next_tok == mtp_next_tok)))) {
+-                    self.prefix_lru_clock += 1;
+-                    pe.lru_tick = self.prefix_lru_clock;
+-                    return;
+-                }
+-                target_idx = idx;
+-                break;
+-            }
+-            if (!pe.used and !found_free) {
+-                target_idx = idx;
+-                found_free = true;
+-            } else if (pe.used and !found_free and pe.lru_tick < oldest_tick) {
+-                oldest_tick = pe.lru_tick;
+-                target_idx = idx;
+-            }
+-        }
++    /// Recurrent state and convolution tails of every GDP layer, then the last
++    /// target row and the last draft row.
++    fn stateSizes(cfg: *const config.ModelConfig) [4]usize {
++        const q = cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
++        const v = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim;
++        return .{ v * cfg.gdp_qk_head_dim * @sizeOf(f32), 6 * q, 6 * q * cfg.gdp_num_householder, 6 * v * cfg.gdp_num_householder };
++    }
+ 
+-        const cfg = self.cfg;
+-        const gdp_q_dim = cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
+-        const gdp_k_dim = gdp_q_dim * cfg.gdp_num_householder;
+-        const gdp_v_dim = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_num_householder;
+-        const st_stride = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * @sizeOf(f32);
+-        const cq_stride = 3 * gdp_q_dim * 2;
+-        const ck_stride = 3 * gdp_k_dim * 2;
+-        const cv_stride = 3 * gdp_v_dim * 2;
+-        const slot_kv_bytes = self.max_seq * 528;
+-        const kv_copy_bytes = P * 528;
+-        const D = cfg.dim;
++    fn stateBytes(cfg: *const config.ModelConfig) usize {
++        var n: usize = 0;
++        for (stateSizes(cfg)) |size| n += size * cfg.num_gdp_layers;
++        return n + 4 * cfg.dim;
++    }
+ 
+-        const required = P * @sizeOf(u32) + cfg.num_gdp_layers * (st_stride + cq_stride + ck_stride + cv_stride) +
+-            cfg.num_dsa_layers * (kv_copy_bytes + P * 132) + (if (has_mtp) kv_copy_bytes else 0) +
+-            (if (save_mtp_h) D * 2 else 0) + (if (sampled_src != 0) D * 2 else 0);
+-        if (required > snapshot_budget) return error.SnapshotTooLarge;
+-        var pe = &self.prefix_cache[target_idx];
+-        pe.clear(self.gpa);
+-        while (@import("telemetry.zig").Cache.measure(&self.prefix_cache).bytes + required > snapshot_budget) {
+-            var victim: ?*PrefixEntry = null;
+-            for (&self.prefix_cache) |*entry| {
+-                if (entry.used and (victim == null or entry.lru_tick < victim.?.lru_tick)) victim = entry;
+-            }
+-            (victim orelse return error.InvalidSnapshotAccounting).clear(self.gpa);
+-        }
++    fn copyAsync(self: *Engine, dst: abi.DevicePtr, src: abi.DevicePtr, n: usize) !void {
++        try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(dst, src, n, self.stream.handle), "prefix_copy");
++    }
+ 
+-        pe.tokens = try self.gpa.dupe(u32, tokens);
+-        errdefer pe.clear(self.gpa);
+-        pe.len = P;
+-        pe.gdp_states = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_gdp_layers * st_stride);
+-        pe.gdp_conv_q = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_gdp_layers * cq_stride);
+-        pe.gdp_conv_k = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_gdp_layers * ck_stride);
+-        pe.gdp_conv_v = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_gdp_layers * cv_stride);
+-        pe.dsa_kv = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_dsa_layers * kv_copy_bytes);
+-        pe.ix_keys = try cuda.DeviceBuffer.alloc(self.driver, cfg.num_dsa_layers * P * 132);
+-        if (sampled_src != 0) {
+-            pe.sampled_hidden = try cuda.DeviceBuffer.alloc(self.driver, D * 2);
+-            try pe.sampled_hidden.?.copyFrom(0, sampled_src, D * 2, self.stream.handle);
+-        }
+-        if (has_mtp) {
+-            pe.mtp_kv = try cuda.DeviceBuffer.alloc(self.driver, kv_copy_bytes);
+-            if (save_mtp_h) {
+-                pe.mtp_h_last = try cuda.DeviceBuffer.alloc(self.driver, D * 2);
+-            }
+-        }
++    fn move(self: *Engine, saved: abi.DevicePtr, live: abi.DevicePtr, n: usize, restore: bool) !void {
++        if (restore) try self.copyAsync(live, saved, n) else try self.copyAsync(saved, live, n);
++    }
+ 
+-        for (0..cfg.num_gdp_layers) |gi| {
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.gdp_states.?.ptr + gi * st_stride,
+-                self.gdp_states.ptr + (gi * self.max_slots + slot) * st_stride,
+-                st_stride, self.stream.handle,
+-            ), "pfx_save_st");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.gdp_conv_q.?.ptr + gi * cq_stride,
+-                self.gdp_conv_q.ptr + (gi * self.max_slots + slot) * cq_stride,
+-                cq_stride, self.stream.handle,
+-            ), "pfx_save_cq");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.gdp_conv_k.?.ptr + gi * ck_stride,
+-                self.gdp_conv_k.ptr + (gi * self.max_slots + slot) * ck_stride,
+-                ck_stride, self.stream.handle,
+-            ), "pfx_save_ck");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.gdp_conv_v.?.ptr + gi * cv_stride,
+-                self.gdp_conv_v.ptr + (gi * self.max_slots + slot) * cv_stride,
+-                cv_stride, self.stream.handle,
+-            ), "pfx_save_cv");
+-        }
+-        for (0..cfg.num_dsa_layers) |di| {
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.dsa_kv.?.ptr + di * kv_copy_bytes,
+-                self.dsa_kv.ptr + (di * self.max_slots + slot) * slot_kv_bytes,
+-                kv_copy_bytes, self.stream.handle,
+-            ), "pfx_save_dsa");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.ix_keys.?.ptr + di * P * 132,
+-                self.ix_keys.ptr + (di * self.max_slots + slot) * self.max_seq * 132,
+-                P * 132, self.stream.handle,
+-            ), "pfx_save_ix");
+-        }
+-        if (has_mtp) {
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                pe.mtp_kv.?.ptr,
+-                self.mtp_kv.ptr + slot * slot_kv_bytes,
+-                kv_copy_bytes, self.stream.handle,
+-            ), "pfx_save_mtp");
+-            if (save_mtp_h) {
+-                try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                    pe.mtp_h_last.?.ptr,
+-                    self.d_mtp_h_out.ptr,
+-                    D * 2, self.stream.handle,
+-                ), "pfx_save_mtph");
+-            }
+-        }
+-        self.prefix_lru_clock += 1;
+-        pe.lru_tick = self.prefix_lru_clock;
+-        pe.has_mtp = has_mtp;
+-        pe.mtp_next_tok = mtp_next_tok;
+-        pe.is_full_prompt = is_full_prompt;
+-        pe.first_tok = first_tok;
+-        pe.d1 = d1;
+-        pe.used = true;
++    /// Copy the recurrent state between a slot and a snapshot.
++    fn moveState(self: *Engine, slot: usize, base: abi.DevicePtr, restore: bool) !void {
++        var at = base;
++        const live = [_]abi.DevicePtr{ self.gdp_states.ptr, self.gdp_conv_q.ptr, self.gdp_conv_k.ptr, self.gdp_conv_v.ptr };
++        for (live, stateSizes(self.cfg)) |ptr, size| for (0..self.cfg.num_gdp_layers) |gi| {
++            try self.move(at, ptr + (gi * self.max_slots + slot) * size, size, restore);
++            at += size;
++        };
++    }
++
++    /// Copy the attention rows of one block. `rows` can be less than a block at the end of a prompt.
++    fn moveBlock(self: *Engine, slot: usize, index: usize, rows: usize, base: abi.DevicePtr, mtp: bool, restore: bool) !void {
++        const first = index * prefix_block;
++        var at = base;
++        inline for (.{ .{ "dsa_kv", 528 }, .{ "ix_keys", 132 } }) |part| for (0..self.cfg.num_dsa_layers) |di| {
++            const live = @field(self, part[0]).ptr + ((di * self.max_slots + slot) * self.max_seq + first) * part[1];
++            try self.move(at, live, rows * part[1], restore);
++            at += prefix_block * part[1];
++        };
++        if (mtp) try self.move(at, self.mtp_kv.ptr + (slot * self.max_seq + first) * 528, rows * 528, restore);
+     }
+ 
+-    pub fn saveMultiTurnPrefix(self: *Engine, slot: usize, full_hist: []const u32, verify_pos: usize, accepted_slice: []const u32) !void {
+-        if (std.c.getenv("TF_NO_PREFIX_CACHE") != null) return;
+-        const n_acc = accepted_slice.len;
+-        const end_len = verify_pos + n_acc;
+-        if (n_acc == 0 or end_len < 64 or end_len > full_hist.len or end_len > self.max_seq) return;
++    /// `hidden` is the target row of the last token in `tokens`.
++    fn savePrefixSnapshot(self: *Engine, slot: usize, tokens: []const u32, info: Prefix.Info, hidden: abi.DevicePtr) !void {
+         const D = self.cfg.dim;
+-        const has_mtp = self.w.mtp.loaded;
+-        if (has_mtp) {
+-            var ids_i32: [8]i32 = undefined;
+-            for (0..n_acc) |i| ids_i32[i] = @intCast(accepted_slice[i]);
+-            try self.d_mtp_h_in.copyFrom(0, self.d_normed.ptr, n_acc * D * 2, self.stream.handle);
+-            const mpos_i32: i32 = @intCast(verify_pos);
+-            const mpos_last_i32: i32 = @intCast(verify_pos + n_acc - 1);
+-            try self.d_mtp_tok.uploadAsync(0, std.mem.sliceAsBytes(ids_i32[0..n_acc]), self.stream.handle);
+-            try self.d_mtp_pos.uploadAsync(0, std.mem.asBytes(&mpos_i32), self.stream.handle);
+-            try self.d_mtp_pos_last.uploadAsync(0, std.mem.asBytes(&mpos_last_i32), self.stream.handle);
+-            try self.enqueueMtpSlot(slot, n_acc, true);
+-        }
+-        try self.savePrefixSnapshot(slot, full_hist[0..end_len], has_mtp, accepted_slice[n_acc - 1], false, 0, 0, false, 0);
++        const saved = try self.prefix.save(Buffers{ .d = self.driver }, slot, tokens, info) orelse return;
++        errdefer self.prefix.evict(saved.entry);
++        const e = saved.entry;
++        for (e.blocks[saved.fresh..], saved.fresh..) |b, i|
++            try self.moveBlock(slot, i, @min(prefix_block, tokens.len - i * prefix_block), self.prefix.blocks.items[b].buf.ptr, info.has_mtp, false);
++        const state = e.state.?;
++        try self.moveState(slot, state.ptr, false);
++        try self.copyAsync(state.ptr + state.len - 4 * D, hidden, 2 * D);
++        if (info.has_mtp and info.greedy) try self.copyAsync(state.ptr + state.len - 2 * D, self.d_mtp_h_out.ptr, 2 * D);
++        try self.prefix.adopt(slot, e);
+     }
+ 
+-    fn restorePrefixSnapshot(self: *Engine, slot: usize, pe: *PrefixEntry, need_mtp: bool) !void {
+-        const cfg = self.cfg;
+-        const gdp_q_dim = cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
+-        const gdp_k_dim = gdp_q_dim * cfg.gdp_num_householder;
+-        const gdp_v_dim = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_num_householder;
+-        const st_stride = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * @sizeOf(f32);
+-        const cq_stride = 3 * gdp_q_dim * 2;
+-        const ck_stride = 3 * gdp_k_dim * 2;
+-        const cv_stride = 3 * gdp_v_dim * 2;
+-        const slot_kv_bytes = self.max_seq * 528;
+-        const kv_copy_bytes = pe.len * 528;
+-        const D = cfg.dim;
++    fn restorePrefixSnapshot(self: *Engine, slot: usize, e: *Prefix.Entry, need_mtp: bool) !void {
++        const D = self.cfg.dim;
++        const n = e.tokens.len;
++        for (e.blocks, 0..) |b, i|
++            try self.moveBlock(slot, i, @min(prefix_block, n - i * prefix_block), self.prefix.blocks.items[b].buf.ptr, need_mtp, true);
++        const state = e.state.?;
++        try self.moveState(slot, state.ptr, true);
++        if (need_mtp and e.greedy) try self.copyAsync(self.d_mtp_h_out.ptr, state.ptr + state.len - 2 * D, 2 * D);
++        try self.prefix.adopt(slot, e);
++        e.restores += 1;
++        self.prefix.touch(e);
++    }
+ 
+-        for (0..cfg.num_gdp_layers) |gi| {
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.gdp_states.ptr + (gi * self.max_slots + slot) * st_stride,
+-                pe.gdp_states.?.ptr + gi * st_stride,
+-                st_stride, self.stream.handle,
+-            ), "pfx_rest_st");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.gdp_conv_q.ptr + (gi * self.max_slots + slot) * cq_stride,
+-                pe.gdp_conv_q.?.ptr + gi * cq_stride,
+-                cq_stride, self.stream.handle,
+-            ), "pfx_rest_cq");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.gdp_conv_k.ptr + (gi * self.max_slots + slot) * ck_stride,
+-                pe.gdp_conv_k.?.ptr + gi * ck_stride,
+-                ck_stride, self.stream.handle,
+-            ), "pfx_rest_ck");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.gdp_conv_v.ptr + (gi * self.max_slots + slot) * cv_stride,
+-                pe.gdp_conv_v.?.ptr + gi * cv_stride,
+-                cv_stride, self.stream.handle,
+-            ), "pfx_rest_cv");
+-        }
+-        for (0..cfg.num_dsa_layers) |di| {
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.dsa_kv.ptr + (di * self.max_slots + slot) * slot_kv_bytes,
+-                pe.dsa_kv.?.ptr + di * kv_copy_bytes,
+-                kv_copy_bytes, self.stream.handle,
+-            ), "pfx_rest_dsa");
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.ix_keys.ptr + (di * self.max_slots + slot) * self.max_seq * 132,
+-                pe.ix_keys.?.ptr + di * pe.len * 132,
+-                pe.len * 132, self.stream.handle,
+-            ), "pfx_rest_ix");
+-        }
+-        if (need_mtp and pe.has_mtp) {
+-            try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                self.mtp_kv.ptr + slot * slot_kv_bytes,
+-                pe.mtp_kv.?.ptr,
+-                kv_copy_bytes, self.stream.handle,
+-            ), "pfx_rest_mtp");
+-            if (pe.is_full_prompt and pe.mtp_h_last != null) {
+-                try self.driver.check(self.driver.api.cuMemcpyDtoDAsync_v2(
+-                    self.d_mtp_h_out.ptr,
+-                    pe.mtp_h_last.?.ptr,
+-                    D * 2, self.stream.handle,
+-                ), "pfx_rest_mtph");
+-            }
+-        }
+-        self.prefix_lru_clock += 1;
+-        pe.lru_tick = self.prefix_lru_clock;
++    /// Write the draft row of the last restored token. It depends on the token that follows.
++    fn redoDraftRow(self: *Engine, slot: usize, hidden: abi.DevicePtr, at: usize, next: u32, kv_only: bool) !void {
++        const token: i32 = @intCast(next);
++        const pos: i32 = @intCast(at);
++        try self.d_mtp_h_in.copyFrom(0, hidden, self.cfg.dim * 2, self.stream.handle);
++        try self.d_mtp_tok.uploadAsync(0, std.mem.asBytes(&token), self.stream.handle);
++        try self.d_mtp_pos.uploadAsync(0, std.mem.asBytes(&pos), self.stream.handle);
++        try self.d_mtp_pos_last.uploadAsync(0, std.mem.asBytes(&pos), self.stream.handle);
++        try self.enqueueMtpSlot(slot, 1, kv_only);
++        try self.stream.synchronize();
+     }
+ 
+     pub fn prefillPromptSlot(self: *Engine, slot: usize, prompt_ids: []const u32, populate_mtp: bool, out_d1: *u32) !u32 {
+@@ -2126,50 +1934,35 @@ pub const Engine = struct {
+         var restored_len: usize = self.resume_offset;
+         const sampled = self.first_sampling != null;
+         const shared = std.c.getenv("TF_NANO_SHARED_PREFIX") != null;
+-        // The MTP row at a cut also depends on the following token.
++        // The draft row at a cut also depends on the following token.
+         const safe_limit = if (self.visual == null) L else self.first_image -| 1;
+         const cacheable = safe_limit > 0 and (!sampled or shared) and std.c.getenv("TF_NO_PREFIX_CACHE") == null;
+         if (cacheable and self.resume_offset == 0) {
+-            var best_idx: ?usize = null;
+-            var best_len: usize = 0;
+-            for (&self.prefix_cache, 0..) |*pe, idx| {
+-                if (pe.len <= safe_limit and pe.len > best_len and pe.reusable(prompt_ids, chunk_cap, need_mtp, sampled)) {
+-                    best_len = pe.len;
+-                    best_idx = idx;
+-                }
+-            }
+-            if (best_idx) |bidx| {
+-                const pe = &self.prefix_cache[bidx];
+-                try self.restorePrefixSnapshot(slot, pe, need_mtp);
+-                self.last_restored = pe.len;
++            self.prefix.forget(slot);
++            if (self.prefix.find(prompt_ids, safe_limit, chunk_cap, need_mtp, sampled, self.tail_reuse)) |e| {
++                const n = e.tokens.len;
++                try self.restorePrefixSnapshot(slot, e, need_mtp);
++                self.last_restored = n;
+                 self.prefix_hits += 1;
+-                self.prefix_saved_tokens += pe.len;
+-                if (pe.len == L and pe.is_full_prompt) {
++                self.prefix_saved_tokens += n;
++                const hidden = e.state.?.ptr + e.state.?.len - 4 * D;
++                if (n == L) {
+                     if (self.first_sampling) |sampling| {
+-                        // Sample the saved target row with this request's seed. The
+-                        // last MTP KV row also depends on the newly sampled token.
+-                        try self.d_normed.copyFrom(0, pe.sampled_hidden.?.ptr, D * 2, self.stream.handle);
++                        // Sample the saved target row with this request's seed.
++                        try self.d_normed.copyFrom(0, hidden, D * 2, self.stream.handle);
+                         const token = try self.draw(0, 0, sampling);
+                         if (need_mtp) {
+-                            const ids = self.h_tok_pin.slice(i32);
+-                            const positions = self.h_pos_pin.slice(i32);
+-                            ids[0] = @intCast(token);
+-                            positions[0] = @intCast(L - 1);
+-                            try self.d_mtp_h_in.copyFrom(0, pe.sampled_hidden.?.ptr, D * 2, self.stream.handle);
+-                            try self.d_mtp_tok.uploadAsync(0, std.mem.asBytes(&ids[0]), self.stream.handle);
+-                            try self.d_mtp_pos.uploadAsync(0, std.mem.asBytes(&positions[0]), self.stream.handle);
+-                            try self.d_mtp_pos_last.uploadAsync(0, std.mem.asBytes(&positions[0]), self.stream.handle);
+-                            try self.enqueueMtpSlot(slot, 1, false);
+-                            try self.stream.synchronize();
++                            try self.redoDraftRow(slot, hidden, L - 1, token, false);
+                             try self.d_argmax.download(0, std.mem.asBytes(out_d1));
+                         }
+                         return token;
+                     }
+                     try self.stream.synchronize();
+-                    out_d1.* = pe.d1;
+-                    return pe.first_tok;
++                    out_d1.* = e.d1;
++                    return e.first_tok;
+                 }
+-                restored_len = pe.len;
++                if (need_mtp and e.mtp_next != prompt_ids[n]) try self.redoDraftRow(slot, hidden, n - 1, prompt_ids[n], true);
++                restored_len = n;
+             }
+         }
+ 
+@@ -2188,13 +1981,10 @@ pub const Engine = struct {
+             0;
+         var first_tok: u32 = 0;
+         var off: usize = restored_len;
++        var last_take: usize = 0;
+         while (off < L) {
+-            const rem = L - off;
+-            // Align first suffix chunk to chunk_cap boundary if we're crossing last_aligned
+-            var take: usize = if (rem < chunk_cap) rem else chunk_cap;
+-            if (last_aligned > off and off + take > last_aligned) {
+-                take = last_aligned - off;
+-            }
++            // The first slice after a restore ends at the next chunk boundary.
++            const take = @min(L - off, chunk_cap - off % chunk_cap);
+             const is_last = (off + take == L);
+             for (0..take) |i| ids_i32[i] = @intCast(prompt_ids[off + i]);
+             const pos_i32: i32 = @intCast(off);
+@@ -2231,11 +2021,13 @@ pub const Engine = struct {
+                 }
+             }
+             off += take;
++            last_take = take;
+             // Save chunk-aligned checkpoint for shared document / system prompt prefixes!
+             if (cacheable and !is_last and off <= safe_limit and off > restored_len and
+                 (off == chunk_cap or off == last_aligned or off == anchor or off == safe_limit / chunk_cap * chunk_cap))
+             {
+-                self.savePrefixSnapshot(slot, prompt_ids[0..off], need_mtp, prompt_ids[off], false, 0, 0, false, 0) catch |err| {
++                const rows = if (need_mtp) self.d_mtp_h_in.ptr else self.d_normed.ptr;
++                self.savePrefixSnapshot(slot, prompt_ids[0..off], .{ .has_mtp = need_mtp, .mtp_next = prompt_ids[off], .full = false, .greedy = false, .first_tok = 0, .d1 = 0 }, rows + (take - 1) * D * 2) catch |err| {
+                     std.log.warn("Nano prefix snapshot at {d}: {s}", .{ off, @errorName(err) });
+                 };
+             }
+@@ -2248,10 +2040,8 @@ pub const Engine = struct {
+             }
+         }
+         if (cacheable and self.visual == null and L > restored_len) {
+-            const last_row = (L - 1) % chunk_cap;
+             const src = if (need_mtp) self.d_mtp_h_in.ptr else self.d_normed.ptr;
+-            self.savePrefixSnapshot(slot, prompt_ids, need_mtp, first_tok, true, first_tok, out_d1.*,
+-                need_mtp and !sampled, if (sampled) src + last_row * D * 2 else 0) catch |err| {
++            self.savePrefixSnapshot(slot, prompt_ids, .{ .has_mtp = need_mtp, .mtp_next = first_tok, .full = true, .greedy = !sampled, .first_tok = first_tok, .d1 = out_d1.* }, src + (last_take - 1) * D * 2) catch |err| {
+                 std.log.warn("Nano full snapshot at {d}: {s}", .{ L, @errorName(err) });
+             };
+         }
+@@ -2362,7 +2152,9 @@ pub const Engine = struct {
+             try k.rmsNorm(self.d_mtp_x.ptr, mtp.moe.shortcut_pre_norm, self.d_shortcut.ptr, B, D, cfg.norm_eps, self.stream);
+         }
+         try k.linear(self.d_normed.ptr, mtp.dsa.wq, self.d_q.ptr, B, dsa_q_dim, D, false, self.stream);
+-        try k.dsaAttnFp8Batched(self.d_q.ptr, self.mtp_kv.ptr, self.max_seq * 528, self.d_batch_row_slots.ptr, self.d_batch_row_pos.ptr, self.d_attn_out.ptr, B, cfg.n_heads, 0, self.stream);
++        if (k.s9_draft and B <= 8) {
++            try k.draftAttn(self.d_q.ptr, self.mtp_kv.ptr, self.max_seq * 528, self.d_batch_row_slots.ptr, self.d_batch_row_pos.ptr, self.draft_parts.ptr, self.d_attn_out.ptr, B, self.stream);
++        } else try k.dsaAttnFp8Batched(self.d_q.ptr, self.mtp_kv.ptr, self.max_seq * 528, self.d_batch_row_slots.ptr, self.d_batch_row_pos.ptr, self.d_attn_out.ptr, B, cfg.n_heads, 0, self.stream);
+         try k.linear(self.d_attn_out.ptr, mtp.dsa.wo, self.d_mixer_out.ptr, B, D, dsa_q_dim, false, self.stream);
+         try k.addRmsNorm(self.d_mtp_x.ptr, self.d_mixer_out.ptr, 0, mtp.ffn_norm, self.d_mtp_res.ptr, self.d_normed.ptr, B, D, cfg.norm_eps, self.stream);
+ 
+diff --git a/zig/src/families/mistral5/kernels.zig b/zig/src/families/mistral5/kernels.zig
+index 63fa526d..bdb9c5cf 100644
+--- a/zig/src/families/mistral5/kernels.zig
++++ b/zig/src/families/mistral5/kernels.zig
+@@ -101,6 +101,11 @@ pub const Kernels = struct {
+     f_s8_lm_error: cuda.Function,
+     f_s8_lm_screen_m8: cuda.Function,
+     f_s8_lm_screen_m16: cuda.Function,
++    f_s9_ix_score: [7]cuda.Function,
++    f_s9_draft_attn: cuda.Function,
++    f_s9_draft_merge: cuda.Function,
++    s9_index: bool,
++    s9_draft: bool,
+     s8_experts: bool,
+     s8_gdp: bool,
+     s8_attn: bool,
+@@ -318,6 +323,15 @@ pub const Kernels = struct {
+             .f_s8_lm_error = try module.function("s8_lm_error"),
+             .f_s8_lm_screen_m8 = try module.function("s8_lm_screen_m8"),
+             .f_s8_lm_screen_m16 = try module.function("s8_lm_screen_m16"),
++            .f_s9_ix_score = blk: {
++                var f: [7]cuda.Function = undefined;
++                inline for (&f, 2..) |*one, rows| one.* = try module.function(std.fmt.comptimePrint("s9_ix_score_{d}", .{rows}));
++                break :blk f;
++            },
++            .f_s9_draft_attn = try module.function("s9_draft_attn"),
++            .f_s9_draft_merge = try module.function("s9_draft_merge"),
++            .s9_index = std.c.getenv("TF_NANO_INDEX_SHARED") != null,
++            .s9_draft = std.c.getenv("TF_NANO_DRAFT_TILES") != null,
+             .s8_experts = std.c.getenv("TF_NANO_L2_EXPERTS") != null,
+             .s8_gdp = std.c.getenv("TF_NANO_GDP_TILES") != null,
+             .s8_attn = std.c.getenv("TF_NANO_ATTN_AHEAD") != null,
+@@ -947,7 +961,7 @@ pub const Kernels = struct {
+         try launch(self.f_ix_norm, .{ .x = @intCast(rows) }, .{ .x = 256 }, &args, stream);
+     }
+ 
+-    pub fn indexRows(self: *const Kernels, d: anytype, x: abi.DevicePtr, scratch: abi.DevicePtr, cache: abi.DevicePtr, slots: abi.DevicePtr, positions: abi.DevicePtr, capacity: usize, rows: usize, dim: usize, eps: f32, stream: cuda.Stream) !abi.DevicePtr {
++    pub fn indexRows(self: *const Kernels, d: anytype, x: abi.DevicePtr, scratch: abi.DevicePtr, cache: abi.DevicePtr, slots: abi.DevicePtr, positions: abi.DevicePtr, capacity: usize, rows: usize, group: usize, dim: usize, eps: f32, stream: cuda.Stream) !abi.DevicePtr {
+         const norm = scratch;
+         const keys = norm + rows * dim * 2;
+         const queries = keys + rows * 128 * 2;
+@@ -969,28 +983,39 @@ pub const Kernels = struct {
+         try self.linear(x, d.idx_weights_proj, weights, rows, 4, dim, false, stream);
+         var first: usize = 0;
+         const active_batch: usize = if (std.c.getenv("TF_NANO_INDEX_128") != null) 128 else index_batch;
+-        while (first < rows) : (first += active_batch) {
+-            const count = @min(active_batch, rows - first);
++        // `group` rows in sequence belong to one slot and can share each key.
++        const together = self.s9_index and group >= 2 and group <= 8 and rows <= active_batch;
++        if (together) {
+             var score: cuda.Args = .{};
+-            score.add(queries);
+-            score.add(weights);
+-            score.add(cache);
+-            const tiled = slots == 0 and count >= 16;
+-            if (!tiled) score.add(slots);
+-            score.add(positions);
++            for ([_]abi.DevicePtr{ queries, weights, cache, slots, positions }) |ptr| score.add(ptr);
+             score.add(cap);
+-            score.add(@as(i32, @intCast(first)));
+-            if (tiled) score.add(@as(i32, @intCast(count)));
+             score.add(scores);
+-            if (tiled) {
+-                if (self.s8_index) {
+-                    try launch(self.f_s8_ix_score, .{ .x = 128, .y = @intCast((count + 31) / 32) }, .{ .x = 256 }, &score, stream);
++            try launch(self.f_s9_ix_score[group - 2], .{ .x = 128, .y = @intCast(rows / group) }, .{ .x = 256 }, &score, stream);
++        }
++        while (first < rows) : (first += active_batch) {
++            const count = @min(active_batch, rows - first);
++            if (!together) {
++                var score: cuda.Args = .{};
++                score.add(queries);
++                score.add(weights);
++                score.add(cache);
++                const tiled = slots == 0 and count >= 16;
++                if (!tiled) score.add(slots);
++                score.add(positions);
++                score.add(cap);
++                score.add(@as(i32, @intCast(first)));
++                if (tiled) score.add(@as(i32, @intCast(count)));
++                score.add(scores);
++                if (tiled) {
++                    if (self.s8_index) {
++                        try launch(self.f_s8_ix_score, .{ .x = 128, .y = @intCast((count + 31) / 32) }, .{ .x = 256 }, &score, stream);
++                    } else {
++                    const tile: usize = if (std.c.getenv("TF_NANO_INDEX_64X64") != null) 64 else 16;
++                    try launch(self.f_ix_score_tc, .{ .x = 128, .y = @intCast((count + tile - 1) / tile) }, .{ .x = @intCast(tile * 8) }, &score, stream);
++                    }
+                 } else {
+-                const tile: usize = if (std.c.getenv("TF_NANO_INDEX_64X64") != null) 64 else 16;
+-                try launch(self.f_ix_score_tc, .{ .x = 128, .y = @intCast((count + tile - 1) / tile) }, .{ .x = @intCast(tile * 8) }, &score, stream);
++                    try launch(self.f_ix_score, .{ .x = 128, .y = @intCast(count) }, .{ .x = 256 }, &score, stream);
+                 }
+-            } else {
+-                try launch(self.f_ix_score, .{ .x = 128, .y = @intCast(count) }, .{ .x = 256 }, &score, stream);
+             }
+             var select: cuda.Args = .{};
+             select.add(scores);
+@@ -1031,6 +1056,24 @@ pub const Kernels = struct {
+         }
+     }
+ 
++    pub const draft_part_bytes: usize = 96 * 16 * 258 * 4;
++
++    /// Dense draft attention. Each block reads a tile of keys once for all 16 heads.
++    pub fn draftAttn(self: *const Kernels, q: abi.DevicePtr, kv: abi.DevicePtr, slot_bytes: usize, slots: abi.DevicePtr, positions: abi.DevicePtr, parts: abi.DevicePtr, out: abi.DevicePtr, rows: usize, stream: cuda.Stream) !void {
++        var args: cuda.Args = .{};
++        args.add(q);
++        args.add(kv);
++        args.add(@as(u64, @intCast(slot_bytes)));
++        args.add(slots);
++        args.add(positions);
++        args.add(parts);
++        try launch(self.f_s9_draft_attn, .{ .x = 96, .y = @intCast(rows) }, .{ .x = 256 }, &args, stream);
++        var merge: cuda.Args = .{};
++        merge.add(parts);
++        merge.add(out);
++        try launch(self.f_s9_draft_merge, .{ .x = 16, .y = @intCast(rows) }, .{ .x = 256 }, &merge, stream);
++    }
++
+     pub fn moeRoute(self: *const Kernels, logits: abi.DevicePtr, bias: abi.DevicePtr, topk_ids: abi.DevicePtr, topk_weights: abi.DevicePtr, T: usize, E: usize, topk: usize, routed_scale: f32, bias_on_logits: bool, stream: cuda.Stream) !void {
+         var args: cuda.Args = .{};
+         args.add(logits);
+diff --git a/zig/src/families/mistral5/prefix.zig b/zig/src/families/mistral5/prefix.zig
+new file mode 100644
+index 00000000..81d4a1fd
+--- /dev/null
++++ b/zig/src/families/mistral5/prefix.zig
+@@ -0,0 +1,317 @@
++//! Saved prompt states. Turns of one chat share their attention cache in
++//! fixed blocks, so a new turn stores only its new blocks and one state.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const block_tokens: usize = 2048;
++pub const max_entries: usize = 48;
++
++/// `Buf` is a device buffer with `ptr`, `len` and `free()`.
++pub fn Store(comptime Buf: type) type {
++    return struct {
++        const Self = @This();
++        const Block = struct { buf: Buf, refs: u32 = 0, stamp: u64 = 0 };
++        const Link = struct { block: u32, stamp: u64 };
++
++        pub const Entry = struct {
++            used: bool = false,
++            tick: u64 = 0,
++            restores: u32 = 0,
++            tokens: []u32 = &.{},
++            blocks: []u32 = &.{},
++            state: ?Buf = null,
++            has_mtp: bool = false,
++            /// The token that the last draft row consumed.
++            mtp_next: u32 = 0,
++            full: bool = false,
++            greedy: bool = false,
++            first_tok: u32 = 0,
++            d1: u32 = 0,
++
++            pub fn reusable(self: *const Entry, prompt: []const u32, chunk: usize, draft: bool, sampled: bool, tail: bool) bool {
++                const n = self.tokens.len;
++                if (!self.used or n > prompt.len or (draft and !self.has_mtp)) return false;
++                if (n == prompt.len) {
++                    // A sampled snapshot has no greedy token.
++                    if (!self.full or !(sampled or self.greedy)) return false;
++                } else if (!tail) {
++                    if (n % chunk != 0 or (draft and self.mtp_next != prompt[n])) return false;
++                }
++                return std.mem.eql(u32, self.tokens, prompt[0..n]);
++            }
++        };
++        pub const Info = struct { has_mtp: bool, mtp_next: u32, full: bool, greedy: bool, first_tok: u32, d1: u32 };
++        /// Copy blocks `fresh..` and the state. Earlier blocks are shared.
++        pub const Saved = struct { entry: *Entry, fresh: usize };
++
++        gpa: Allocator,
++        budget: usize,
++        block_bytes: usize,
++        state_bytes: usize,
++        entries: [max_entries]Entry = @splat(.{}),
++        blocks: std.ArrayListUnmanaged(Block) = .empty,
++        /// Blocks whose rows a slot still holds unchanged. These do not keep a block alive.
++        lineage: [16]std.ArrayListUnmanaged(Link) = @splat(.empty),
++        clock: u64 = 0,
++        stamps: u64 = 0,
++
++        pub fn deinit(self: *Self) void {
++            for (&self.entries) |*e| {
++                self.evict(e);
++                if (e.state) |*b| b.free();
++            }
++            for (self.blocks.items) |*b| b.buf.free();
++            self.blocks.deinit(self.gpa);
++            for (&self.lineage) |*l| l.deinit(self.gpa);
++        }
++
++        pub fn find(self: *Self, prompt: []const u32, limit: usize, chunk: usize, draft: bool, sampled: bool, tail: bool) ?*Entry {
++            var best: ?*Entry = null;
++            for (&self.entries) |*e| {
++                const n = e.tokens.len;
++                if (n <= limit and n > (if (best) |b| b.tokens.len else 0) and e.reusable(prompt, chunk, draft, sampled, tail)) best = e;
++            }
++            return best;
++        }
++
++        pub fn forget(self: *Self, slot: usize) void {
++            self.lineage[slot].clearRetainingCapacity();
++        }
++
++        /// Record that `slot` now holds the rows of `e`. The last row can change with the next token.
++        pub fn adopt(self: *Self, slot: usize, e: *Entry) !void {
++            const list = &self.lineage[slot];
++            list.clearRetainingCapacity();
++            const n = (e.tokens.len - 1) / block_tokens;
++            try list.ensureTotalCapacity(self.gpa, n);
++            for (e.blocks[0..n]) |b| list.appendAssumeCapacity(.{ .block = b, .stamp = self.blocks.items[b].stamp });
++        }
++
++        pub fn touch(self: *Self, e: *Entry) void {
++            self.clock += 1;
++            e.tick = self.clock;
++        }
++
++        pub fn save(self: *Self, source: anytype, slot: usize, tokens: []const u32, info: Info) !?Saved {
++            var target: ?*Entry = null;
++            for (&self.entries) |*e| if (e.used and e.tokens.len == tokens.len and std.mem.eql(u32, e.tokens, tokens)) {
++                if ((!info.full or (e.full and (e.greedy or !info.greedy))) and (!info.has_mtp or e.has_mtp)) {
++                    self.touch(e);
++                    return null;
++                }
++                target = e;
++                break;
++            };
++            const total = (tokens.len + block_tokens - 1) / block_tokens;
++            if (total * self.block_bytes + self.state_bytes > self.budget) return error.SnapshotTooLarge;
++            const ids = try self.gpa.alloc(u32, total);
++            errdefer self.gpa.free(ids);
++            const copy = try self.gpa.dupe(u32, tokens);
++            errdefer self.gpa.free(copy);
++            // Hold the shared blocks before eviction can release them.
++            var fresh: usize = 0;
++            const links = self.lineage[slot].items;
++            while (fresh < links.len and (fresh + 1) * block_tokens <= tokens.len) : (fresh += 1) {
++                const link = links[fresh];
++                const b = &self.blocks.items[link.block];
++                if (b.refs == 0 or b.stamp != link.stamp) break;
++                b.refs += 1;
++                ids[fresh] = link.block;
++            }
++            var held = fresh;
++            errdefer for (ids[0..held]) |b| {
++                self.blocks.items[b].refs -= 1;
++            };
++            if (target) |e| self.evict(e);
++            const entry = try self.reserve(source, total - fresh);
++            for (ids[fresh..]) |*id| {
++                const at = for (self.blocks.items, 0..) |*b, i| {
++                    if (b.refs == 0) break i;
++                } else unreachable;
++                self.stamps += 1;
++                self.blocks.items[at].refs = 1;
++                self.blocks.items[at].stamp = self.stamps;
++                id.* = @intCast(at);
++                held += 1;
++            }
++            entry.* = .{ .used = true, .tokens = copy, .blocks = ids, .state = entry.state, .has_mtp = info.has_mtp, .mtp_next = info.mtp_next,
++                .full = info.full, .greedy = info.greedy, .first_tok = info.first_tok, .d1 = info.d1 };
++            self.touch(entry);
++            return .{ .entry = entry, .fresh = fresh };
++        }
++
++        /// Make room for one state and `need` blocks. Returns an unused entry with a state buffer.
++        fn reserve(self: *Self, source: anytype, need: usize) !*Entry {
++            while (true) {
++                var idle: usize = 0;
++                for (self.blocks.items) |*b| idle += @intFromBool(b.refs == 0);
++                var states: usize = 0;
++                var ready: ?*Entry = null;
++                var spare: ?*Entry = null;
++                var empty: ?*Entry = null;
++                for (&self.entries) |*e| {
++                    if (e.state != null) states += 1;
++                    if (e.used) continue;
++                    if (e.state == null) {
++                        empty = e;
++                    } else {
++                        spare = ready;
++                        ready = e;
++                    }
++                }
++                const more = need -| idle;
++                const bytes = (self.blocks.items.len + more) * self.block_bytes + (states + @intFromBool(ready == null)) * self.state_bytes;
++                if ((ready != null or empty != null) and bytes <= self.budget) {
++                    try self.blocks.ensureUnusedCapacity(self.gpa, more);
++                    for (0..more) |_| self.blocks.appendAssumeCapacity(.{ .buf = try source.alloc(self.block_bytes) });
++                    const e = ready orelse empty.?;
++                    if (e.state == null) e.state = try source.alloc(self.state_bytes);
++                    return e;
++                }
++                if (more > 0 and spare != null) {
++                    spare.?.state.?.free();
++                    spare.?.state = null;
++                } else if (idle > need and self.blocks.items[self.blocks.items.len - 1].refs == 0) {
++                    var last = self.blocks.pop().?;
++                    last.buf.free();
++                } else self.evict(self.victim() orelse return error.SnapshotTooLarge);
++            }
++        }
++
++        /// Prefer an older turn of a chat that has a newer turn. Otherwise use the oldest entry.
++        fn victim(self: *Self) ?*Entry {
++            var old: ?*Entry = null;
++            var passed: ?*Entry = null;
++            for (&self.entries) |*e| {
++                if (!e.used) continue;
++                if (old == null or e.tick < old.?.tick) old = e;
++                if (e.full and e.restores <= 1 and (passed == null or e.tick < passed.?.tick) and self.superseded(e)) passed = e;
++            }
++            return passed orelse old;
++        }
++
++        fn superseded(self: *Self, e: *const Entry) bool {
++            const n = e.tokens.len;
++            const whole = (n - 1) / block_tokens;
++            for (&self.entries) |*o| {
++                if (!o.used or o.tokens.len <= n) continue;
++                if (whole > 0 and o.blocks[whole - 1] != e.blocks[whole - 1]) continue;
++                if (std.mem.eql(u32, o.tokens[whole * block_tokens .. n], e.tokens[whole * block_tokens ..])) return true;
++            }
++            return false;
++        }
++
++        /// The state buffer stays with the entry for reuse.
++        pub fn evict(self: *Self, e: *Entry) void {
++            if (!e.used) return;
++            for (e.blocks) |b| self.blocks.items[b].refs -= 1;
++            self.gpa.free(e.blocks);
++            self.gpa.free(e.tokens);
++            e.* = .{ .state = e.state };
++        }
++
++        pub fn usage(self: *const Self, out: anytype) void {
++            out.* = .{};
++            for (&self.entries) |*e| if (e.used) {
++                out.states += 1;
++                out.bytes += self.state_bytes + e.tokens.len * @sizeOf(u32);
++            };
++            for (self.blocks.items) |*b| {
++                if (b.refs > 0) out.bytes += self.block_bytes;
++            }
++        }
++    };
++}
++
++const Fake = struct {
++    live: usize = 0,
++    next: u64 = 1,
++    const Buf = struct {
++        ptr: u64,
++        len: usize,
++        owner: *Fake,
++        fn free(self: *Buf) void {
++            self.owner.live -= self.len;
++        }
++    };
++    fn alloc(self: *Fake, len: usize) !Buf {
++        self.live += len;
++        self.next += 1;
++        return .{ .ptr = self.next, .len = len, .owner = self };
++    }
++};
++const Test = Store(Fake.Buf);
++const turn: Test.Info = .{ .has_mtp = true, .mtp_next = 7, .full = true, .greedy = false, .first_tok = 7, .d1 = 0 };
++
++fn seq(comptime n: usize, seed: u32) [n]u32 {
++    var out: [n]u32 = undefined;
++    for (&out, 0..) |*t, i| t.* = @as(u32, @intCast(i)) *% 31 +% seed;
++    return out;
++}
++
++test "a prompt continues from any saved length and a greedy repeat needs a greedy snapshot" {
++    var gpu: Fake = .{};
++    var s: Test = .{ .gpa = std.testing.allocator, .budget = 1000, .block_bytes = 10, .state_bytes = 5 };
++    defer s.deinit();
++    const p = seq(5000, 1);
++    _ = (try s.save(&gpu, 0, p[0..3000], turn)).?;
++    // The next token differs from the sampled one. Only tail reuse can redo the draft row.
++    try std.testing.expect(s.find(&p, p.len, 1000, true, true, true) != null);
++    try std.testing.expect(s.find(&p, p.len, 1000, true, true, false) == null);
++    try std.testing.expect(s.find(&p, p.len, 1000, false, true, false) != null);
++    try std.testing.expect(s.find(&p, 2999, 1000, true, true, true) == null);
++    try std.testing.expect(s.find(p[0..3000], 3000, 1000, true, true, true) != null);
++    try std.testing.expect(s.find(p[0..3000], 3000, 1000, true, false, true) == null);
++    var other = p;
++    other[2999] += 1;
++    try std.testing.expect(s.find(&other, p.len, 1000, true, true, true) == null);
++}
++
++test "turns share whole blocks before the last row and stale links are not shared" {
++    var gpu: Fake = .{};
++    var s: Test = .{ .gpa = std.testing.allocator, .budget = 1000, .block_bytes = 10, .state_bytes = 5 };
++    defer s.deinit();
++    const p = seq(9000, 1);
++    const a = (try s.save(&gpu, 0, p[0..4096], turn)).?;
++    try std.testing.expect(a.fresh == 0 and a.entry.blocks.len == 2);
++    try s.adopt(1, a.entry);
++    // Row 4095 depends on the next token, so its block is not shared.
++    const b = (try s.save(&gpu, 1, &p, turn)).?;
++    try std.testing.expect(b.fresh == 1 and b.entry.blocks.len == 5 and b.entry.blocks[0] == a.entry.blocks[0]);
++    try std.testing.expect(gpu.live == 6 * 10 + 2 * 5);
++    try s.adopt(2, b.entry);
++    s.evict(a.entry);
++    s.evict(b.entry);
++    const q = seq(2048, 9);
++    _ = (try s.save(&gpu, 0, &q, turn)).?;
++    s.forget(3);
++    try std.testing.expect((try s.save(&gpu, 2, &p, turn)).?.fresh == 0);
++}
++
++test "the budget holds, older turns go first and another chat stays" {
++    var gpu: Fake = .{};
++    var s: Test = .{ .gpa = std.testing.allocator, .budget = 100, .block_bytes = 10, .state_bytes = 5 };
++    defer s.deinit();
++    const p = seq(12000, 1);
++    const q = seq(2000, 9);
++    _ = (try s.save(&gpu, 0, &q, turn)).?;
++    var n: usize = 3000;
++    while (n <= 12000) : (n += 1000) {
++        const e = (try s.save(&gpu, 1, p[0..n], turn)).?;
++        try s.adopt(1, e.entry);
++        try std.testing.expect(gpu.live <= 100);
++        var refs: usize = 0;
++        for (&s.entries) |*x| if (x.used) {
++            refs += x.blocks.len;
++        };
++        for (s.blocks.items) |*b| refs -= b.refs;
++        try std.testing.expect(refs == 0);
++    }
++    try std.testing.expect(s.find(&q, q.len, 1000, true, true, true) != null);
++    try std.testing.expect(s.find(&p, p.len, 1000, true, true, true).?.tokens.len == 12000);
++    const huge = seq(30000, 3);
++    s.forget(0);
++    try std.testing.expectError(error.SnapshotTooLarge, s.save(&gpu, 0, &huge, turn));
++    try std.testing.expect(gpu.live <= 100);
++    try std.testing.expect(s.find(&p, p.len, 1000, true, true, true) != null);
++}
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 746ebf9b..1c2111f2 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -444,7 +444,8 @@ pub fn schedulerMain(st: *ServerState) void {
+             const started = telemetry.now();
+             const before = sl.cursor;
+             defer {
+-                const cache = telemetry.Cache.measure(&eng.prefix_cache);
++                var cache: telemetry.Cache = undefined;
++                eng.prefix.usage(&cache);
+                 st.queue_mu.lock();
+                 st.stats.cache = cache;
+                 st.queue_mu.unlock();
+diff --git a/zig/src/families/mistral5/telemetry.zig b/zig/src/families/mistral5/telemetry.zig
+index dc39c7ae..21016bf4 100644
+--- a/zig/src/families/mistral5/telemetry.zig
++++ b/zig/src/families/mistral5/telemetry.zig
+@@ -23,20 +23,6 @@ pub const Stream = struct {
+ pub const Cache = struct {
+     states: u64 = 0,
+     bytes: u64 = 0,
+-
+-    // Only the engine thread can inspect allocation metadata.
+-    pub fn measure(entries: anytype) Cache {
+-        var total: Cache = .{};
+-        for (entries) |*entry| {
+-            if (!entry.used) continue;
+-            total.states += 1;
+-            total.bytes += entry.tokens.len * @sizeOf(u32);
+-            inline for (.{ "gdp_states", "gdp_conv_q", "gdp_conv_k", "gdp_conv_v", "dsa_kv", "ix_keys", "mtp_kv", "mtp_h_last", "sampled_hidden" }) |field| {
+-                if (@field(entry, field)) |buf| total.bytes += buf.len;
+-            }
+-        }
+-        return total;
+-    }
+ };
+ 
+ pub const Stats = struct {
+@@ -93,23 +79,3 @@ test "rates expire without new traffic and prefill excludes restored rows" {
+     stats.report(t + 3 * std.time.ns_per_s, &out);
+     try std.testing.expect(out.decode_tokens_per_second == 0 and out.prefill_tokens_per_second == 0);
+ }
+-
+-test "retained bytes include optional draft storage but not evicted entries" {
+-    const Buf = struct { len: usize };
+-    const Entry = struct {
+-        used: bool = true,
+-        tokens: []const u32 = &.{ 1, 2 },
+-        gdp_states: ?Buf = .{ .len = 128 },
+-        gdp_conv_q: ?Buf = null,
+-        gdp_conv_k: ?Buf = null,
+-        gdp_conv_v: ?Buf = null,
+-        dsa_kv: ?Buf = .{ .len = 1056 },
+-        ix_keys: ?Buf = .{ .len = 264 },
+-        mtp_kv: ?Buf = .{ .len = 1056 },
+-        mtp_h_last: ?Buf = null,
+-        sampled_hidden: ?Buf = .{ .len = 6144 },
+-    };
+-    const entries = [_]Entry{ .{}, .{ .used = false } };
+-    const cache = Cache.measure(&entries);
+-    try std.testing.expect(cache.states == 1 and cache.bytes == 8656);
+-}

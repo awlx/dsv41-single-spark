@@ -12,3 +12,9 @@ in the file headers.
 - https://github.com/Loke-60000/Mistral-5-NemoChonk-Nano-Single-DGX-Spark
 - https://github.com/gunjoh001/mistral5-nano-dgx-spark-lossless
 - https://github.com/davidkinnes/NemoChonk-Nano-95B-DGX-Spark
+
+The shared index read follows an idea from MiaAI-Lab (Apache-2.0). The code is new.
+- https://github.com/MiaAI-Lab/NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark
+
+The prompt cache follows ideas from spark.cu (MIT). The code is new.
+- https://github.com/andginja/spark.cu

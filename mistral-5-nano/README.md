@@ -19,7 +19,7 @@ git init "$ROOT/src"
 cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
-for patch in nano speed reuse fair fast stream prefill reply; do
+for patch in nano speed reuse fair fast stream prefill reply chat; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
@@ -70,6 +70,28 @@ quote and fail.
 The [stream test](stream-test.py) checks that arguments arrive in several
 fragments and match the complete response. To run the parser tests without
 a GPU, use `zig build test-tekken-stream -j1` in the TensorFold checkout.
+
+## Long chats
+
+`chat.patch` makes long agent chats faster:
+
+- `TF_NANO_TAIL_REUSE`: a prompt continues from the end of an earlier prompt.
+  Turns of one chat share saved blocks in a 4 GiB cache.
+- `TF_NANO_DRAFT_TILES`: the draft head reads the chat once for all 16 heads.
+
+| One DGX Spark | Without | With |
+|---|---:|---:|
+| Follow-up turn, 60K chat | 2.22 s | 0.55 s |
+| Follow-up turn, 150K chat | 2.14 s | 0.61 s |
+| Follow-up turn, six 40K chats in rotation | 11.59 s | 0.33 s |
+| Decode, 60K chat | 46.6 tok/s | 58.0 tok/s |
+| Decode, 150K chat | 35.6 tok/s | 53.4 tok/s |
+
+Send the chat with thinking enabled. A prompt with thinking off ends with an
+empty thought that the next turn does not have. It continues from the last
+8,192-token boundary. A continued prompt can round differently from a cold read.
+
+`TF_NANO_INDEX_SHARED` is optional. It gives the same scores but no clear gain.
 
 ## Kernel switches
 
