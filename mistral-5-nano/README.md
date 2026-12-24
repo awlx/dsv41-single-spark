@@ -19,7 +19,7 @@ git init "$ROOT/src"
 cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
-for patch in nano speed reuse fair fast stream prefill reply chat; do
+for patch in nano speed reuse fair fast stream prefill reply chat answer; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
@@ -66,6 +66,9 @@ tool. Discard incomplete calls. An empty text fragment can indicate progress.
 The server writes earlier tool calls with the JSON separators of
 `mistral_common`. Without `reply.patch`, tool calls in long chats can lose a
 quote and fail.
+
+If a request offers no tools, the model can still start a tool call.
+`answer.patch` draws that token again, so the reply is text instead of an error.
 
 The [stream test](stream-test.py) checks that arguments arrive in several
 fragments and match the complete response. To run the parser tests without

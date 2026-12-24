@@ -1,0 +1,282 @@
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index 2c7a0d06..2d04fd71 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -33,6 +33,8 @@ pub const Request = struct {
+     draft_patterns: ?lanes.proposer.Proposer = null,
+     /// false: one token a round and no drafts, the serial reference drafted replies must equal.
+     drafts: bool = true,
++    /// A token that the reply must not contain. An engine without support ignores it.
++    blocked: ?u32 = null,
+     draft_token_ids: []const u32 = &.{},
+     /// Background work yields to foreground arrivals.
+     background: bool = false,
+diff --git a/zig/src/families/mistral5/engine.zig b/zig/src/families/mistral5/engine.zig
+index 71a31355..b1128c5c 100644
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -91,6 +91,7 @@ pub const Engine = struct {
+     first_image: usize = 0,
+     visual_offset: usize = 0,
+     first_sampling: ?@import("lanes").Sampling = null,
++    first_blocked: ?u32 = null,
+     sample_graphs: [8]?cuda.graph.Exec = @splat(null),
+     sample_lib: ?std.DynLib = null,
+     sample_fn: ?SampleFn = null,
+@@ -1296,15 +1297,30 @@ pub const Engine = struct {
+     pub fn draw(self: *Engine, row: usize, position: usize, sampling: @import("lanes").Sampling) !u32 {
+         var result: [1]u32 = undefined;
+         if (try self.drawGpu(row, position, sampling, &result)) return result[0];
+-        const vocab = self.cfg.vocab_size;
++        try self.rowLogits(row);
++        return self.drawCpu(position, sampling);
++    }
++
++    /// Draw one row again with `blocked` removed. A null rule takes the most likely token.
++    pub fn drawWithout(self: *Engine, row: usize, position: usize, rule: ?@import("lanes").Sampling, blocked: u32) !u32 {
++        try self.rowLogits(row);
++        try self.driver.check(self.driver.api.cuMemsetD32Async(self.d_logits.ptr + blocked * @sizeOf(f32), @bitCast(-std.math.inf(f32)), 1, self.stream.handle), "block_token");
++        return self.drawCpu(position, rule orelse .{ .seed = 0, .top_k = 1, .top_p = 1 });
++    }
++
++    fn rowLogits(self: *Engine, row: usize) !void {
+         const dim = self.cfg.dim;
++        try self.k.linear(self.d_normed.ptr + row * dim * 2, self.w.lm_head, self.d_logits.ptr, 1, self.cfg.vocab_size, dim, true, self.stream);
++    }
++
++    fn drawCpu(self: *Engine, position: usize, sampling: @import("lanes").Sampling) !u32 {
++        const vocab = self.cfg.vocab_size;
+         const logits = try self.gpa.alloc(f32, vocab);
+         defer self.gpa.free(logits);
+         const values = try self.gpa.alloc(f64, vocab);
+         defer self.gpa.free(values);
+         const ids = try self.gpa.alloc(u64, vocab);
+         defer self.gpa.free(ids);
+-        try self.k.linear(self.d_normed.ptr + row * dim * 2, self.w.lm_head, self.d_logits.ptr, 1, vocab, dim, true, self.stream);
+         try self.d_logits.downloadAsync(0, std.mem.sliceAsBytes(logits), self.stream.handle);
+         try self.stream.synchronize();
+         for (logits, 0..) |v, i| {
+@@ -1922,6 +1938,11 @@ pub const Engine = struct {
+         try self.stream.synchronize();
+     }
+ 
++    fn firstAllowed(self: *Engine, row: usize, tok: u32) !u32 {
++        if (self.first_blocked == null or tok != self.first_blocked.?) return tok;
++        return self.drawWithout(row, 0, self.first_sampling, tok);
++    }
++
+     pub fn prefillPromptSlot(self: *Engine, slot: usize, prompt_ids: []const u32, populate_mtp: bool, out_d1: *u32) !u32 {
+         self.last_restored = 0;
+         const L = prompt_ids.len;
+@@ -1947,10 +1968,10 @@ pub const Engine = struct {
+                 self.prefix_saved_tokens += n;
+                 const hidden = e.state.?.ptr + e.state.?.len - 4 * D;
+                 if (n == L) {
+-                    if (self.first_sampling) |sampling| {
++                    if (sampled or self.first_blocked == e.first_tok) {
+                         // Sample the saved target row with this request's seed.
+                         try self.d_normed.copyFrom(0, hidden, D * 2, self.stream.handle);
+-                        const token = try self.draw(0, 0, sampling);
++                        const token = try self.firstAllowed(0, if (self.first_sampling) |s| try self.draw(0, 0, s) else e.first_tok);
+                         if (need_mtp) {
+                             try self.redoDraftRow(slot, hidden, L - 1, token, false);
+                             try self.d_argmax.download(0, std.mem.asBytes(out_d1));
+@@ -1982,6 +2003,7 @@ pub const Engine = struct {
+         var first_tok: u32 = 0;
+         var off: usize = restored_len;
+         var last_take: usize = 0;
++        var replaced = false;
+         while (off < L) {
+             // The first slice after a restore ends at the next chunk boundary.
+             const take = @min(L - off, chunk_cap - off % chunk_cap);
+@@ -2002,6 +2024,11 @@ pub const Engine = struct {
+                     first_tok = @intCast(next_id);
+                 }
+             }
++            if (is_last) {
++                const drawn = first_tok;
++                first_tok = try self.firstAllowed(take - 1, drawn);
++                replaced = first_tok != drawn;
++            }
+             if (need_mtp) {
+                 for (0..take - 1) |i| mtp_toks[i] = prompt_ids[off + i + 1];
+                 mtp_toks[take - 1] = if (!is_last) prompt_ids[off + take] else first_tok;
+@@ -2041,7 +2068,7 @@ pub const Engine = struct {
+         }
+         if (cacheable and self.visual == null and L > restored_len) {
+             const src = if (need_mtp) self.d_mtp_h_in.ptr else self.d_normed.ptr;
+-            self.savePrefixSnapshot(slot, prompt_ids, .{ .has_mtp = need_mtp, .mtp_next = first_tok, .full = true, .greedy = !sampled, .first_tok = first_tok, .d1 = out_d1.* }, src + (last_take - 1) * D * 2) catch |err| {
++            self.savePrefixSnapshot(slot, prompt_ids, .{ .has_mtp = need_mtp, .mtp_next = first_tok, .full = true, .greedy = !sampled and !replaced, .first_tok = first_tok, .d1 = out_d1.* }, src + (last_take - 1) * D * 2) catch |err| {
+                 std.log.warn("Nano full snapshot at {d}: {s}", .{ L, @errorName(err) });
+             };
+         }
+diff --git a/zig/src/families/mistral5/native.zig b/zig/src/families/mistral5/native.zig
+index 23f1654b..42b27363 100644
+--- a/zig/src/families/mistral5/native.zig
++++ b/zig/src/families/mistral5/native.zig
+@@ -126,7 +126,7 @@ const Host = struct {
+         const p = h.gpa.create(Pending) catch return error.MemoryPressure;
+         errdefer h.gpa.destroy(p);
+         p.* = .{ .owner = h, .id = id, .sink = sink, .eos = req.eos, .stop = req.stop, .job = .{
+-            .prompt_ids = req.prompt, .max_tokens = req.max_tokens, .drafts = req.drafts, .images = req.images, .sampling = req.sampling,
++            .prompt_ids = req.prompt, .max_tokens = req.max_tokens, .drafts = req.drafts, .blocked = req.blocked, .images = req.images, .sampling = req.sampling,
+             .native = .{ .ctx = p, .prefilled = Pending.prefilled, .token = Pending.token, .cancelled = Pending.isCancelled, .finish = Pending.finish },
+         } };
+         if (req.stop != null) p.generated.ensureTotalCapacity(h.gpa, req.max_tokens) catch return error.MemoryPressure;
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 1c2111f2..e6501848 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -215,6 +215,7 @@ pub const Job = struct {
+         finish: *const fn (*anyopaque, bool, usize, usize) void,
+     } = null,
+     drafts: bool = true,
++    blocked: ?u32 = null,
+     sampling: ?@import("lanes").Sampling = null,
+     images: []const @import("engine_api").Image = &.{},
+     drafted: usize = 0,
+@@ -547,8 +548,11 @@ pub fn schedulerMain(st: *ServerState) void {
+                     continue;
+                 };
+             }
+-            var k_match: usize = 0;
+-            while (k_match < K_cur and preds[k_match] == sl.drafts[k_match]) : (k_match += 1) {}
++            const k_match = matched(eng, sl.job, preds[0..V_cur], sl.drafts[0..K_cur]) catch |err| {
++                std.log.err("blocked token: {s}", .{@errorName(err)});
++                sl.finish(st.gpa, true);
++                continue;
++            };
+             const n_accept = k_match + 1;
+             sl.job.drafted += K_cur;
+             sl.job.accepted += k_match;
+@@ -659,7 +663,15 @@ pub fn schedulerMain(st: *ServerState) void {
+                         continue;
+                     };
+                 }
++                p0 = allowed(eng, sl.job, 2 * b, 0, p0) catch {
++                    sl.finish(st.gpa, true);
++                    continue;
++                };
+                 const hit = (p0 == d1s[b]);
++                if (hit) p1 = allowed(eng, sl.job, 2 * b + 1, 1, p1) catch {
++                    sl.finish(st.gpa, true);
++                    continue;
++                };
+                 sl.job.drafted += 1;
+                 sl.job.accepted += @intFromBool(hit);
+                 if (hit) {
+@@ -737,10 +749,14 @@ pub fn schedulerMain(st: *ServerState) void {
+         for (0..act_n) |b| {
+             const s = act_slots[b];
+             var sl = &slots[s];
+-            const nt = if (sl.job.sampling) |sampling| eng.draw(b, sl.job.n_gen, sampling) catch {
++            const drawn = if (sl.job.sampling) |sampling| eng.draw(b, sl.job.n_gen, sampling) catch {
+                 sl.finish(st.gpa, true);
+                 continue;
+             } else next_toks[b];
++            const nt = allowed(eng, sl.job, b, 0, drawn) catch {
++                sl.finish(st.gpa, true);
++                continue;
++            };
+             sl.seq_pos += 1;
+             sl.last_tok = nt;
+             if (emitTokenForSlot(st, sl, nt) or sl.seq_pos >= eng.max_seq) {
+@@ -750,11 +766,47 @@ pub fn schedulerMain(st: *ServerState) void {
+     }
+ }
+ 
++/// Draw row `row` again without the blocked token. `ahead` counts tokens after the last reply token.
++fn allowed(eng: anytype, job: *const Job, row: usize, ahead: usize, tok: u32) !u32 {
++    if (job.blocked == null or tok != job.blocked.?) return tok;
++    return eng.drawWithout(row, job.n_gen + ahead, job.sampling, tok);
++}
++
++/// Count the drafts that the target confirms. The token after them is final too.
++fn matched(eng: anytype, job: *const Job, preds: []u32, drafts: []const u32) !usize {
++    for (preds, 0..) |*pred, i| {
++        pred.* = try allowed(eng, job, i, i, pred.*);
++        if (i == drafts.len or pred.* != drafts[i]) return i;
++    }
++    unreachable;
++}
++
++test "a blocked token is drawn again and rejects a draft that proposed it" {
++    var fake: struct {
++        calls: usize = 0,
++        fn drawWithout(self: *@This(), row: usize, position: usize, _: anytype, tok: u32) !u32 {
++            self.calls += 1;
++            try std.testing.expect(row == 1 and position == 6 and tok == 9);
++            return 4;
++        }
++    } = .{};
++    var job: Job = .{ .prompt_ids = &.{}, .max_tokens = 99, .n_gen = 5, .blocked = 9 };
++    var preds = [_]u32{ 7, 9, 8 };
++    try std.testing.expect(try matched(&fake, &job, &preds, &.{ 7, 9 }) == 1 and preds[1] == 4 and fake.calls == 1);
++    job.blocked = null;
++    preds = .{ 7, 9, 8 };
++    try std.testing.expect(try matched(&fake, &job, &preds, &.{ 7, 9 }) == 2 and fake.calls == 1);
++}
++
+ fn prefill(st: *ServerState, slot: usize, sl: *SlotState, mtp: bool, d1: *u32) !u32 {
+     const job = sl.job;
+     const eng = st.eng;
+     eng.first_sampling = job.sampling;
+-    defer eng.first_sampling = null;
++    eng.first_blocked = job.blocked;
++    defer {
++        eng.first_sampling = null;
++        eng.first_blocked = null;
++    }
+     if (job.images.len == 0) return eng.prefillPromptSlot(slot, job.prompt_ids, mtp, d1);
+     if (sl.prepared == null) sl.prepared = try prepareImages(st, job);
+     const prepared = &sl.prepared.?;
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 343642e8..679ee7fe 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -403,6 +403,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         .penalties = try srv.resolvePenalties(cx, f, instruct),
+         .eos = if (stops_opt.ignore_eos) &.{} else input.eos orelse srv.eos,
+         .drafts = drafts,
++        // Without tools, a call would end the reply. The model must answer in text.
++        .blocked = if (srv.text.vtable.format == .tekken and input.prompt == null and input.tools.len == 0) @import("tekken_reply.zig").tool_calls_id else null,
+         .draft_token_ids = if (drafts) draft_ids else &.{},
+         .draft_patterns = patterns,
+         .background = background,
+diff --git a/zig/src/server/tekken_reply.zig b/zig/src/server/tekken_reply.zig
+index e5f56c98..ac1437d1 100644
+--- a/zig/src/server/tekken_reply.zig
++++ b/zig/src/server/tekken_reply.zig
+@@ -8,6 +8,9 @@ const Result = @import("native_reply.zig").Result;
+ const A = std.mem.Allocator;
+ const V = json.Value;
+ const Buffer = std.ArrayList(u8);
++/// [TOOL_CALLS] in every Tekken v15 vocabulary.
++pub const tool_calls_id: u32 = 9;
++
+ const Mode = enum { content, thought, name, id, args, invalid };
+ 
+ pub const Reader = struct {
+@@ -72,7 +75,8 @@ pub const Reader = struct {
+         } else if (std.mem.eql(u8, s, "[/THINK]") and r.mode == .thought) {
+             r.mode = .content;
+         } else if (std.mem.eql(u8, s, "[TOOL_CALLS]") and tools.len > 0 and
+-            (r.mode == .content or (r.mode == .args and try r.call(a, tools)))) {
++            // The model can start a call without [/THINK].
++            (r.mode == .content or r.mode == .thought or (r.mode == .args and try r.call(a, tools)))) {
+             r.mode = .name;
+         } else if (std.mem.eql(u8, s, "[CALL_ID]") and r.mode == .name) {
+             r.mode = .id;
+@@ -254,6 +258,12 @@ test "Tekken only accepts offered calls with complete JSON object arguments" {
+     try r.append(a, "}", false);
+     try std.testing.expect(!try r.call(a, &.{}));
+     try std.testing.expect(try r.call(a, tools));
++    // A call can start in an open thought, but only if the request offers tools.
++    for ([_][]const V{ tools, &.{} }) |list| {
++        var open: Reader = .{ .mode = .thought };
++        try open.control(a, list, "[TOOL_CALLS]");
++        try std.testing.expect(open.mode == if (list.len > 0) Mode.name else Mode.invalid);
++    }
+ }
+ 
+ test "Tekken streams UTF-8 arguments once across parallel calls and rejects unknown names" {
