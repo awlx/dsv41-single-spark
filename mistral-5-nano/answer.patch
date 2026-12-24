@@ -111,7 +111,7 @@ index 71a31355..b1128c5c 100644
              };
          }
 diff --git a/zig/src/families/mistral5/native.zig b/zig/src/families/mistral5/native.zig
-index 23f1654b..42b27363 100644
+index 23f1654b..05e276da 100644
 --- a/zig/src/families/mistral5/native.zig
 +++ b/zig/src/families/mistral5/native.zig
 @@ -126,7 +126,7 @@ const Host = struct {
@@ -119,29 +119,43 @@ index 23f1654b..42b27363 100644
          errdefer h.gpa.destroy(p);
          p.* = .{ .owner = h, .id = id, .sink = sink, .eos = req.eos, .stop = req.stop, .job = .{
 -            .prompt_ids = req.prompt, .max_tokens = req.max_tokens, .drafts = req.drafts, .images = req.images, .sampling = req.sampling,
-+            .prompt_ids = req.prompt, .max_tokens = req.max_tokens, .drafts = req.drafts, .blocked = req.blocked, .images = req.images, .sampling = req.sampling,
++            .prompt_ids = req.prompt, .max_tokens = req.max_tokens, .drafts = req.drafts, .blocked = req.blocked, .end = if (req.eos.len > 0) req.eos[0] else null, .images = req.images, .sampling = req.sampling,
              .native = .{ .ctx = p, .prefilled = Pending.prefilled, .token = Pending.token, .cancelled = Pending.isCancelled, .finish = Pending.finish },
          } };
          if (req.stop != null) p.generated.ensureTotalCapacity(h.gpa, req.max_tokens) catch return error.MemoryPressure;
 diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
-index 1c2111f2..e6501848 100644
+index 1c2111f2..0314dba3 100644
 --- a/zig/src/families/mistral5/server.zig
 +++ b/zig/src/families/mistral5/server.zig
-@@ -215,6 +215,7 @@ pub const Job = struct {
+@@ -215,6 +215,10 @@ pub const Job = struct {
          finish: *const fn (*anyopaque, bool, usize, usize) void,
      } = null,
      drafts: bool = true,
 +    blocked: ?u32 = null,
++    /// The token that ends a reply, unless the client ignores it.
++    end: ?u32 = null,
++    redraws: usize = 0,
      sampling: ?@import("lanes").Sampling = null,
      images: []const @import("engine_api").Image = &.{},
      drafted: usize = 0,
-@@ -547,8 +548,11 @@ pub fn schedulerMain(st: *ServerState) void {
+@@ -247,6 +251,10 @@ const SlotState = struct {
+     draft_ns: u64 = 0,
+     tool: decode.Tool = .{},
+ 
++    fn reply(self: *const SlotState) []const u32 {
++        return self.hist.items[self.job.prompt_ids.len..];
++    }
++
+     fn propose(self: *SlotState, st: *ServerState, accepted: []const u32, pos: usize, ceiling: usize) !void {
+         const eng = st.eng;
+         const left = @min(self.job.max_tokens - self.job.n_gen, eng.max_seq - self.seq_pos);
+@@ -547,8 +555,11 @@ pub fn schedulerMain(st: *ServerState) void {
                      continue;
                  };
              }
 -            var k_match: usize = 0;
 -            while (k_match < K_cur and preds[k_match] == sl.drafts[k_match]) : (k_match += 1) {}
-+            const k_match = matched(eng, sl.job, preds[0..V_cur], sl.drafts[0..K_cur]) catch |err| {
++            const k_match = matched(eng, sl.job, sl.reply(), preds[0..V_cur], sl.drafts[0..K_cur]) catch |err| {
 +                std.log.err("blocked token: {s}", .{@errorName(err)});
 +                sl.finish(st.gpa, true);
 +                continue;
@@ -149,23 +163,23 @@ index 1c2111f2..e6501848 100644
              const n_accept = k_match + 1;
              sl.job.drafted += K_cur;
              sl.job.accepted += k_match;
-@@ -659,7 +663,15 @@ pub fn schedulerMain(st: *ServerState) void {
+@@ -659,7 +670,15 @@ pub fn schedulerMain(st: *ServerState) void {
                          continue;
                      };
                  }
-+                p0 = allowed(eng, sl.job, 2 * b, 0, p0) catch {
++                p0 = allowed(eng, sl.job, sl.reply(), 2 * b, 0, p0) catch {
 +                    sl.finish(st.gpa, true);
 +                    continue;
 +                };
                  const hit = (p0 == d1s[b]);
-+                if (hit) p1 = allowed(eng, sl.job, 2 * b + 1, 1, p1) catch {
++                if (hit) p1 = allowed(eng, sl.job, sl.reply(), 2 * b + 1, 1, p1) catch {
 +                    sl.finish(st.gpa, true);
 +                    continue;
 +                };
                  sl.job.drafted += 1;
                  sl.job.accepted += @intFromBool(hit);
                  if (hit) {
-@@ -737,10 +749,14 @@ pub fn schedulerMain(st: *ServerState) void {
+@@ -737,10 +756,14 @@ pub fn schedulerMain(st: *ServerState) void {
          for (0..act_n) |b| {
              const s = act_slots[b];
              var sl = &slots[s];
@@ -174,47 +188,76 @@ index 1c2111f2..e6501848 100644
                  sl.finish(st.gpa, true);
                  continue;
              } else next_toks[b];
-+            const nt = allowed(eng, sl.job, b, 0, drawn) catch {
++            const nt = allowed(eng, sl.job, sl.reply(), b, 0, drawn) catch {
 +                sl.finish(st.gpa, true);
 +                continue;
 +            };
              sl.seq_pos += 1;
              sl.last_tok = nt;
              if (emitTokenForSlot(st, sl, nt) or sl.seq_pos >= eng.max_seq) {
-@@ -750,11 +766,47 @@ pub fn schedulerMain(st: *ServerState) void {
+@@ -750,11 +773,76 @@ pub fn schedulerMain(st: *ServerState) void {
      }
  }
  
-+/// Draw row `row` again without the blocked token. `ahead` counts tokens after the last reply token.
-+fn allowed(eng: anytype, job: *const Job, row: usize, ahead: usize, tok: u32) !u32 {
++/// Tekken v15 text tokens follow 1000 control tokens.
++const first_text_id = 1000;
++const think_id = 34;
++const end_think_id = 35;
++
++/// True if visible text follows the last thought.
++fn answered(reply: []const u32) bool {
++    var text = false;
++    var i = reply.len;
++    while (i > 0) {
++        i -= 1;
++        if (reply[i] == end_think_id) break;
++        if (reply[i] == think_id) return false;
++        text = text or reply[i] >= first_text_id;
++    }
++    return text;
++}
++
++/// Replace a blocked token. A reply with text ends here: if it continued, the model could repeat
++/// itself up to the token limit. Without text, draw the row again. `ahead` counts tokens after `reply`.
++fn allowed(eng: anytype, job: *Job, reply: []const u32, row: usize, ahead: usize, tok: u32) !u32 {
 +    if (job.blocked == null or tok != job.blocked.?) return tok;
++    if (job.end) |end| if (job.redraws >= 8 or answered(reply)) return end;
++    job.redraws += 1;
 +    return eng.drawWithout(row, job.n_gen + ahead, job.sampling, tok);
 +}
 +
 +/// Count the drafts that the target confirms. The token after them is final too.
-+fn matched(eng: anytype, job: *const Job, preds: []u32, drafts: []const u32) !usize {
++fn matched(eng: anytype, job: *Job, reply: []const u32, preds: []u32, drafts: []const u32) !usize {
 +    for (preds, 0..) |*pred, i| {
-+        pred.* = try allowed(eng, job, i, i, pred.*);
++        pred.* = try allowed(eng, job, reply, i, i, pred.*);
 +        if (i == drafts.len or pred.* != drafts[i]) return i;
 +    }
 +    unreachable;
 +}
 +
-+test "a blocked token is drawn again and rejects a draft that proposed it" {
++test "a blocked token ends an answer, and is drawn again before one" {
 +    var fake: struct {
 +        calls: usize = 0,
 +        fn drawWithout(self: *@This(), row: usize, position: usize, _: anytype, tok: u32) !u32 {
 +            self.calls += 1;
 +            try std.testing.expect(row == 1 and position == 6 and tok == 9);
-+            return 4;
++            return 4000;
 +        }
 +    } = .{};
-+    var job: Job = .{ .prompt_ids = &.{}, .max_tokens = 99, .n_gen = 5, .blocked = 9 };
-+    var preds = [_]u32{ 7, 9, 8 };
-+    try std.testing.expect(try matched(&fake, &job, &preds, &.{ 7, 9 }) == 1 and preds[1] == 4 and fake.calls == 1);
++    var job: Job = .{ .prompt_ids = &.{}, .max_tokens = 99, .n_gen = 5, .blocked = 9, .end = 2 };
++    const thought = [_]u32{ 34, 5000, 35 };
++    var preds = [_]u32{ 7000, 9, 8000 };
++    // The draft proposed the blocked token too. It must not pass.
++    try std.testing.expect(try matched(&fake, &job, &thought, &preds, &.{ 7000, 9 }) == 1 and preds[1] == 4000);
++    preds = .{ 7000, 9, 8000 };
++    try std.testing.expect(try matched(&fake, &job, &.{ 34, 5000, 35, 6000 }, &preds, &.{ 7000, 9 }) == 1 and preds[1] == 2);
++    try std.testing.expect(fake.calls == 1 and job.redraws == 1);
++    job.redraws = 8;
++    try std.testing.expect(try allowed(&fake, &job, &thought, 1, 1, 9) == 2);
++    try std.testing.expect(answered(&.{6000}) and !answered(&.{ 34, 6000 }) and !answered(&.{}) and !answered(&thought));
 +    job.blocked = null;
-+    preds = .{ 7, 9, 8 };
-+    try std.testing.expect(try matched(&fake, &job, &preds, &.{ 7, 9 }) == 2 and fake.calls == 1);
++    preds = .{ 7000, 9, 8000 };
++    try std.testing.expect(try matched(&fake, &job, &thought, &preds, &.{ 7000, 9 }) == 2 and fake.calls == 1);
 +}
 +
  fn prefill(st: *ServerState, slot: usize, sl: *SlotState, mtp: bool, d1: *u32) !u32 {

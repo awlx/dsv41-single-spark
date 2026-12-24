@@ -68,7 +68,9 @@ The server writes earlier tool calls with the JSON separators of
 quote and fail.
 
 If a request offers no tools, the model can still start a tool call.
-`answer.patch` draws that token again, so the reply is text instead of an error.
+With `answer.patch`, the reply ends after its text instead of with an error.
+Without text, the server draws the token again. For a real answer, ask for it
+in the last message.
 
 The [stream test](stream-test.py) checks that arguments arrive in several
 fragments and match the complete response. To run the parser tests without
