@@ -28,4 +28,5 @@ docker run --rm --network host --gpus all --user "$(id -u):$(id -g)" \
   -v "$root/weights:/weights:ro" -v "$model:/model:ro" \
   --entrypoint /tensorfold-native "${IMAGE:-nvidia/cuda:13.0.2-runtime-ubuntu24.04}" \
   serve /model --name mistral5-nano --host 127.0.0.1 --port 8000 \
-  --parallel 4 --context 262144 --max-tokens 65536 --vision --vision-max-images 16 --metrics-open
+  --parallel 4 --context 262144 --max-tokens 65536 --vision --vision-max-images 32 --vision-image-share ordered \
+  --vision-image-tokens 32768 --metrics-open

@@ -75,7 +75,9 @@ for color in ("red", "blue", "red"):
     result = complete(body)
     hit = cached(result)
     print(color, result["usage"]["prompt_tokens"], hit, result["tensorfold"]["prefill_seconds"])
-    assert hit == (0 if red_digest is None else 8192)
+    # A new image reuses the text before it. The same image again reuses the full prompt.
+    seen = color == "red" and red_digest is not None
+    assert hit == (0 if red_digest is None else result["usage"]["prompt_tokens"] if seen else 8192)
     assert result["choices"][0]["message"]["content"].strip().lower().rstrip(".") == color
     if color == "red":
         if red_digest is not None:

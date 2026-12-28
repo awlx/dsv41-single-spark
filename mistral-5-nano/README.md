@@ -19,7 +19,7 @@ git init "$ROOT/src"
 cd "$ROOT/src"
 git fetch --depth 1 https://github.com/ashhart/TensorFold.git 8ee0dcfa1c4867d64dad2c03efcf572dc187a76a
 git checkout --detach FETCH_HEAD
-for patch in nano speed reuse fair fast stream prefill reply chat answer; do
+for patch in nano speed reuse fair fast stream prefill reply chat answer images; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
@@ -97,6 +97,12 @@ empty thought that the next turn does not have. It continues from the last
 8,192-token boundary. A continued prompt can round differently from a cold read.
 
 `TF_NANO_INDEX_SHARED` is optional. It gives the same scores but no clear gain.
+
+## Image chats
+
+`images.patch` lets a chat with images continue from the last prompt. The cache
+compares images by content. With `--vision-image-share ordered`, a new image
+does not resize the older ones. A new 1680 × 1050 image takes 5 to 9 s.
 
 ## Kernel switches
 
