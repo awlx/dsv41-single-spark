@@ -1,0 +1,130 @@
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 1f387c8..f9b2cf6 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -65,4 +65,8 @@ pub const LaneHost = struct {
+     share_store: ?ShareStore = null, // TF_KV_SHARE: a family's store keeps prompts as pool pages (no `cache` then)
+     cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
++    session_status: ?struct {
++        ctx: *anyopaque,
++        read: *const fn (*anyopaque, *?api.Status.PromptCache, *?api.Status.DiskCache) void,
++    } = null,
+     scoped: @import("handover_stores.zig").Stores = .{}, // #2349: each handover scope's own store (engine thread only)
+     handoff: remote.Bind = .{}, // remote prefix, export, keep
+diff --git a/zig/src/core/lane_host_status.zig b/zig/src/core/lane_host_status.zig
+index 8d9e7b3..2a5233f 100644
+--- a/zig/src/core/lane_host_status.zig
++++ b/zig/src/core/lane_host_status.zig
+@@ -249,4 +249,6 @@ pub fn noteLive(h: *LaneHost) void {
+                 h.st.cache_status.?.bytes = s.held + s.spare();
+             }
++        } else if (h.session_status) |sessions| {
++            sessions.read(sessions.ctx, &h.st.cache_status, &h.st.disk_status);
+         } else {
+             h.st.cache_status = null;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index c1de47c..51fe16c 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -185,4 +185,5 @@ pub const Served = struct {
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
++        if (m.sessions != null) s.host.session_status = .{ .ctx = m, .read = sessionStatus };
+         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
+         s.host.memory = .{ .read = readMemory };
+@@ -246,4 +247,22 @@ pub const Served = struct {
+     }
+
++    fn sessionStatus(ctx: *anyopaque, cache: *?api.Status.PromptCache, disk: *?api.Status.DiskCache) void {
++        const m: *model.Model = @ptrCast(@alignCast(ctx));
++        const store = &m.sessions.?.store;
++        cache.* = .{
++            .states = store.ram_count,
++            .bytes = store.bounded_total + store.pool.entryOnlyBytes(),
++            .evicted = store.stats.ram_evictions,
++        };
++        disk.* = if (store.disk) |d| .{
++            .states = d.by_key.count(),
++            .held_bytes = d.used,
++            .cap_bytes = d.opts.budget,
++            .evicted = d.stats.evicted,
++            .written_bytes = d.stats.bytes_written,
++            .read_bytes = @atomicLoad(u64, &d.stats.bytes_read, .monotonic),
++        } else null;
++    }
++
+     fn bindContext(ctx: *anyopaque) anyerror!void {
+         const m: *model.Model = @ptrCast(@alignCast(ctx));
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index d5a30e0..b717f20 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -375,5 +375,6 @@ pub const Disk = struct {
+         try op.wait();
+         if (!f.direct) _ = linux.fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+-        d.stats.bytes_read += bytes;
++        // Status can sample this counter while the tier worker reads a file.
++        _ = @atomicRmw(u64, &d.stats.bytes_read, .Add, bytes, .monotonic);
+         if (!want_blobs) {
+             out.deinit(d.gpa);
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 29a3c50..67abfc0 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -88,4 +88,5 @@ pub const Stats = struct {
+     delta_parks: u64 = 0,
+     drops: u64 = 0,
++    ram_evictions: u64 = 0,
+     covered_drops: u64 = 0,
+     chat_evictions: u64 = 0,
+@@ -297,5 +298,5 @@ pub const Store = struct {
+         if (!e.ram or e.extra.job != null) return error.NotParkable;
+         if (e.extra.file and d.get(e.key) != null) {
+-            try s.leaveRam(id);
++            try s.evictRam(id);
+             return null;
+         }
+@@ -363,5 +364,5 @@ pub const Store = struct {
+                     for (m.items) |o| s.index.get(o).extra.covered_by = true;
+                 }
+-                try s.leaveRam(j.entry);
++                try s.evictRam(j.entry);
+                 try s.trimDisk();
+                 return null;
+@@ -439,7 +440,13 @@ pub const Store = struct {
+     }
+
++    fn evictRam(s: *Store, id: u32) !void {
++        if (!s.index.get(id).ram) return;
++        try s.leaveRam(id);
++        s.stats.ram_evictions += 1;
++    }
++
+     /// Drops an entry from RAM without writing it.
+     pub fn drop(s: *Store, id: u32) !void {
+-        try s.leaveRam(id);
++        try s.evictRam(id);
+         s.stats.drops += 1;
+     }
+@@ -454,5 +461,8 @@ pub const Store = struct {
+         } else if (s.index.has(id) and s.index.get(id).live) gone = id;
+         const tid = gone orelse return;
+-        if (s.index.get(tid).ram) try s.drop(tid);
++        if (s.index.get(tid).ram) {
++            try s.leaveRam(tid);
++            s.stats.drops += 1;
++        }
+         if (s.index.get(tid).live) try s.forget(tid);
+     }
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 03d408d..815dae2 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -347,5 +347,7 @@ test "zero chat or byte budgets evict idle residency while null remains unlimite
+     try testing.expectEqual(@as(u32, 1), r.store.resident().chats);
+     r.store.policy.chats = 0;
++    const before = r.store.stats.ram_evictions;
+     try testing.expectEqual(@as(u32, 1), try r.store.enforce());
++    try testing.expect(r.store.stats.ram_evictions > before);
+     try testing.expectEqual(@as(u32, 0), r.store.resident().chats);
+     r.store.policy.chats = null;

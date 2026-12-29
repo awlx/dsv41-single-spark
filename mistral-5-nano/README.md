@@ -22,6 +22,7 @@ git checkout --detach FETCH_HEAD
 for patch in nano speed reuse fair fast stream prefill reply chat answer images; do
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
+git apply --index "$recipe/../cache-metrics.patch" "$recipe/cache-metrics.patch"
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
 cp "$recipe/s8.cuh" "$recipe/s8-decode.cuh" zig/kernels/cuda/
 zig build native -Dsm=121 -Dnvcc="$(command -v nvcc)" -Doptimize=ReleaseSmall -Dstrip=true -j1

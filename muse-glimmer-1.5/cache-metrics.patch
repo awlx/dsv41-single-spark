@@ -1,0 +1,115 @@
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 10e0758..5950399 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -66,4 +66,5 @@ pub const LaneHost = struct {
+     share_store: ?ShareStore = null, // TF_KV_SHARE: a family's store keeps prompts as pool pages (no `cache` then)
+     cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
++    park_evictions: ?*const u64 = null,
+     scoped: @import("handover_stores.zig").Stores = .{}, // #2349: each handover scope's own store (engine thread only)
+     handoff: remote.Bind = .{}, // remote prefix, export, keep
+diff --git a/zig/src/core/lane_host_status.zig b/zig/src/core/lane_host_status.zig
+index 8d9e7b3..5d58af7 100644
+--- a/zig/src/core/lane_host_status.zig
++++ b/zig/src/core/lane_host_status.zig
+@@ -253,4 +253,9 @@ pub fn noteLive(h: *LaneHost) void {
+             h.st.disk_status = null;
+         }
++        // Sample the unwrapped target on the engine thread. Do not add to the previous snapshot.
++        if (h.park_evictions) |count| {
++            if (h.st.cache_status == null) h.st.cache_status = .{};
++            h.st.cache_status.?.evicted = count.* + if (h.cache) |s| s.counts.evicted else 0;
++        }
+         for (h.admitted.items) |job| if (job.started) {
+             h.st.live_tokens.append(h.gpa, @intCast(job.stream.context.items.len)) catch {};
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index c8960bd..da80baa 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -96,4 +96,5 @@ pub const RoundObserver = struct {
+
+ pub const Backend = struct {
++    park_evictions: ?*const u64 = null,
+     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+     round_observer: ?RoundObserver = null,
+diff --git a/zig/src/cuda_dense/backend.zig b/zig/src/cuda_dense/backend.zig
+index 3326860..f84d014 100644
+--- a/zig/src/cuda_dense/backend.zig
++++ b/zig/src/cuda_dense/backend.zig
+@@ -101,4 +101,5 @@ pub fn Dense(comptime R: type) type {
+         parked: [round_rows]?parking.Parked = @splat(null), // finished conversations' rows, in the slots that wrote them
+         parks: u64 = 0,
++        park_evictions: u64 = 0,
+         park_on: bool = false, // TF_MG_KEEP_SLOTS, for a recipe that keeps prompt prefixes
+         refill: usize = 0, // TF_MG_KEEP_SLOT_TAPS: rows run again before a resumed prompt's end, for the drafter
+@@ -202,8 +203,13 @@ pub fn Dense(comptime R: type) type {
+             const x: *D = @ptrCast(@alignCast(ctx));
+             const p = &x.pool.?;
+-            while (p.available() < want) x.unpark(parking.oldest(&x.parked) orelse return false);
++            while (p.available() < want) x.evictParked(parking.oldest(&x.parked) orelse return false);
+             return true;
+         }
+
++        fn evictParked(x: *D, slot: usize) void {
++            x.unpark(slot);
++            x.park_evictions += 1;
++        }
++
+         /// Slot `slot`'s parked rows go, and the slot is free.
+         fn unpark(x: *D, slot: usize) void {
+@@ -322,5 +328,5 @@ pub fn Dense(comptime R: type) type {
+         /// A drafted stream's first token goes out before the drafter's first block (no drafter: nothing changes).
+         pub fn backend(x: *D) be.Backend {
+-            return .{ .ptr = x, .vtable = &vtable, .first_before_draft = true };
++            return .{ .ptr = x, .vtable = &vtable, .first_before_draft = true, .park_evictions = &x.park_evictions };
+         }
+
+@@ -385,5 +391,5 @@ pub fn Dense(comptime R: type) type {
+         fn takeSlot(x: *D, lease: *kv.Lease, prompt: usize, max_new: usize) !usize {
+             const p = if (x.pool) |*p| p else return error.NoPages;
+-            if (x.freeSlot() == null) x.unpark(parking.oldest(&x.parked) orelse return error.NoFreeSlot);
++            if (x.freeSlot() == null) x.evictParked(parking.oldest(&x.parked) orelse return error.NoFreeSlot);
+             const slot = x.freeSlot().?;
+             try p.promise(lease, pages.pagesFor(prompt, max_new));
+diff --git a/zig/src/cuda_dense/parked_lane_test.zig b/zig/src/cuda_dense/parked_lane_test.zig
+index 7e3bd87..0bc4ba5 100644
+--- a/zig/src/cuda_dense/parked_lane_test.zig
++++ b/zig/src/cuda_dense/parked_lane_test.zig
+@@ -245,4 +245,5 @@ test "new conversations take the oldest parked slot, and a promise takes parked
+     try a.init(&p[2], &.{}, null);
+     try a.step(x); // the first conversation goes, the second stays
++    try t.expectEqual(@as(u64, 1), be.park_evictions.?.*);
+     try t.expectEqual(@as(usize, 0), x.lanes.getPtr(&a.s).?.slot);
+     try t.expectEqualSlices(u32, p[1][0..100], x.parked[1].?.tokens[0..100]);
+@@ -254,4 +255,5 @@ test "new conversations take the oldest parked slot, and a promise takes parked
+     try a.step(x);
+     try t.expect(x.parked[1] == null and x.free[1]);
++    try t.expectEqual(@as(u64, 2), be.park_evictions.?.*);
+     be.vtable.release(be.ptr, &a.s);
+     a.deinit();
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 277d41e..99be346 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -67,4 +67,5 @@ pub const Host = struct { // One loaded model behind the lane host: everything t
+     release: *const fn (*anyopaque) void,
+     inner: lanes.backend.Backend,
++    park_evictions: ?*const u64 = null,
+     vtable: lanes.backend.Backend.VTable,
+     cfg: lanes.Config,
+@@ -388,4 +389,5 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     errdefer gpa.destroy(h);
+     h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = served.backend, .served = served, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = if (@hasField(L, "lone")) loaded.lone else null };
++    h.park_evictions = loaded.backend.park_evictions;
+     h.readiness(F);
+     h.kv_plan = counted.ledger; // a ledger's plan placed the cache already, beside --parallel full-window requests
+diff --git a/zig/src/native/cuda_startup_phase.zig b/zig/src/native/cuda_startup_phase.zig
+index 5b04403..a68eba0 100644
+--- a/zig/src/native/cuda_startup_phase.zig
++++ b/zig/src/native/cuda_startup_phase.zig
+@@ -38,4 +38,5 @@ pub fn serve(h: anytype, io: std.Io, facts: lanes.Model, rows: u32, info: api.In
+     h.host.health = @import("cuda_readiness.zig").source(h);
+     h.host.cache = h.store;
++    h.host.park_evictions = h.park_evictions;
+     if (h.prompts) |p| {
+         h.host.page_disk = p.store.disk;

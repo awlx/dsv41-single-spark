@@ -37,6 +37,7 @@ cmake --build jpeg-build --target turbojpeg -j2
 cmake -S webp -B webp-build -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build webp-build --target webpdecoder -j2
 cd tf
+git apply --index "$recipe/../cache-metrics.patch" "$recipe/cache-metrics.patch"
 zig build test-cuda-dense-host -j1
 zig build native -Dnvcc="$(command -v nvcc)" -Dsm=121 -Doptimize=fast -Dstrip=true -j1
 cd "$work"

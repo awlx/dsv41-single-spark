@@ -1,0 +1,53 @@
+diff --git a/zig/src/families/mistral5/prefix.zig b/zig/src/families/mistral5/prefix.zig
+index 81d4a1f..e1769b8 100644
+--- a/zig/src/families/mistral5/prefix.zig
++++ b/zig/src/families/mistral5/prefix.zig
+@@ -55,4 +55,5 @@ pub fn Store(comptime Buf: type) type {
+         clock: u64 = 0,
+         stamps: u64 = 0,
++        evictions: u64 = 0,
+
+         pub fn deinit(self: *Self) void {
+@@ -175,5 +176,8 @@ pub fn Store(comptime Buf: type) type {
+                     var last = self.blocks.pop().?;
+                     last.buf.free();
+-                } else self.evict(self.victim() orelse return error.SnapshotTooLarge);
++                } else {
++                    self.evict(self.victim() orelse return error.SnapshotTooLarge);
++                    self.evictions += 1;
++                }
+             }
+         }
+@@ -212,5 +216,5 @@ pub fn Store(comptime Buf: type) type {
+
+         pub fn usage(self: *const Self, out: anytype) void {
+-            out.* = .{};
++            out.* = .{ .evicted = self.evictions };
+             for (&self.entries) |*e| if (e.used) {
+                 out.states += 1;
+@@ -309,4 +313,8 @@ test "the budget holds, older turns go first and another chat stays" {
+     }
+     try std.testing.expect(s.find(&q, q.len, 1000, true, true, true) != null);
++    var usage: @import("telemetry.zig").Cache = .{};
++    s.usage(&usage);
++    try std.testing.expect(usage.evicted > 0);
++    try std.testing.expectEqual(@as(u64, 11), usage.states + usage.evicted);
+     try std.testing.expect(s.find(&p, p.len, 1000, true, true, true).?.tokens.len == 12000);
+     const huge = seq(30000, 3);
+diff --git a/zig/src/families/mistral5/telemetry.zig b/zig/src/families/mistral5/telemetry.zig
+index 21016bf..1dca0c2 100644
+--- a/zig/src/families/mistral5/telemetry.zig
++++ b/zig/src/families/mistral5/telemetry.zig
+@@ -22,4 +22,5 @@ pub const Stream = struct {
+
+ pub const Cache = struct {
++    evicted: u64 = 0,
+     states: u64 = 0,
+     bytes: u64 = 0,
+@@ -55,5 +56,5 @@ pub const Stats = struct {
+         out.decode_tokens_per_second = @as(f64, @floatFromInt(count)) / 2.0;
+         out.prefill_tokens_per_second = if (at -| self.prefill_at < window) self.rate else 0;
+-        out.prompt_cache = .{ .states = self.cache.states, .bytes = self.cache.bytes };
++        out.prompt_cache = .{ .states = self.cache.states, .bytes = self.cache.bytes, .evicted = self.cache.evicted };
+     }
+ };

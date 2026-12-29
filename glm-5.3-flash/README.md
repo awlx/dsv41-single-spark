@@ -53,6 +53,7 @@ git clone https://github.com/awlx/dsv41-single-spark.git recipe
 git clone https://github.com/ashhart/TensorFold.git src && cd src
 git checkout --detach c922e1398255155c76f7ea2505e6ff5b188db2cb
 for p in ~/glm53/recipe/glm-5.3-flash/patches-v145/00*.patch; do git apply --check "$p" && git apply "$p" || exit 1; done
+git apply ~/glm53/recipe/cache-metrics.patch || exit 1
 umask 022
 export ZIG_GLOBAL_CACHE_DIR=~/glm53/zig-cache
 zig build -Dgpu=spark -Doptimize=fast -Dnvcc=/usr/local/cuda/bin/nvcc -j12

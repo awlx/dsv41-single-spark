@@ -1,0 +1,49 @@
+diff --git a/zig/src/server/metrics.zig b/zig/src/server/metrics.zig
+index 3f2b9bf..3c75d41 100644
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -202,4 +202,5 @@ pub const Metrics = struct {
+         }
+         if (status.prompt_cache) |c| {
++            try gauge(w, "prompt_cache_evictions_total", "counter", "Retained prompt states evicted from memory.", c.evicted);
+             try gauge(w, "prompt_cache_states", "gauge", "All retained prompt states, including long-message interior cuts.", c.states);
+             try gauge(w, "prompt_cache_bytes", "gauge", "Storage held by retained prompt states and spare buffers, inside their budget.", c.bytes);
+@@ -207,4 +208,11 @@ pub const Metrics = struct {
+                 try w.print("{s}prompt_cache_miss_total{{reason=\"{s}\"}} {d}\n", .{ prefix, reason, v });
+         }
++        if (status.disk) |d| {
++            try gauge(w, "disk_cache_evictions_total", "counter", "Retained prompt states evicted from disk.", d.evicted);
++            try gauge(w, "disk_cache_held_bytes", "gauge", "Bytes charged to the disk cache.", d.held_bytes);
++            try gauge(w, "disk_cache_capacity_bytes", "gauge", "Disk cache capacity in bytes.", d.cap_bytes);
++            try gauge(w, "disk_cache_written_bytes_total", "counter", "Bytes written to the disk cache.", d.written_bytes);
++            try gauge(w, "disk_cache_read_bytes_total", "counter", "Bytes read from the disk cache.", d.read_bytes);
++        }
+         const keeps = info.prompt_cache;
+         if (keeps) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states.", snap.cached);
+@@ -401,4 +409,26 @@ const RenderStub = struct {
+ };
+
++test "render exposes aggregate eviction counters only for available tiers" {
++    var m: Metrics = .{ .gpa = std.testing.allocator };
++    defer m.deinit();
++    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer out.deinit();
++    try m.render(std.testing.io, &out.writer, .{}, &.{}, .{}, null, 4096);
++    try std.testing.expect(std.mem.indexOf(u8, out.written(), "cache_evictions_total") == null);
++    try m.render(std.testing.io, &out.writer, .{
++        .prompt_cache = .{ .evicted = 0 },
++        .disk = .{ .evicted = 7, .held_bytes = 128, .cap_bytes = 256, .written_bytes = 320, .read_bytes = 42 },
++    }, &.{}, .{ .prompt_cache = true }, null, 4096);
++    for ([_][]const u8{
++        "# TYPE tensorfold:prompt_cache_evictions_total counter\n",
++        "tensorfold:prompt_cache_evictions_total 0\n",
++        "tensorfold:disk_cache_evictions_total 7\n",
++        "tensorfold:disk_cache_held_bytes 128\n",
++        "tensorfold:disk_cache_capacity_bytes 256\n",
++        "tensorfold:disk_cache_written_bytes_total 320\n",
++        "tensorfold:disk_cache_read_bytes_total 42\n",
++    }) |line| try std.testing.expect(std.mem.indexOf(u8, out.written(), line) != null);
++}
++
+ test "render exposes live counters, rounds, prefill and TPOT without cache family" {
+     const gpa = std.testing.allocator;

@@ -81,6 +81,7 @@ cd upstream
 test "$(git rev-parse HEAD)" = beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082
 p="$RECIPE/patches-v147"
 git apply --index "$p/dsv41-tp1-nvme.patch"
+git apply --index "$RECIPE/../cache-metrics.patch" "$RECIPE/cache-metrics.patch"
 cp "$p/expert_slab.zig" "$p/forward_prefill_lm.zig" zig/src/families/deepseek_v41/
 
 zig build test-lane-status-host test-dsv41-sampling-launch-host test-dsv41-env-host test-dsv41-draft test-dsv41-kv -j1
