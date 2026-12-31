@@ -1,11 +1,66 @@
 # GLM-5.3-Flash on one DGX Spark with TensorFold
 
 This guide sets up GLM-5.3-Flash (321B MoE, about 17B active) on **one** NVIDIA DGX Spark (GB10, 128 GB unified
-memory). It uses the native Zig/CUDA server of [ashhart/TensorFold](https://github.com/ashhart/TensorFold) `v1.4.5`
-with four patches. An operator or a coding agent can follow these steps directly.
+memory). It documents the v1.4.5 baseline and the current v1.4.7 recipe.
 
+## Current recipe: TensorFold v1.4.7
 
-## 1. What you get
+The v1.4.7 patch set supports six streams, batched prompt fill and an optional
+`spark-attic` loan for KV pages. The attic feature is off by default. Use it only
+on a headless DGX Spark with a compatible driver and a working attic daemon.
+
+| Item | Value |
+|---|---|
+| TensorFold | `v1.4.7` (`beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082`) |
+| Patches | `patches-v147/0001`–`0005`, then `cache-metrics.patch` |
+| Streams | 6 by default; set `PARALLEL` to change |
+| Multi-fill | Enabled by default; set `TF_GLM_MULTI_FILL=0` to disable |
+| Display-memory loan | Optional; set `TF_GLM_ATTIC=1` to enable |
+
+Build from the root of this repository:
+
+```bash
+set -eu
+recipe=$PWD
+mkdir -p ~/glm53
+git clone --depth 1 --branch v1.4.7 https://github.com/ashhart/TensorFold.git ~/glm53/src-v147
+cd ~/glm53/src-v147
+for p in "$recipe"/glm-5.3-flash/patches-v147/00*.patch; do
+  git apply --check "$p"
+  git apply "$p"
+done
+git apply "$recipe/cache-metrics.patch"
+umask 022
+export ZIG_GLOBAL_CACHE_DIR=~/glm53/zig-cache-v147
+zig build -Dgpu=spark -Doptimize=fast -Dnvcc=/usr/local/cuda/bin/nvcc -j12
+install -D -m 755 zig-out/native/bin/tensorfold-native ~/glm53/bin-v147/tensorfold-native
+install -D -m 755 "$recipe/glm-5.3-flash/run-glm-v147.sh" ~/glm53/run-glm-v147.sh
+```
+
+Use [run-glm-v147.sh](run-glm-v147.sh) with this binary. It defaults to six
+streams and multi-fill. The attic stays off unless enabled:
+
+```bash
+cd ~/glm53
+BIN=$HOME/glm53/bin-v147 TF_GLM_ATTIC=1 ./run-glm-v147.sh
+```
+
+Install [spark-attic](https://github.com/bertholomus/spark-attic) 0.1.9 using
+its installation guide. The machine must be headless, and the daemon must report
+ready before GLM starts. Give the GLM process permission to write to the daemon
+socket and read its key. Set `ATTIC_SOCKET`, `ATTIC_KEY_FILE` or `ATTIC_MIB` if
+the defaults do not match the installation. The launcher checks socket and key
+access before start. If the loan fails, GLM refuses to start; there is no
+fallback to ordinary device memory.
+
+Multi-fill is useful when several short prompts arrive together. Resumed
+conversations may fill one at a time while restoring saved state, so do not
+assume it batches every follow-up turn. Check the server log for `multi_fill:`
+to confirm a batch occurred.
+
+The sections below describe the v1.4.5 baseline and its measurements.
+
+## 1. What you get (v1.4.5 baseline)
 
 | Item | Value |
 |---|---|
@@ -37,8 +92,10 @@ with four patches. An operator or a coding agent can follow these steps directly
 | File | Purpose |
 |---|---|
 | `patches-v145/` | Apply 0001 (EXL3 and KDA), 0002 (CUDA), 0003 (agent guards), then 0004 (latent PDL waits). |
+| `patches-v147/` | Five-patch v1.4.7 series, including optional display-memory KV support. |
 | `chat-template-thinking-off.diff` | Patch for the checkpoint's `chat_template.jinja`: thinking-off handling and image tokens |
 | `run-glm.sh` | Start script with the measured `4-slot` FP8 paged KV settings |
+| `run-glm-v147.sh` | Six-stream v1.4.7 launcher with multi-fill and optional attic support |
 | `glm53.service` | systemd user unit |
 | `check-glm.py` | Smoke test: prose log-probabilities, chat, math, tool call, code |
 | `vision-check.py` | Synthetic PNG data-URL OCR, shape, and counting checks (requires Pillow) |

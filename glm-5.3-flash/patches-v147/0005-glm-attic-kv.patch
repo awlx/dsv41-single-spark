@@ -1,0 +1,515 @@
+diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
+index b19c147abe..88994d769e 100644
+--- a/zig/build/glm_family_host.zig
++++ b/zig/build/glm_family_host.zig
+@@ -237,6 +237,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+     const request_starts = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"glm request starts:"} }));
+     b.step("test-glm-request-starts-host", "GLM message-start prompt cuts and shared-KV opt-in admission without devices").dependOn(&request_starts.step);
+     b.step("test-glm-shared-page-policy-host", "Existing GLM shared-page policy and deferred snapshot metadata").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"TF_KV_SHARE:"} })).step);
++    b.step("test-glm-attic-host", "TF_GLM_ATTIC: the KV pool's arena over a display-carveout loan, its tail and accounting").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM attic:"} })).step);
+     const mm_record = b.createModule(.{ .root_source_file = b.path("zig/test_support/glm_mm_cuda.zig"), .target = host, .optimize = .debug });
+     const mm_actual = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm/cuda_mm.zig"), .target = host, .optimize = .debug, .imports = &.{.{ .name = "cuda", .module = mm_record }} });
+     const mm_policy = b.createModule(.{ .root_source_file = b.path("zig/glm_mm_policy_host.zig"), .target = host, .optimize = .debug, .imports = &.{ .{ .name = "cuda", .module = mm_record }, .{ .name = "mm", .module = mm_actual } } });
+diff --git a/zig/src/cuda/carveout.zig b/zig/src/cuda/carveout.zig
+index f53f13c38c..ccf51a18d5 100644
+--- a/zig/src/cuda/carveout.zig
++++ b/zig/src/cuda/carveout.zig
+@@ -41,6 +41,8 @@ pub const Request = struct {
+     key: []const u8 = default_key,
+     /// Set when the key comes from a file; the file is opened only for the daemon source, as the claim is made.
+     key_file: ?[]const u8 = null,
++    /// The daemon source: virtual addresses reserved past the slice, so `extend` can map device memory right after it.
++    room: usize = 0,
+ };
+ 
+ /// `bytes` in whole framebuffer rows; zero below one row.
+@@ -198,6 +200,7 @@ pub const Carveout = struct {
+     flags: c_uint, // the registration flags the driver took
+     spans: Spans,
+     vmm: ?@import("arena.zig").Vmm = null, // the daemon slice's mapping; the card path has none
++    tail: usize = 0, // device memory `extend` mapped right after the daemon's slice
+ 
+     /// Opens `want` from its source. A refusal is logged once: the cause, a daemon's reason, the setting to change.
+     pub fn from(d: *const Driver, want: Request) Error!Carveout {
+@@ -219,7 +222,7 @@ pub const Carveout = struct {
+                     return err;
+                 } else want.key;
+                 var said: Reason = .{};
+-                return openDaemon(d, want.socket, key, want.bytes, &said) catch |err| {
++                return openDaemon(d, want.socket, key, want.bytes, want.room, &said) catch |err| {
+                     if (!builtin.is_test) std.log.err("display carveout of {d} MiB from the daemon at {s}: {t}{f} (run the daemon, set TF_CUDA_CARVEOUT_SOCKET and TF_CUDA_CARVEOUT_KEY or TF_CUDA_CARVEOUT_KEY_FILE, or TF_CUDA_CARVEOUT_SOURCE=drm)", .{ mib, want.socket, err, said });
+                     return err;
+                 };
+@@ -283,14 +286,17 @@ pub const Carveout = struct {
+                 destroy(c.fd, c.handle);
+                 _ = linux.close(c.fd);
+             },
+-            .daemon => @import("carveout_lend.zig").release(.{ .fd = c.fd, .dev = c.dev, .size = c.spans.size, .vmm = c.vmm.? }),
++            .daemon => {
++                c.shrink();
++                @import("carveout_lend.zig").release(.{ .fd = c.fd, .dev = c.dev, .size = c.spans.size, .vmm = c.vmm.? });
++            },
+         }
+         c.* = undefined;
+     }
+ 
+     /// The daemon backend: claims what a lending daemon holds, over its socket with its key, keeping the socket open.
+-    pub fn openDaemon(d: *const Driver, socket: []const u8, key: []const u8, want: usize, said: *Reason) Error!Carveout {
+-        const claimed = try @import("carveout_lend.zig").claim(d, socket, key, want, said);
++    pub fn openDaemon(d: *const Driver, socket: []const u8, key: []const u8, want: usize, room: usize, said: *Reason) Error!Carveout {
++        const claimed = try @import("carveout_lend.zig").claimRoom(d, socket, key, want, room, said);
+         return .{ .d = d, .backend = .daemon, .fd = claimed.fd, .handle = 0, .host = undefined, .dev = claimed.dev, .flags = 0, .spans = .{ .size = claimed.size }, .vmm = claimed.vmm };
+     }
+ 
+@@ -312,6 +318,35 @@ pub const Carveout = struct {
+         return c.spans.size;
+     }
+ 
++    /// The unit `extend` maps in: the daemon mapping's granularity (0: no daemon mapping to extend).
++    pub fn granularity(c: *const Carveout) usize {
++        return if (c.vmm) |v| v.granularity else 0;
++    }
++
++    /// Maps `len` bytes of new device memory right after the daemon's slice and what `extend` mapped before, so
++    /// one address range runs from `dev` through display memory into device memory. Gives its first address.
++    pub fn extend(c: *Carveout, len: usize) Error!abi.DevicePtr {
++        const v = if (c.vmm) |*v| v else return error.VmmUnavailable; // a DRM dumb buffer is not in a VMM range
++        if (len == 0 or len % v.granularity != 0 or c.spans.size % v.granularity != 0) return error.MapFailed;
++        const at = c.dev + c.spans.size + c.tail;
++        if (v.next != at) return error.MapFailed; // the range must stay one run
++        const b = v.backend();
++        const got = b.chunk(b.ctx, len) orelse return error.MapFailed;
++        std.debug.assert(got == at);
++        c.tail += len;
++        return got;
++    }
++
++    /// Unmaps all that `extend` mapped; the addresses stay reserved until `close`.
++    pub fn shrink(c: *Carveout) void {
++        if (c.tail == 0) return;
++        const v = &c.vmm.?;
++        const at = c.dev + c.spans.size;
++        _ = v.api.unmap(at, c.tail);
++        v.next = at;
++        c.tail = 0;
++    }
++
+     pub fn freeBytes(c: *const Carveout) usize {
+         return c.spans.free();
+     }
+diff --git a/zig/src/cuda/carveout_lend.zig b/zig/src/cuda/carveout_lend.zig
+index 13e5275057..d44f6c775b 100644
+--- a/zig/src/cuda/carveout_lend.zig
++++ b/zig/src/cuda/carveout_lend.zig
+@@ -55,6 +55,11 @@ pub const Reason = struct {
+ 
+ /// Claims `want` bytes from the daemon at `path` and maps the grant for the current device; the socket stays open.
+ pub fn claim(d: *const Driver, path: []const u8, key: []const u8, want: usize, said: *Reason) Error!Claim {
++    return claimRoom(d, path, key, want, 0, said);
++}
++
++/// As `claim`, with `room` more virtual addresses reserved right after the slice, for memory mapped there later.
++pub fn claimRoom(d: *const Driver, path: []const u8, key: []const u8, want: usize, room: usize, said: *Reason) Error!Claim {
+     // Linux alone has the daemon and the driver library the mapping opens by name: elsewhere there is nobody to ask.
+     if (comptime builtin.os.tag != .linux) return error.NoDaemon;
+     const s = try slab(path, key, want, said);
+@@ -62,7 +67,7 @@ pub fn claim(d: *const Driver, path: []const u8, key: []const u8, want: usize, s
+     errdefer _ = linux.close(s.fd);
+     var device: abi.Device = 0;
+     if (d.api.cuCtxGetDevice(&device) != abi.success) return error.VmmUnavailable;
+-    var vmm = arena.Vmm.open(d, device, s.size) catch return error.VmmUnavailable;
++    var vmm = arena.Vmm.open(d, device, s.size +| room) catch return error.VmmUnavailable;
+     errdefer vmm.close();
+     const base = vmm.mapSlice(s.fd, s.size) catch return error.MapFailed;
+     _ = linux.close(s.fd); // the mapping holds its own reference to the memory
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index bd34c0d869..ee2131698a 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -64,6 +64,7 @@ pub const disk_ranks = @import("cuda_disk_ranks.zig");
+ 
+ test {
+     _ = rank_meet;
++    _ = @import("cuda_attic.zig");
+     _ = @import("cuda_prefill_plan.zig");
+     _ = @import("cuda_prefill_account.zig");
+     _ = @import("cuda_prefill_coverage_test.zig");
+diff --git a/zig/src/families/glm/cuda_attic.zig b/zig/src/families/glm/cuda_attic.zig
+new file mode 100644
+index 0000000000..aadb61c188
+--- /dev/null
++++ b/zig/src/families/glm/cuda_attic.zig
+@@ -0,0 +1,261 @@
++//! TF_GLM_ATTIC=1: the KV page pool starts in a lending daemon's display-memory slice (spark-attic), and the
++//! pages past it are device memory mapped right after the slice, so the kernels still see one arena.
++const std = @import("std");
++const builtin = @import("builtin");
++const cuda = @import("cuda");
++
++/// The loan rank 0 claimed at open; the pool's arena starts in it. One engine a process, so one loan.
++var held: ?*Attic = null;
++
++pub const Attic = struct {
++    carve: cuda.Carveout,
++    tail: ?cuda.DeviceBuffer = null, // the pool's bytes past the loan, counted as device memory
++
++    /// A `len`-byte arena at the loan's start; the bytes past the loan are mapped after it (whole granules).
++    pub fn arena(a: *Attic, len: usize, page: u64) !cuda.DeviceBuffer {
++        if (a.tail != null) return error.GlmAtticInUse;
++        const loan = a.carve.bytes();
++        const s = split(len, page, loan, a.carve.granularity());
++        if (s.tail > 0) {
++            var t = try cuda.DeviceBuffer.allocVia(a.carve.d, s.tail, a.hook());
++            if (t.owner == null or t.ptr != a.carve.dev + loan) { // the hook refused: cuMemAlloc's is elsewhere
++                t.free();
++                if (!builtin.is_test) std.log.err("display carveout: {d} MiB of KV pages could not be mapped after the loan", .{s.tail >> 20});
++                return error.GlmAtticTail;
++            }
++            a.tail = t;
++        }
++        if (!builtin.is_test) {
++            std.log.info("GLM KV in display carveout: {d} bytes of {d}; {d} of {d} pages there, {d} MiB mapped after it in system memory", .{ @min(len, loan), loan, s.loan_pages, s.loan_pages + s.ram_pages, s.tail >> 20 });
++            if (len < loan) std.log.warn("the KV pool takes {d} MiB of the {d} MiB loan, and the plan counted all of it as room: lower TF_CUDA_CARVEOUT_MIB to the pool's size", .{ len >> 20, loan >> 20 });
++        }
++        return .{ .d = a.carve.d, .ptr = a.carve.dev, .len = len, .borrowed = true };
++    }
++
++    /// Unmaps the bytes past the loan; the loan stays claimed for the next arena.
++    pub fn drop(a: *Attic) void {
++        if (a.tail) |*t| t.free();
++        a.tail = null;
++    }
++
++    fn hook(a: *Attic) cuda.memory.Hook {
++        return .{ .ctx = a, .alloc = mapTail, .free = unmapTail };
++    }
++
++    fn mapTail(ctx: *anyopaque, len: usize) ?cuda.abi.DevicePtr {
++        const a: *Attic = @ptrCast(@alignCast(ctx));
++        return a.carve.extend(len) catch null;
++    }
++
++    fn unmapTail(ctx: *anyopaque, p: cuda.abi.DevicePtr) bool {
++        const a: *Attic = @ptrCast(@alignCast(ctx));
++        if (p != a.carve.dev + a.carve.bytes()) return false;
++        a.carve.shrink();
++        return true;
++    }
++};
++
++/// How an arena of `pages` pages of `page` bytes sits over a loan of `loan` bytes.
++pub const Split = struct {
++    loan_pages: usize, // whole pages inside the loan
++    ram_pages: usize, // pages with any byte past it
++    tail: usize, // device bytes mapped after the loan, whole granules
++};
++
++pub fn split(len: usize, page: u64, loan: usize, gran: usize) Split {
++    const pages: usize = if (page == 0) 0 else @intCast(len / page);
++    const inside: usize = if (page == 0) 0 else @intCast(@min(len, loan) / page);
++    const past = len -| loan;
++    return .{ .loan_pages = inside, .ram_pages = pages - inside, .tail = if (past == 0) 0 else std.mem.alignForward(usize, past, gran) };
++}
++
++/// TF_GLM_ATTIC: 0 or 1, default 0.
++pub fn wanted() !bool {
++    return @import("sys").environment.read(bool, "TF_GLM_ATTIC", false);
++}
++
++/// Why this start cannot hold the pool in a loan (null: it can).
++pub fn refusal(world: usize, pages: bool, kv_host: bool, backend: cuda.carveout.Backend) ?[]const u8 {
++    if (world != 1) return "TF_GLM_ATTIC=1 holds one rank's KV pool: serve at --tp 1";
++    if (!pages) return "TF_GLM_ATTIC=1 holds the KV page pool: set TF_KV_PAGES=on";
++    if (kv_host) return "TF_GLM_ATTIC=1 holds device KV pages, and TF_GLM_KV_HOST puts them in host memory: unset one";
++    if (backend != .daemon) return "TF_GLM_ATTIC=1 maps the pool after a daemon's slice: set TF_CUDA_CARVEOUT_SOURCE=daemon";
++    return null;
++}
++
++/// TF_GLM_ATTIC=1: claims the loan (TF_CUDA_CARVEOUT_* say where and how much) before the weights and admission.
++/// A refusal stops the start: there is no fall back to system memory.
++pub fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, world: usize, pages: bool) !void {
++    if (!try wanted()) return;
++    std.debug.assert(held == null);
++    var want = (try cuda.carveout.requested(.read(true, @import("sys").environment.Process{}))).?;
++    if (refusal(world, pages, @import("cuda_kv_host.zig").onHost(), want.backend)) |why| {
++        std.log.err("{s}", .{why});
++        return error.GlmAtticRefused;
++    }
++    var free: usize = 0;
++    var total: usize = 0;
++    try d.check(d.api.cuMemGetInfo_v2(&free, &total), "cuMemGetInfo");
++    want.room = total; // addresses for every pool page past the loan
++    const a = try gpa.create(Attic);
++    errdefer gpa.destroy(a);
++    a.* = .{ .carve = try cuda.Carveout.from(d, want) };
++    errdefer a.carve.close();
++    if (a.carve.bytes() % a.carve.granularity() != 0) {
++        std.log.err("display carveout: the loan of {d} bytes is not whole {d}-byte granules", .{ a.carve.bytes(), a.carve.granularity() });
++        return error.GlmAtticRefused;
++    }
++    std.log.info("display carveout: {d} MiB, {s}; the KV pool starts there", .{ a.carve.bytes() >> 20, a.carve.how() });
++    held = a;
++}
++
++/// The loan, when TF_GLM_ATTIC=1 claimed one.
++pub fn current() ?*Attic {
++    return held;
++}
++
++/// The loan's bytes, which the plan adds to the room (0 without one).
++pub fn bytes() u64 {
++    return if (held) |a| a.carve.bytes() else 0;
++}
++
++/// Gives the loan back to the daemon; the pool's arena must be gone.
++pub fn close(gpa: std.mem.Allocator) void {
++    const a = held orelse return;
++    a.drop();
++    a.carve.close();
++    gpa.destroy(a);
++    held = null;
++}
++
++// -- tests: a fake VMM range, addresses only --------------------------------------------------------------------------
++
++const G: usize = 2 << 20;
++
++const Fake = struct {
++    var mapped: usize = 0;
++    var maps: usize = 0;
++    var refuse: bool = false;
++    fn create(h: *u64, _: usize, _: *const cuda.arena.Vmm.Prop, _: c_ulonglong) callconv(.c) cuda.abi.Result {
++        if (refuse) return 2;
++        h.* = 1;
++        return 0;
++    }
++    fn release(_: u64) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++    fn map(_: u64, len: usize, _: usize, _: u64, _: c_ulonglong) callconv(.c) cuda.abi.Result {
++        mapped += len;
++        maps += 1;
++        return 0;
++    }
++    fn unmap(_: u64, len: usize) callconv(.c) cuda.abi.Result {
++        mapped -= len;
++        return 0;
++    }
++    fn access(_: u64, _: usize, _: *const anyopaque, _: usize) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++    var next: u64 = 1 << 44; // cuMemAlloc's addresses, far from the range
++    fn alloc(out: *u64, n: usize) callconv(.c) cuda.abi.Result {
++        out.* = next;
++        next += n;
++        return 0;
++    }
++    fn free(_: u64) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++
++    /// A loan of `loan` bytes at 1 TiB, its slice already mapped, `room` more addresses reserved after it.
++    fn attic(d: *cuda.Driver, loan: usize, room: usize) Attic {
++        d.* = undefined;
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        mapped = loan;
++        maps = 0;
++        refuse = false;
++        var api: @FieldType(cuda.arena.Vmm, "api") = undefined;
++        api.create = create;
++        api.release = release;
++        api.map = map;
++        api.unmap = unmap;
++        api.setAccess = @ptrCast(&access);
++        const va: u64 = 1 << 40;
++        const vmm: cuda.arena.Vmm = .{ .lib = undefined, .device = 0, .prop = .{}, .granularity = G, .va = va, .va_len = loan + room, .next = va + loan, .api = api };
++        return .{ .carve = .{ .d = d, .backend = .daemon, .fd = -1, .handle = 0, .host = undefined, .dev = va, .flags = 0, .spans = .{ .size = loan }, .vmm = vmm } };
++    }
++};
++
++test "GLM attic: a pool larger than the loan is one range, the loan first and whole granules after it" {
++    const page: u64 = 3565568; // GLM-5.3-Flash fp8 with the MTP head: 512 rows of 6,964 bytes
++    const loan: usize = 2044 << 20;
++    const s = split(1747 * page, page, loan, G);
++    try std.testing.expectEqual(@as(usize, 601), s.loan_pages); // floor(2044 MiB / page)
++    try std.testing.expectEqual(@as(usize, 1146), s.ram_pages);
++    try std.testing.expect(s.tail >= 1747 * page - loan and s.tail - (1747 * page - loan) < G and s.tail % G == 0);
++    const small = split(100 * page, page, loan, G); // all inside: nothing mapped after
++    try std.testing.expectEqual(Split{ .loan_pages = 100, .ram_pages = 0, .tail = 0 }, small);
++    try std.testing.expectEqual(Split{ .loan_pages = 0, .ram_pages = 0, .tail = 0 }, split(0, page, loan, G));
++}
++
++test "GLM attic: only the bytes past the loan count as device memory, and they go back on drop" {
++    var d: cuda.Driver = undefined;
++    var a = Fake.attic(&d, 8 * G, 64 * G);
++    const page: u64 = 3 * G / 2;
++    const before = cuda.memory.usage(false).device;
++    var arena = try a.arena(10 * page, page); // 15 granules: 8 in the loan, 7 after
++    try std.testing.expectEqual(a.carve.dev, arena.ptr);
++    try std.testing.expect(arena.borrowed);
++    try std.testing.expectEqual(@as(usize, 7 * G), a.tail.?.len);
++    try std.testing.expectEqual(a.carve.dev + 8 * G, a.tail.?.ptr); // right after the loan: one run of addresses
++    try std.testing.expectEqual(before + 7 * G, cuda.memory.usage(false).device);
++    try std.testing.expectEqual(@as(usize, 15 * G), Fake.mapped);
++    try std.testing.expectError(error.GlmAtticInUse, a.arena(page, page));
++    arena.free(); // borrowed: the loan is not freed with it
++    a.drop();
++    try std.testing.expectEqual(before, cuda.memory.usage(false).device);
++    try std.testing.expectEqual(@as(usize, 8 * G), Fake.mapped); // the slice stays mapped until close
++    try std.testing.expectEqual(@as(usize, 0), a.carve.tail);
++    _ = try a.arena(10 * page, page); // the same addresses again
++    try std.testing.expectEqual(a.carve.dev + 8 * G, a.tail.?.ptr);
++    a.drop();
++}
++
++test "GLM attic: a pool inside the loan maps nothing after it" {
++    var d: cuda.Driver = undefined;
++    var a = Fake.attic(&d, 8 * G, 64 * G);
++    const before = cuda.memory.usage(false).device;
++    const arena = try a.arena(5 * G, G);
++    try std.testing.expectEqual(@as(usize, 5 * G), arena.len);
++    try std.testing.expect(a.tail == null);
++    try std.testing.expectEqual(@as(usize, 0), Fake.maps);
++    try std.testing.expectEqual(before, cuda.memory.usage(false).device);
++    a.drop();
++}
++
++test "GLM attic: a tail the driver or the reserved range refuses stops the pool, with nothing left counted" {
++    var d: cuda.Driver = undefined;
++    var a = Fake.attic(&d, 8 * G, 4 * G);
++    const before = cuda.memory.usage(false).device;
++    try std.testing.expectError(error.GlmAtticTail, a.arena(16 * G, G)); // 8 granules past a room of 4
++    try std.testing.expectEqual(before, cuda.memory.usage(false).device);
++    try std.testing.expect(a.tail == null);
++    Fake.refuse = true; // cuMemCreate fails
++    try std.testing.expectError(error.GlmAtticTail, a.arena(10 * G, G));
++    try std.testing.expectEqual(before, cuda.memory.usage(false).device);
++    try std.testing.expectEqual(@as(usize, 8 * G), Fake.mapped);
++}
++
++test "GLM attic: one rank, KV pages on the device, and a daemon's slice" {
++    try std.testing.expectEqual(@as(?[]const u8, null), refusal(1, true, false, .daemon));
++    try std.testing.expect(refusal(2, true, false, .daemon) != null);
++    try std.testing.expect(refusal(1, false, false, .daemon) != null);
++    try std.testing.expect(refusal(1, true, true, .daemon) != null);
++    try std.testing.expect(refusal(1, true, false, .drm) != null);
++}
++
++test "GLM attic: off unless TF_GLM_ATTIC=1" {
++    try std.testing.expect(!try wanted()); // the test process does not set it
++    try std.testing.expectEqual(@as(?*Attic, null), current());
++    try std.testing.expectEqual(@as(u64, 0), bytes());
++}
+diff --git a/zig/src/families/glm/cuda_env_test.zig b/zig/src/families/glm/cuda_env_test.zig
+index d2f08502b9..4bd2f088ad 100644
+--- a/zig/src/families/glm/cuda_env_test.zig
++++ b/zig/src/families/glm/cuda_env_test.zig
+@@ -38,6 +38,7 @@ const switches = [_]Name{
+     .{ .name = "TF_GLM_MTP_CHAIN" },
+     .{ .name = "TF_GLM_DSA_COLUMNS" },
+     .{ .name = "TF_GLM_TFQ3_GROUPED_MOE" },
++    .{ .name = "TF_GLM_ATTIC" },
+ };
+ const counts = [_][:0]const u8{ "TF_GLM_DFLASH2_LOG", "TF_GLM_DFLASH_MAX_CTX" };
+ const reals = [_][:0]const u8{"TF_GLM_DRAFT_CONFIDENCE"};
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 57d0828cdc..a0c4caae1e 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -86,6 +86,7 @@ pub const Loaded = struct {
+     engine_paged: bool = false, // with a layout, the engine's own sequence takes pages too: the plan sets a window aside
+     host_snaps: bool = false, // TF_GLM_HOST_CACHE: kept states in pinned host memory, --prompt-cache-gib of it
+     witness_ranks: ?WitnessRanks = null, // rank 0: every rank on its host and folder (cuda_witness.agree); null: not
++    carved_bytes: u64 = 0, // TF_GLM_ATTIC=1: the loan the KV pool starts in, which the plan adds to the room
+ };
+ 
+ /// The ranks' gathered facts the execution witness binds, and how many there are.
+@@ -246,6 +247,8 @@ fn openRank(a: StartArgs, set: ranks.Settings) !Loaded {
+     if (a.share > 0 and !set.pages) return error.GlmShareNeedsPages;
+     if (@import("cuda_kv_host.zig").onHost() and !set.pages) return error.GlmKvHostNeedsPages;
+     try startup.sharing(set.kv_split, a.share);
++    try @import("cuda_attic.zig").open(gpa, ctx.d, p.world, set.pages); // TF_GLM_ATTIC=1: before the weights and admission
++    errdefer @import("cuda_attic.zig").close(gpa);
+     cuda.memory_receipt.emit(@intCast(p.rank), .load_begin, true); // the four phases tools/memory_receipts.py reads
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+@@ -405,6 +408,7 @@ fn finishRank(a: OpenArgs) !Loaded {
+         .engine_paged = set.pages,
+         .host_snaps = try snapshots.pages.onHost(),
+         .witness_ranks = if (peers) |d| .{ .peers = d, .world = p.world } else null,
++        .carved_bytes = @import("cuda_attic.zig").bytes(),
+     };
+ }
+ 
+@@ -529,6 +533,7 @@ fn release(own: *Owned) void {
+     if (own.e.images) |v| v.deinit();
+     own.e.deinit();
+     own.group.close();
++    @import("cuda_attic.zig").close(own.gpa); // after the pool's arena: the loan goes back to the daemon
+     if (own.benchmark_group) |b| own.gpa.free(b);
+     own.gpa.destroy(own);
+ }
+@@ -536,6 +541,8 @@ fn release(own: *Owned) void {
+ /// The server's words for this family's refusals.
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
++        error.GlmAtticRefused => "TF_GLM_ATTIC=1 could not hold the KV pool in the display carveout (the log names why): fix it, or unset TF_GLM_ATTIC",
++        error.GlmAtticTail => "TF_GLM_ATTIC=1 could not map the KV pages past the loan right after it: unset TF_GLM_ATTIC",
+         error.BadRoceCap => "TF_ROCE_MAX_KB: give an integer from 1 through 4194303 KiB, or unset it for 4096 KiB",
+         error.NoRank => "GLM-5.3-Flash runs at TP over hosts: launch every host with --tp and a --rank below it (--tp 1: one GPU, with TF_GLM_LAYERS for a thin model)",
+         error.NoCommId => "GLM-5.3-Flash's ranks meet over NCCL: above one rank, give --master (rank 0's address) or set NCCL_COMM_ID to rank 0's address:port on every host",
+diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
+index 9f19dac5d6..673d36764d 100644
+--- a/zig/src/families/glm/cuda_pages.zig
++++ b/zig/src/families/glm/cuda_pages.zig
+@@ -8,6 +8,7 @@ const state = @import("cuda_state.zig");
+ const types = @import("cuda_engine_types.zig");
+ const Engine = @import("cuda_engine.zig").Engine;
+ const kv_host = @import("cuda_kv_host.zig");
++const attic_mod = @import("cuda_attic.zig");
+ 
+ /// Table entries a sequence of `capacity` rows takes.
+ pub fn tableLen(capacity: usize) usize {
+@@ -91,6 +92,7 @@ pub const Pages = struct {
+     shared: ?kv_host.SharedPages = null, // TF_GLM_KV_HOST_SHARED: the same, one copy for the ranks on this host
+     host_ptr: u64 = 0,
+     pk_arena: ?cuda.DeviceBuffer = null, // TF_GLM_KV_HOST: the pooled keys' device pages
++    attic: ?*attic_mod.Attic = null, // TF_GLM_ATTIC=1: `arena` starts in the display carveout's loan
+     leases: []kv.Lease, // slot i's: rank 0's lease, or the ids another rank mapped
+     used: []bool,
+     leader: bool,
+@@ -112,8 +114,14 @@ pub const Pages = struct {
+         p.* = .{ .gpa = gpa, .e = e, .layout = l, .page = page, .pool = try kv.Pool.initClasses(gpa, pages, page, l.classes), .arena = null, .leases = &.{}, .used = &.{}, .leader = leader, .poison = poisoned() };
+         errdefer p.pool.deinit();
+         const host = kv_host.onHost() and pages > 0;
+-        if (pages > 0 and !host) p.arena = try cuda.DeviceBuffer.alloc(e.d, pages * page);
++        if (pages > 0 and !host) {
++            if (attic_mod.current()) |a| {
++                p.arena = try a.arena(pages * page, page);
++                p.attic = a;
++            } else p.arena = try cuda.DeviceBuffer.alloc(e.d, pages * page);
++        }
+         errdefer if (p.arena) |*a| a.free();
++        errdefer if (p.attic) |a| a.drop();
+         if (host) {
+             if (kv_host.shared()) {
+                 p.shared = try kv_host.SharedPages.open(e.d, pages * page, leader, e.share.world);
+@@ -208,6 +216,7 @@ pub const Pages = struct {
+         p.gpa.free(p.leases);
+         p.gpa.free(p.used);
+         if (p.arena) |*a| a.free();
++        if (p.attic) |a| a.drop();
+         if (p.host) |*h| h.free();
+         if (p.shared) |*h| h.close();
+         if (p.pk_arena) |*a| a.free();
+diff --git a/zig/src/platform/environment_glm_rules.zig b/zig/src/platform/environment_glm_rules.zig
+index a1f676a432..cab2c443f1 100644
+--- a/zig/src/platform/environment_glm_rules.zig
++++ b/zig/src/platform/environment_glm_rules.zig
+@@ -12,4 +12,5 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_TFQ3_GROUPED_MOE", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; 1 loads the opt-in TFQ3 grouped MoE, fused SwiGLU and PDL prefill image for GLM and Flash Next on CUDA)" },
+     .{ .name = "TF_GLM_PROMPT_MANY", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_MULTI_FILL", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_GLM_ATTIC", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; 1 starts the KV page pool in a lending daemon's display-memory slice, from TF_CUDA_CARVEOUT_SOURCE=daemon and its socket, key and MiB)" },
+ };
