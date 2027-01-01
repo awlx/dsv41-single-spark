@@ -101,7 +101,7 @@ if [[ -n "${SERVE_SCRIPT:-}" ]]; then
   NEEDS_CMD="$(mktemp)"
   trap 'rm -f "$NEEDS_CMD"' EXIT
   printf '#!/bin/sh\nexec "%s" aot-needs "%s" "%s"\n' \
-    "$ROOT/bin/tf-dsv41-assets" "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json" > "$NEEDS_CMD"
+    "${ASSETS_BIN:-$ROOT/bin/tf-dsv41-assets}" "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json" > "$NEEDS_CMD"
   chmod +x "$NEEDS_CMD"
   DSV41_BIN="$NEEDS_CMD" TF_DSV41_ASSETS="$ASSETS_DIR" TF_DSV41_CONTEXT="$CONTEXT" bash "$SERVE_SCRIPT"
 else
@@ -164,8 +164,20 @@ TF_DSV41_BIAS_VL=1 \
 TF_DSV41_SAMPLING=1 \
 TF_DSV41_GRAMMAR=1 \
 TF_DSV41_GRAPHS=0 \
-  "$ROOT/bin/tf-dsv41-assets" aot-needs "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json"
+  "${ASSETS_BIN:-$ROOT/bin/tf-dsv41-assets}" aot-needs "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json"
 fi
+
+# A short last prompt segment can use _dtopk when decode uses _dtopk_b. Add the missing variants.
+"$PYTHON" - "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs.json" <<'PY'
+import json, sys
+sigs, path = json.load(open(sys.argv[1]))["kernels"], sys.argv[2]
+plan = json.load(open(path))
+have = [k for k in plan["kernels"] if k["fn"] == "_dtopk"]
+for k in [k for k in plan["kernels"] if k["fn"] == "_dtopk_b"]:
+    if not any(p["consts"] == k["consts"] and p["runtime"] == k["runtime"] for p in have):
+        plan["kernels"].append(dict(k, fn="_dtopk", function=sigs["_dtopk"][0]["function"], launches=0))
+json.dump(plan, open(path, "w"), indent=1)
+PY
 
 "$PYTHON" "$TOOLS_DIR/triton_fill.py" compile \
   --py "$REF_DIR/src" \

@@ -1,20 +1,21 @@
 # DeepSeek-V4.1-Flash-1214 on one DGX Spark with TensorFold
 
 This guide sets up **DeepSeek-V4.1-Flash-1214** (763B MoE) on **one** NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified
-memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold) v1.4.7 with the [TP=1 patch set](patches-v147/).
-Select one of two models. Both use the same engine build.
+memory) using [ashhart/TensorFold](https://github.com/ashhart/TensorFold). Select one of two models.
+Each model has its own engine build.
 
 | | 1.55 bpw (recommended) | 2.92 bpw |
 |---|---|---|
 | Model | [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark) | [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) |
+| Engine | TensorFold v1.5.2 with [`patches-v152`](patches-v152/) | TensorFold v1.4.7 with [`patches-v147`](patches-v147/) |
 | Start script | `serve-dsv41-155.sh` | `serve-dsv41.sh` |
 | Experts | All in RAM | RAM cache, the rest streams from NVMe |
 | Engram | Streams from NVMe | Streams from NVMe |
 | Context | 4 slots share 1M tokens, up to 1M per request | 4 slots share 1M tokens, up to 262K per request |
-| Code / prose | **76.2 / 35.0 tok/s** | 27.7 / 17.4 tok/s |
-| Four requests | **82.8 tok/s** | 35.4 tok/s |
-| Prefill, about 59K tokens | **1,905 tok/s** | 1,269 tok/s |
-| BenchLoop 0.2.3 quality | 84.6 | 84.5 to 86.1 |
+| Code / prose | **75.9 / 37.8 tok/s** | 27.7 / 17.4 tok/s |
+| Four requests | **84.3 tok/s** | 35.4 tok/s |
+| Prefill, about 59K tokens | **2,627 tok/s** | 1,269 tok/s |
+| BenchLoop 0.2.3 quality | 85.8 | 84.5 to 86.1 |
 | Disk space | About 300 GiB | About 600 GiB |
 | `spark-attic` | Required | Optional |
 
@@ -46,7 +47,7 @@ Read this first:
 - One NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory) with a fast PCIe Gen4/Gen5 NVMe SSD (~5+ GB/s read).
 - Disk space for 2.92 bpw: ~600 GiB free (~199 GiB EXL3 checkpoint + ~184 GiB packed `experts.nvme` + ~189 GiB packed Engram shards; raw Engram safetensors can be deleted after packing).
 - Disk space for 1.55 bpw: ~300 GiB (~109 GiB checkpoint + ~189 GiB packed Engram shards). Packing needs ~189 GiB more for the raw Engram shards.
-- For 1.55 bpw: no desktop session and no other GPU process. About 4 GiB of memory stays free.
+- For 1.55 bpw: no desktop session and no other GPU process. About 3.4 GiB of memory stays free with a prompt of 856K tokens. Sessions use up to 32 GiB more disk space.
 - Build tools: Zig **0.17.0** (aarch64 Linux), CUDA 13 toolkit (`nvcc`), NCCL 2 (`libnccl.so.2`), `git`, `python3` with `torch` and `triton` (for the one-time `rope.bin` / Triton AOT asset step).
 - Optional: xgrammar **v0.2.8** (`libtfgrammar.so`) for structured output and required tool calls; libjpeg-turbo `3.1.4.1` and libwebp `1.6.0` for JPEG/WebP vision inputs; `spark-attic` display carveout daemon (+2,044 MiB device memory for the 1.75 GiB KV pool).
 
@@ -54,9 +55,10 @@ Read this first:
 
 | File | Purpose |
 |---|---|
-| `patches-v147/dsv41-tp1-nvme.patch` | Combined engine patch with CUDA kernels, Engram I/O, scheduling, vision and cancellation handling |
-| `patches-v147/expert_slab.zig` | NVMe expert cache |
-| `patches-v147/forward_prefill_lm.zig` | Layer-major prefill |
+| `patches-v152/dsv41-tp1.patch` | Combined engine patch for 1.55 bpw on TensorFold v1.5.2. It includes the cache metrics |
+| `patches-v147/dsv41-tp1-nvme.patch` | Combined engine patch for 2.92 bpw on TensorFold v1.4.7 |
+| `patches-v147/expert_slab.zig` | NVMe expert cache for 2.92 bpw |
+| `patches-v147/forward_prefill_lm.zig` | Layer-major prefill for 2.92 bpw |
 | `results-155.json`, `results.json` | Measurements for 1.55 bpw and 2.92 bpw |
 | `generate-assets-tp1.sh` | Self-contained TP=1 generator for `engram-token-map.bin`, `rope.bin`, `sigs.json`, `needs.json`, and all `sm_121` Triton AOT cubins (`aot/`) |
 | `pfdense-table.json` | Tuned `sm_121` `pfdense` dispatch table |
@@ -66,7 +68,32 @@ Read this first:
 
 ## 4. Build
 
-Start in the root of this recipe repository. Use a clean checkout. Do not combine patch sets.
+Start in the root of this recipe repository. Use a clean checkout for each engine. Do not combine patch sets.
+
+### 4.1 Engine for 1.55 bpw
+
+```bash
+set -eu
+export RECIPE="$PWD/deepseek-v4.1-flash"
+export ROOT="$HOME/tf-dsv41"
+mkdir -p "$ROOT/bin" "$ROOT/lib" "$ROOT/models" "$ROOT/engram-packed-1214" "$ROOT/assets-tp1-155"
+cd "$ROOT"
+
+git clone --depth 1 --branch v1.5.2 https://github.com/ashhart/TensorFold.git upstream-152
+cd upstream-152
+git rev-parse HEAD   # must print ea1914d9bf12d249b41dd6287c3b4cf2756497a2
+git apply --index "$RECIPE/patches-v152/dsv41-tp1.patch"
+
+zig build test-dsv41-draft test-dsv41-cuda-host test-lane-status-host test-dsv41-env-host -j1
+zig build dsv41-serve emit-dsv41-catalog -Dsm=121 -Doptimize=ReleaseSafe \
+  -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
+  --prefix "$ROOT/out-155" -j4
+zig build dsv41-assets dsv41-engram-pack -Doptimize=ReleaseSafe --prefix "$ROOT/out-155" -j4
+ln -sfn "$ROOT/out-155/bin" "$ROOT/bin-155"
+cp "$ROOT/out-155/bin/"tf-dsv41-* "$ROOT/bin/"
+```
+
+### 4.2 Engine for 2.92 bpw
 
 ```bash
 set -eu
@@ -151,7 +178,8 @@ chmod +x generate-assets-tp1.sh
 mkdir -p "$ROOT/assets-tp1-155"
 cp pfdense-table.json "$ROOT/assets-tp1-155/"
 ROOT="$ROOT" MODEL_DIR="$ROOT/models/dsv41-1214-mia-1.55bpw" ASSETS_DIR="$ROOT/assets-tp1-155" \
-  TF_DSV41_CONTEXT=1048576 SERVE_SCRIPT="$RECIPE/serve-dsv41-155.sh" ./generate-assets-tp1.sh
+  ASSETS_BIN="$ROOT/bin-155/tf-dsv41-assets" TF_DSV41_CONTEXT=1048576 \
+  SERVE_SCRIPT="$RECIPE/serve-dsv41-155.sh" ./generate-assets-tp1.sh
 
 # 2.92 bpw, 262K context
 cp pfdense-table.json "$ROOT/assets-tp1/"
@@ -210,21 +238,21 @@ Decode uses the mean of three 512-token runs at temperature 0 with thinking off.
 
 | Target | Actual tokens | First token | Prefill (tok/s) |
 |---|---:|---:|---:|
-| 2K | 1,840 | 1.5 s | 1,243 |
-| 8K | 7,328 | 4.3 s | 1,722 |
-| 16K | 14,685 | 8.0 s | 1,843 |
-| 32K | 29,381 | 15.3 s | 1,921 |
-| 64K | 58,834 | 30.9 s | 1,905 |
+| 2K | 1,862 | 1.5 s | 1,284 |
+| 8K | 7,421 | 4.4 s | 1,686 |
+| 16K | 14,623 | 6.9 s | 2,130 |
+| 32K | 29,602 | 11.8 s | 2,517 |
+| 64K | 58,987 | 22.5 s | 2,627 |
 
 | Streams | Total tok/s | Mean tok/s per request |
 |---|---:|---:|
-| 1 | 33.1 | 33.1 |
-| 2 | 53.3 | 26.7 |
-| 4 | 82.8 | 20.8 |
+| 1 | 36.6 | 36.6 |
+| 2 | 56.3 | 28.9 |
+| 4 | 84.3 | 21.6 |
 
-The reliability test passed. A prompt of 855,762 tokens took 649 s and gave the correct answer.
-The lowest free memory was 3.8 GiB. One request near 1M tokens uses the full KV pool. Other requests then wait.
-BenchLoop 0.2.3 quality was 84.6 in two runs at 262K context.
+The reliability test passed. A prompt of 855,762 tokens took 516 s and gave the correct answer.
+The lowest free memory was 3.4 GiB. One request near 1M tokens uses the full KV pool. Other requests then wait.
+BenchLoop 0.2.3 quality was 85.8 in two runs.
 
 ### 2.92 bpw, 262K context
 
@@ -250,7 +278,21 @@ Concurrent 512-token essays, including time to first token:
 | 2 | 24.4 | 12.3 |
 | 4 | 35.4 | 9.0 |
 
-## 8. Key settings for 2.92 bpw
+## 8. Key settings
+
+### 1.55 bpw
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `TF_DSV41_PREFILL_ROWS` | `2048` | Prompt rows in each segment. Generate the assets again after a change |
+| `TF_DSV41_GRAPHS_MAX`, `TF_DSV41_DRAFT_GRAPHS_MAX` | `12`, `8` | CUDA graphs that stay in memory. Lower values use less memory |
+| `TF_DSV41_ENGRAM_CACHE` | `131072` | Engram rows for each layer that stay in RAM |
+| `TF_DSV41_SESSION_DISK`, `TF_DSV41_SESSION_DISK_GIB` | `$ROOT/sessions-155`, `32` | NVMe storage for prompt sessions. The directory contains prompt data. Keep it private |
+| `TF_DSV41_DS_HEAD_Q` | `3` | 3-bit draft head. It only proposes tokens. The full model checks each token |
+| `TF_DSV41_GM_FP8`, `TF_DSV41_GM_FP8_DN` | `1`, `1` | FP8 kernels for prompt experts |
+| `TF_DSV41_VISION_MAX_IMAGES` | `32` | Maximum images per request |
+
+### 2.92 bpw
 
 | Setting | Default | Purpose |
 |---|---|---|
@@ -275,7 +317,7 @@ Concurrent 512-token essays, including time to first token:
 
 | Symptom | Action |
 |---|---|
-| Patches fail to apply | Check out exact upstream commit `beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082` |
+| Patches fail to apply | Use commit `ea1914d9bf12d249b41dd6287c3b4cf2756497a2` for `patches-v152` and `beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082` for `patches-v147` |
 | First boot takes several minutes | Normal once: `expert_slab` packs `experts.nvme` (~184 GiB) on first start; subsequent boots warm-preload in ~16 s |
 | 1.55 bpw does not start or runs out of memory | Start `spark-attic`. Stop the desktop session and other GPU processes. Run `echo 1 > /proc/sys/vm/compact_memory` as root. If necessary, set `TF_DSV41_CONTEXT=262144` |
 | Low `MemAvailable` during long prefills with 2.92 bpw | Lower `TF_DSV41_EXPERT_CACHE_GIB` (e.g., `84` without display carveout) |
