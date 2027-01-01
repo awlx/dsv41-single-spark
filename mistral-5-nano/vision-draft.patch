@@ -1,0 +1,758 @@
+diff --git a/zig/kernels/cuda/m5_kernels.cu b/zig/kernels/cuda/m5_kernels.cu
+index c3af881e..5cacacfe 100644
+--- a/zig/kernels/cuda/m5_kernels.cu
++++ b/zig/kernels/cuda/m5_kernels.cu
+@@ -8515,3 +8515,5 @@ extern "C" __global__ void m5_gather_rows_bf16(
+ #include "s8-decode.cuh"
+ #include "s9.cuh"
+ #include "s9-draft.cuh"
++#include "s10.cuh"
++#include "s10-vision.cuh"
+diff --git a/zig/kernels/cuda/s10-vision.cuh b/zig/kernels/cuda/s10-vision.cuh
+new file mode 100644
+index 00000000..0a704d70
+--- /dev/null
++++ b/zig/kernels/cuda/s10-vision.cuh
+@@ -0,0 +1,323 @@
++// SPDX-License-Identifier: Apache-2.0
++// Image encoder attention on Tensor Cores: 64 queries x 32 keys per tile, BF16
++// inputs, FP32 online softmax. Adapted from MiaAI-Lab's NemoChonk-Engine d791b4d
++// (src/kernels/vision_kernels.cu, Apache-2.0). Q, K and V are separate arrays here.
++#pragma once
++#include <cfloat>
++
++constexpr int VIS_TC_SMEM_BYTES = 64 * 128 * 2 + 2 * 32 * 128 * 2 + 2 * 32 * 128 * 2; // 49,152 B
++
++__device__ __forceinline__ void mma_m16n8k16_bf16_vis(
++    float& c0, float& c1, float& c2, float& c3,
++    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++    uint32_t b0, uint32_t b1)
++{
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++__device__ __forceinline__ void cp_async_cg_16_vis(void* smem_ptr, const void* gmem_ptr, bool pred) {
++    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
++    int src_bytes = pred ? 16 : 0;
++    asm volatile(
++        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
++        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
++}
++
++__device__ __forceinline__ void cp_async_commit_vis() {
++    asm volatile("cp.async.commit_group;\n" ::);
++}
++
++template <int N_WAIT>
++__device__ __forceinline__ void cp_async_wait_vis() {
++    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT));
++}
++
++__device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2_vis(float a, float b) {
++    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
++    return *reinterpret_cast<const uint32_t*>(&v);
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void nano_attention_tc(
++    const __nv_bfloat16* __restrict__ q_in, const __nv_bfloat16* __restrict__ k_in,
++    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ out, int N_p)
++{
++    constexpr int BQ = 64;
++    constexpr int BK = 32;
++    constexpr int HD = 128;
++    constexpr float SCALE = 0.08838834764831845f; // 1 / sqrt(128)
++
++    int q_base = blockIdx.x * BQ;
++    int h      = blockIdx.y;
++    if (q_base >= N_p) return;
++
++    constexpr int D = 2048;
++
++    __shared__ __align__(16) uint8_t smem[VIS_TC_SMEM_BYTES];
++    uint8_t* s_Q = smem;                     // 16,384 B: [64][256B] XOR-swizzled
++    uint8_t* s_K = s_Q + 64 * 256;           // 16,384 B: [2][32][256B]
++    uint8_t* s_V = s_K + 2 * 32 * 256;       // 16,384 B: [2][32][256B]
++
++    int tid  = threadIdx.x; // 0..127
++    int warp = tid >> 5;    // 0..3
++    int lane = tid & 31;    // 0..31
++    int g    = lane >> 2;   // 0..7
++    int r    = lane & 3;    // 0..3
++
++    // Load Q[64, 128] BF16 (16,384 B = 1,024 x 16B = 8 x 16B per thread) into XOR-swizzled s_Q
++    // Each row = 256 B = 16 chunks of 16B (c16 = 0..15). Swizzle low 3 bits of c16 with (row & 7):
++    //   phys_c16 = c16 ^ (row & 7) -> 100% 16B aligned, 0 bank conflicts across g=0..7
++    #pragma unroll
++    for (int it = 0; it < 8; ++it) {
++        int ch  = it * 128 + tid; // 0..1023
++        int qi  = ch >> 4;        // 0..63
++        int c16 = ch & 15;        // 0..15
++        int q_abs = q_base + qi;
++        uint8_t* dst = s_Q + (qi << 8) + ((c16 ^ (qi & 7)) << 4);
++        if (q_abs < N_p) {
++            const uint8_t* src = reinterpret_cast<const uint8_t*>(
++                q_in + static_cast<int64_t>(q_abs) * D + h * HD) + (c16 << 4);
++            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
++        } else {
++            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
++        }
++    }
++
++    auto issue_kv_tile = [&](int stage, int k_base) {
++        uint8_t* sk_st = s_K + (stage << 13); // stage * 8192
++        uint8_t* sv_st = s_V + (stage << 13);
++        // 32 rows x 16 chunks = 512 x 16B = 4 x 16B per thread for K and 4 for V
++        #pragma unroll
++        for (int it = 0; it < 4; ++it) {
++            int ch  = it * 128 + tid; // 0..511
++            int ki  = ch >> 4;        // 0..31
++            int c16 = ch & 15;        // 0..15
++            int k_abs = k_base + ki;
++            bool ok = (k_abs < N_p);
++            int sw_b = (c16 ^ (ki & 7)) << 4;
++            int64_t row_off = ok ? (static_cast<int64_t>(k_abs) * D + h * HD) : 0;
++            const uint8_t* k_src = reinterpret_cast<const uint8_t*>(k_in + row_off) + (c16 << 4);
++            const uint8_t* v_src = reinterpret_cast<const uint8_t*>(v_in + row_off) + (c16 << 4);
++            cp_async_cg_16_vis(sk_st + (ki << 8) + sw_b, k_src, ok);
++            cp_async_cg_16_vis(sv_st + (ki << 8) + sw_b, v_src, ok);
++        }
++    };
++
++    float m_i0 = -FLT_MAX, m_i1 = -FLT_MAX;
++    float l_i0 = 0.0f,     l_i1 = 0.0f;
++    float o_acc[16][4];
++    #pragma unroll
++    for (int nt = 0; nt < 16; ++nt) {
++        o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
++    }
++
++    int num_ktiles = (N_p + BK - 1) / BK;
++    issue_kv_tile(0, 0);
++    cp_async_commit_vis();
++    __syncthreads();
++
++    const int sw_g = (g << 4);
++    const uint8_t* q0_ptr = s_Q + ((warp * 16 + g) << 8);
++    const uint8_t* q1_ptr = s_Q + ((warp * 16 + g + 8) << 8);
++
++    for (int kt = 0; kt < num_ktiles; ++kt) {
++        int cur = kt & 1;
++        int nxt = cur ^ 1;
++        if (kt + 1 < num_ktiles) {
++            issue_kv_tile(nxt, (kt + 1) * BK);
++            cp_async_commit_vis();
++            cp_async_wait_vis<1>();
++        } else {
++            cp_async_wait_vis<0>();
++        }
++        __syncthreads();
++
++        const uint8_t* sk_cur = s_K + (cur << 13);
++        const uint8_t* sv_cur = s_V + (cur << 13);
++
++        // Phase 1: S[16, 32] = Q[16, 128] * K[32, 128]^T (4 N-tiles of 8!)
++        float s0_0 = 0.f, s0_1 = 0.f, s0_2 = 0.f, s0_3 = 0.f;
++        float s1_0 = 0.f, s1_1 = 0.f, s1_2 = 0.f, s1_3 = 0.f;
++        float s2_0 = 0.f, s2_1 = 0.f, s2_2 = 0.f, s2_3 = 0.f;
++        float s3_0 = 0.f, s3_1 = 0.f, s3_2 = 0.f, s3_3 = 0.f;
++
++        const uint8_t* k0_ptr = sk_cur + ((0 + g) << 8);
++        const uint8_t* k1_ptr = sk_cur + ((8 + g) << 8);
++        const uint8_t* k2_ptr = sk_cur + ((16 + g) << 8);
++        const uint8_t* k3_ptr = sk_cur + ((24 + g) << 8);
++
++        #pragma unroll
++        for (int ks = 0; ks < 8; ++ks) {
++            int off0 = (ks * 32 + 4 * r) ^ sw_g;
++            int off1 = (ks * 32 + 16 + 4 * r) ^ sw_g;
++            uint32_t a0 = *reinterpret_cast<const uint32_t*>(q0_ptr + off0);
++            uint32_t a1 = *reinterpret_cast<const uint32_t*>(q1_ptr + off0);
++            uint32_t a2 = *reinterpret_cast<const uint32_t*>(q0_ptr + off1);
++            uint32_t a3 = *reinterpret_cast<const uint32_t*>(q1_ptr + off1);
++
++            uint32_t b0, b1;
++            b0 = *reinterpret_cast<const uint32_t*>(k0_ptr + off0);
++            b1 = *reinterpret_cast<const uint32_t*>(k0_ptr + off1);
++            mma_m16n8k16_bf16_vis(s0_0, s0_1, s0_2, s0_3, a0, a1, a2, a3, b0, b1);
++
++            b0 = *reinterpret_cast<const uint32_t*>(k1_ptr + off0);
++            b1 = *reinterpret_cast<const uint32_t*>(k1_ptr + off1);
++            mma_m16n8k16_bf16_vis(s1_0, s1_1, s1_2, s1_3, a0, a1, a2, a3, b0, b1);
++
++            b0 = *reinterpret_cast<const uint32_t*>(k2_ptr + off0);
++            b1 = *reinterpret_cast<const uint32_t*>(k2_ptr + off1);
++            mma_m16n8k16_bf16_vis(s2_0, s2_1, s2_2, s2_3, a0, a1, a2, a3, b0, b1);
++
++            b0 = *reinterpret_cast<const uint32_t*>(k3_ptr + off0);
++            b1 = *reinterpret_cast<const uint32_t*>(k3_ptr + off1);
++            mma_m16n8k16_bf16_vis(s3_0, s3_1, s3_2, s3_3, a0, a1, a2, a3, b0, b1);
++        }
++
++        // Scale & mask out-of-bounds keys (>= N_p)
++        int kb = kt * BK;
++        int j0a = kb + 0  + 2 * r, j0b = j0a + 1;
++        int j1a = kb + 8  + 2 * r, j1b = j1a + 1;
++        int j2a = kb + 16 + 2 * r, j2b = j2a + 1;
++        int j3a = kb + 24 + 2 * r, j3b = j3a + 1;
++
++        s0_0 = (j0a < N_p) ? (s0_0 * SCALE) : -FLT_MAX;
++        s0_1 = (j0b < N_p) ? (s0_1 * SCALE) : -FLT_MAX;
++        s0_2 = (j0a < N_p) ? (s0_2 * SCALE) : -FLT_MAX;
++        s0_3 = (j0b < N_p) ? (s0_3 * SCALE) : -FLT_MAX;
++
++        s1_0 = (j1a < N_p) ? (s1_0 * SCALE) : -FLT_MAX;
++        s1_1 = (j1b < N_p) ? (s1_1 * SCALE) : -FLT_MAX;
++        s1_2 = (j1a < N_p) ? (s1_2 * SCALE) : -FLT_MAX;
++        s1_3 = (j1b < N_p) ? (s1_3 * SCALE) : -FLT_MAX;
++
++        s2_0 = (j2a < N_p) ? (s2_0 * SCALE) : -FLT_MAX;
++        s2_1 = (j2b < N_p) ? (s2_1 * SCALE) : -FLT_MAX;
++        s2_2 = (j2a < N_p) ? (s2_2 * SCALE) : -FLT_MAX;
++        s2_3 = (j2b < N_p) ? (s2_3 * SCALE) : -FLT_MAX;
++
++        s3_0 = (j3a < N_p) ? (s3_0 * SCALE) : -FLT_MAX;
++        s3_1 = (j3b < N_p) ? (s3_1 * SCALE) : -FLT_MAX;
++        s3_2 = (j3a < N_p) ? (s3_2 * SCALE) : -FLT_MAX;
++        s3_3 = (j3b < N_p) ? (s3_3 * SCALE) : -FLT_MAX;
++
++        // Phase 2: Register-Resident Online Softmax (4-lane warp reduction across r=0..3!)
++        float mt0 = fmaxf(fmaxf(fmaxf(s0_0, s0_1), fmaxf(s1_0, s1_1)),
++                          fmaxf(fmaxf(s2_0, s2_1), fmaxf(s3_0, s3_1)));
++        mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 1));
++        mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 2));
++        float m_new0 = fmaxf(m_i0, mt0);
++        float alpha0 = (m_i0 == -FLT_MAX) ? 0.0f : expf(m_i0 - m_new0);
++
++        float mt1 = fmaxf(fmaxf(fmaxf(s0_2, s0_3), fmaxf(s1_2, s1_3)),
++                          fmaxf(fmaxf(s2_2, s2_3), fmaxf(s3_2, s3_3)));
++        mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 1));
++        mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 2));
++        float m_new1 = fmaxf(m_i1, mt1);
++        float alpha1 = (m_i1 == -FLT_MAX) ? 0.0f : expf(m_i1 - m_new1);
++
++        float p0_0 = (s0_0 == -FLT_MAX) ? 0.f : expf(s0_0 - m_new0);
++        float p0_1 = (s0_1 == -FLT_MAX) ? 0.f : expf(s0_1 - m_new0);
++        float p1_0 = (s1_0 == -FLT_MAX) ? 0.f : expf(s1_0 - m_new0);
++        float p1_1 = (s1_1 == -FLT_MAX) ? 0.f : expf(s1_1 - m_new0);
++        float p2_0 = (s2_0 == -FLT_MAX) ? 0.f : expf(s2_0 - m_new0);
++        float p2_1 = (s2_1 == -FLT_MAX) ? 0.f : expf(s2_1 - m_new0);
++        float p3_0 = (s3_0 == -FLT_MAX) ? 0.f : expf(s3_0 - m_new0);
++        float p3_1 = (s3_1 == -FLT_MAX) ? 0.f : expf(s3_1 - m_new0);
++
++        float p0_2 = (s0_2 == -FLT_MAX) ? 0.f : expf(s0_2 - m_new1);
++        float p0_3 = (s0_3 == -FLT_MAX) ? 0.f : expf(s0_3 - m_new1);
++        float p1_2 = (s1_2 == -FLT_MAX) ? 0.f : expf(s1_2 - m_new1);
++        float p1_3 = (s1_3 == -FLT_MAX) ? 0.f : expf(s1_3 - m_new1);
++        float p2_2 = (s2_2 == -FLT_MAX) ? 0.f : expf(s2_2 - m_new1);
++        float p2_3 = (s2_3 == -FLT_MAX) ? 0.f : expf(s2_3 - m_new1);
++        float p3_2 = (s3_2 == -FLT_MAX) ? 0.f : expf(s3_2 - m_new1);
++        float p3_3 = (s3_3 == -FLT_MAX) ? 0.f : expf(s3_3 - m_new1);
++
++        float lt0 = (p0_0 + p0_1) + (p1_0 + p1_1) + (p2_0 + p2_1) + (p3_0 + p3_1);
++        lt0 += __shfl_xor_sync(0xffffffffu, lt0, 1);
++        lt0 += __shfl_xor_sync(0xffffffffu, lt0, 2);
++        l_i0 = l_i0 * alpha0 + lt0;
++        m_i0 = m_new0;
++
++        float lt1 = (p0_2 + p0_3) + (p1_2 + p1_3) + (p2_2 + p2_3) + (p3_2 + p3_3);
++        lt1 += __shfl_xor_sync(0xffffffffu, lt1, 1);
++        lt1 += __shfl_xor_sync(0xffffffffu, lt1, 2);
++        l_i1 = l_i1 * alpha1 + lt1;
++        m_i1 = m_new1;
++
++        uint32_t pa0_0 = pack_f32x2_to_bf16x2_vis(p0_0, p0_1);
++        uint32_t pa1_0 = pack_f32x2_to_bf16x2_vis(p0_2, p0_3);
++        uint32_t pa2_0 = pack_f32x2_to_bf16x2_vis(p1_0, p1_1);
++        uint32_t pa3_0 = pack_f32x2_to_bf16x2_vis(p1_2, p1_3);
++
++        uint32_t pa0_1 = pack_f32x2_to_bf16x2_vis(p2_0, p2_1);
++        uint32_t pa1_1 = pack_f32x2_to_bf16x2_vis(p2_2, p2_3);
++        uint32_t pa2_1 = pack_f32x2_to_bf16x2_vis(p3_0, p3_1);
++        uint32_t pa3_1 = pack_f32x2_to_bf16x2_vis(p3_2, p3_3);
++
++        // Phase 3: Rescale O + accumulate P[16, 32] * V[32, 128] across 16 N-tiles of 8
++        const int r0a = 2 * r,      r0b = r0a + 1;
++        const int r1a = 8 + 2 * r,  r1b = r1a + 1;
++        const int r2a = 16 + 2 * r, r2b = r2a + 1;
++        const int r3a = 24 + 2 * r, r3b = r3a + 1;
++
++        const int sw0a = (r0a & 7) << 4, sw0b = (r0b & 7) << 4;
++        const int sw1a = (r1a & 7) << 4, sw1b = (r1b & 7) << 4;
++        const int sw2a = (r2a & 7) << 4, sw2b = (r2b & 7) << 4;
++        const int sw3a = (r3a & 7) << 4, sw3b = (r3b & 7) << 4;
++
++        #pragma unroll
++        for (int nt = 0; nt < 16; ++nt) {
++            o_acc[nt][0] *= alpha0;
++            o_acc[nt][1] *= alpha0;
++            o_acc[nt][2] *= alpha1;
++            o_acc[nt][3] *= alpha1;
++
++            int col_b = (nt * 8 + g) * 2; // byte offset in 256B V row
++
++            uint16_t v0a = *reinterpret_cast<const uint16_t*>(sv_cur + (r0a << 8) + (col_b ^ sw0a));
++            uint16_t v0b = *reinterpret_cast<const uint16_t*>(sv_cur + (r0b << 8) + (col_b ^ sw0b));
++            uint16_t v1a = *reinterpret_cast<const uint16_t*>(sv_cur + (r1a << 8) + (col_b ^ sw1a));
++            uint16_t v1b = *reinterpret_cast<const uint16_t*>(sv_cur + (r1b << 8) + (col_b ^ sw1b));
++            uint32_t vb0_0 = static_cast<uint32_t>(v0a) | (static_cast<uint32_t>(v0b) << 16);
++            uint32_t vb1_0 = static_cast<uint32_t>(v1a) | (static_cast<uint32_t>(v1b) << 16);
++            mma_m16n8k16_bf16_vis(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
++                                  pa0_0, pa1_0, pa2_0, pa3_0, vb0_0, vb1_0);
++
++            uint16_t v2a = *reinterpret_cast<const uint16_t*>(sv_cur + (r2a << 8) + (col_b ^ sw2a));
++            uint16_t v2b = *reinterpret_cast<const uint16_t*>(sv_cur + (r2b << 8) + (col_b ^ sw2b));
++            uint16_t v3a = *reinterpret_cast<const uint16_t*>(sv_cur + (r3a << 8) + (col_b ^ sw3a));
++            uint16_t v3b = *reinterpret_cast<const uint16_t*>(sv_cur + (r3b << 8) + (col_b ^ sw3b));
++            uint32_t vb0_1 = static_cast<uint32_t>(v2a) | (static_cast<uint32_t>(v2b) << 16);
++            uint32_t vb1_1 = static_cast<uint32_t>(v3a) | (static_cast<uint32_t>(v3b) << 16);
++            mma_m16n8k16_bf16_vis(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
++                                  pa0_1, pa1_1, pa2_1, pa3_1, vb0_1, vb1_1);
++        }
++        __syncthreads();
++    }
++
++    float inv_l0 = (l_i0 > 0.0f) ? (1.0f / l_i0) : 0.0f;
++    float inv_l1 = (l_i1 > 0.0f) ? (1.0f / l_i1) : 0.0f;
++
++    int qa0 = q_base + warp * 16 + g;
++    int qa1 = qa0 + 8;
++    if (qa0 < N_p) {
++        __nv_bfloat16* dst0 = out + static_cast<int64_t>(qa0) * D + h * HD;
++        #pragma unroll
++        for (int nt = 0; nt < 16; ++nt) {
++            *reinterpret_cast<__nv_bfloat162*>(dst0 + nt * 8 + 2 * r) =
++                __floats2bfloat162_rn(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0);
++        }
++    }
++    if (qa1 < N_p) {
++        __nv_bfloat16* dst1 = out + static_cast<int64_t>(qa1) * D + h * HD;
++        #pragma unroll
++        for (int nt = 0; nt < 16; ++nt) {
++            *reinterpret_cast<__nv_bfloat162*>(dst1 + nt * 8 + 2 * r) =
++                __floats2bfloat162_rn(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
++        }
++    }
++}
+diff --git a/zig/kernels/cuda/s10.cuh b/zig/kernels/cuda/s10.cuh
+new file mode 100644
+index 00000000..137e528c
+--- /dev/null
++++ b/zig/kernels/cuda/s10.cuh
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: Apache-2.0
++// Draft head over the full vocabulary. A low-rank copy of the output weights
++// scores every token. The exact output weights then score the best candidates.
++// Drafts are proposals: the target model verifies every one.
++// The two-stage idea is from MiaAI-Lab's NemoChonk-Engine (Apache-2.0).
++#pragma once
++
++constexpr int S10_GROUP = 128;
++
++// One warp per basis row.
++extern "C" __global__ void s10_pca_project(
++    const __nv_bfloat16* X, const __nv_bfloat16* basis, float* out, int rank, int dim) {
++    const int row = blockIdx.x*8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    const auto* x = reinterpret_cast<const uint4*>(X + size_t(blockIdx.y)*dim);
++    const auto* w = reinterpret_cast<const uint4*>(basis + size_t(row)*dim);
++    float sum = 0;
++    for (int i = lane; i < dim/8; i += 32) {
++        const uint4 a = x[i], b = __ldg(w + i);
++        const auto* p = reinterpret_cast<const __nv_bfloat162*>(&a);
++        const auto* q = reinterpret_cast<const __nv_bfloat162*>(&b);
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 u = __bfloat1622float2(p[j]), v = __bfloat1622float2(q[j]);
++            sum += u.x*v.x + u.y*v.y;
++        }
++    }
++    #pragma unroll
++    for (int s = 16; s; s >>= 1) sum += __shfl_xor_sync(~0u, sum, s);
++    if (!lane) out[size_t(blockIdx.y)*rank + row] = sum;
++}
++
++// One warp per group of 128 rows. Row p of the file holds token p/128 + (p%128)*groups,
++// so tokens with similar frequency do not compete in one group.
++template <int B, int R>
++__device__ __forceinline__ void s10_scan(
++    const float* h, const int8_t* codes, const float* scales, int* out, int groups) {
++    const int group = blockIdx.x*8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    constexpr int N = R/32;
++    float q[B][N], best[B];
++    int at[B];
++    #pragma unroll
++    for (int b = 0; b < B; ++b) {
++        #pragma unroll
++        for (int i = 0; i < N; ++i) q[b][i] = h[b*R + lane*N + i];
++        best[b] = -3.4e38f;
++        at[b] = 0;
++    }
++    const size_t first = size_t(group)*S10_GROUP;
++    for (int r = 0; r < S10_GROUP; ++r) {
++        const int8_t* row = codes + (first + r)*R;
++        uint2 w{};
++        if (N == 8) w = __ldg(reinterpret_cast<const uint2*>(row) + lane);
++        else w.x = __ldg(reinterpret_cast<const uint32_t*>(row) + lane);
++        const float scale = __ldg(scales + first + r);
++        float sum[B] = {};
++        #pragma unroll
++        for (int i = 0; i < N; ++i) {
++            const float c = float(int8_t((i < 4 ? w.x : w.y) >> (8*(i & 3))));
++            #pragma unroll
++            for (int b = 0; b < B; ++b) sum[b] += q[b][i]*c;
++        }
++        #pragma unroll
++        for (int b = 0; b < B; ++b) {
++            #pragma unroll
++            for (int s = 16; s; s >>= 1) sum[b] += __shfl_xor_sync(~0u, sum[b], s);
++            sum[b] *= scale;
++            if (sum[b] > best[b]) { best[b] = sum[b]; at[b] = r; }
++        }
++    }
++    if (!lane) for (int b = 0; b < B; ++b) out[b*groups + group] = group + at[b]*groups;
++}
++#define S10_SCAN(R) extern "C" __global__ void s10_pca_scan_##R( \
++    const float* h, const int8_t* codes, const float* scales, int* out, int batch, int groups) { \
++    if (batch == 1) s10_scan<1, R>(h, codes, scales, out, groups); \
++    else if (batch == 2) s10_scan<2, R>(h, codes, scales, out, groups); \
++    else if (batch == 3) s10_scan<3, R>(h, codes, scales, out, groups); \
++    else s10_scan<4, R>(h, codes, scales, out, groups); \
++}
++S10_SCAN(128)
++S10_SCAN(256)
++
++// One warp per candidate.
++extern "C" __global__ void s10_pca_rerank(
++    const __nv_bfloat16* X, const uint2* sm, const uint32_t* ec, const uint32_t* esc_off,
++    const uint32_t* esc_kv, uint32_t base_exp, const int* ids, float* scores, int groups, int dim) {
++    const int i = blockIdx.x*8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    const float s = bf12_dot_row_warp(reinterpret_cast<const uint4*>(X + size_t(blockIdx.y)*dim),
++        sm, ec, esc_off, esc_kv, base_exp, ids[blockIdx.y*groups + i], dim >> 3, lane);
++    if (!lane) scores[blockIdx.y*groups + i] = s;
++}
++
++// Best token, second token and their margin. The lower token number wins a tie.
++extern "C" __global__ void s10_pca_pick(
++    const int* ids, const float* scores, int* argmax, float* margin, int groups) {
++    struct Top { float a, b; int ia, ib; };
++    auto add = [](Top& t, float s, int id) {
++        if (s > t.a || (s == t.a && id < t.ia)) { t.b = t.a; t.ib = t.ia; t.a = s; t.ia = id; }
++        else if (s > t.b || (s == t.b && id < t.ib)) { t.b = s; t.ib = id; }
++    };
++    Top t{-3.4e38f, -3.4e38f, 1 << 30, 1 << 30};
++    const size_t at = size_t(blockIdx.x)*groups;
++    for (int i = threadIdx.x; i < groups; i += blockDim.x) add(t, scores[at + i], ids[at + i]);
++    __shared__ Top all[256];
++    all[threadIdx.x] = t;
++    __syncthreads();
++    if (threadIdx.x) return;
++    for (int i = 1; i < blockDim.x; ++i) {
++        add(t, all[i].a, all[i].ia);
++        add(t, all[i].b, all[i].ib);
++    }
++    argmax[blockIdx.x] = t.ia;
++    if (margin) { argmax[1] = t.ib; *margin = t.a - t.b; }
++}
++
++// Calibration only: keep the last draft states in a ring.
++extern "C" __global__ void s10_tap(const __nv_bfloat16* X, __nv_bfloat16* ring, unsigned* count, int rows, int dim, int batch) {
++    __shared__ unsigned at;
++    if (!threadIdx.x) at = atomicAdd(count, batch);
++    __syncthreads();
++    for (int i = threadIdx.x; i < batch*dim; i += blockDim.x)
++        ring[size_t((at + i/dim) % rows)*dim + i%dim] = X[i];
++}
+diff --git a/zig/src/families/mistral5/draft_pca.zig b/zig/src/families/mistral5/draft_pca.zig
+new file mode 100644
+index 00000000..d2883ff8
+--- /dev/null
++++ b/zig/src/families/mistral5/draft_pca.zig
+@@ -0,0 +1,51 @@
++//! Low-rank copy of the output weights, built by draft-pca.py. It selects draft candidates from the full vocabulary.
++const std = @import("std");
++const cuda = @import("cuda");
++const Ptr = cuda.abi.DevicePtr;
++const config = @import("config.zig");
++
++const group_rows = 128;
++const max_rows = 4;
++
++pub const Head = struct {
++    buf: cuda.DeviceBuffer,
++    groups: usize,
++    rank: usize,
++    basis: Ptr,
++    codes: Ptr,
++    scales: Ptr,
++    projected: Ptr,
++    ids: Ptr,
++    scores: Ptr,
++};
++
++/// File: "NANOPCA1", then u32 vocabulary, dimension, rank (128 or 256) and group size, then the BF16 basis
++/// [rank, dim], INT8 codes [vocab, rank] and F32 scales [vocab] in group order. All little endian.
++pub fn load(gpa: std.mem.Allocator, driver: *const cuda.Driver, path: []const u8, vocab: usize, dim: usize, exact: bool) !Head {
++    if (!exact) return error.DraftHeadNeedsExactOutput;
++    const data = try config.readFileAlloc(gpa, path);
++    defer gpa.free(data);
++    if (data.len < 24) return error.InvalidDraftHead;
++    const rank: usize = std.mem.readInt(u32, data[16..20], .little);
++    if (rank != 128 and rank != 256) return error.InvalidDraftHead;
++    const basis = rank * dim * 2;
++    const codes = vocab * rank;
++    if (data.len != 24 + basis + codes + vocab * 4 or !std.mem.eql(u8, data[0..8], "NANOPCA1")) return error.InvalidDraftHead;
++    for ([_]usize{ vocab, dim, rank, group_rows }, 0..) |want, i|
++        if (std.mem.readInt(u32, data[8 + 4 * i ..][0..4], .little) != want) return error.InvalidDraftHead;
++    const groups = vocab / group_rows;
++    var head: Head = undefined;
++    const weights = basis + codes + vocab * 4;
++    head.buf = try cuda.DeviceBuffer.alloc(driver, weights + max_rows * (rank + 2 * groups) * 4);
++    errdefer head.buf.free();
++    try head.buf.upload(0, data[24..]);
++    head.groups = groups;
++    head.rank = rank;
++    head.basis = head.buf.ptr;
++    head.codes = head.basis + basis;
++    head.scales = head.codes + codes;
++    head.projected = head.scales + vocab * 4;
++    head.ids = head.projected + max_rows * rank * 4;
++    head.scores = head.ids + max_rows * groups * 4;
++    return head;
++}
+diff --git a/zig/src/families/mistral5/engine.zig b/zig/src/families/mistral5/engine.zig
+index b9b6a267..b347f309 100644
+--- a/zig/src/families/mistral5/engine.zig
++++ b/zig/src/families/mistral5/engine.zig
+@@ -35,6 +35,8 @@ pub const ParityCapture = struct {
+     }
+ };
+ 
++pub const draft_tap_rows = 32768;
++
+ pub const MtpStats = struct {
+     verify_cycles: usize = 0,
+     total_accepted: usize = 0,
+@@ -145,6 +147,7 @@ pub const Engine = struct {
+     d_mtp_x: cuda.DeviceBuffer,
+     d_mtp_res: cuda.DeviceBuffer,
+     d_mtp_h_out: cuda.DeviceBuffer,
++    draft_tap: ?cuda.DeviceBuffer = null,
+     d_draft_out: cuda.DeviceBuffer,
+     d_draft_margin_out: cuda.DeviceBuffer,
+     d_batch_slots: cuda.DeviceBuffer,
+@@ -397,6 +400,7 @@ pub const Engine = struct {
+         self.d_mtp_x.free();
+         self.d_mtp_res.free();
+         self.d_mtp_h_out.free();
++        if (self.draft_tap) |*b| b.free();
+         self.d_draft_out.free();
+         self.d_draft_margin_out.free();
+         self.d_batch_slots.free();
+@@ -1143,7 +1147,10 @@ pub const Engine = struct {
+ 
+         const last_h = self.d_mtp_h_out.ptr + (T_act - 1) * D * 2;
+         const d_vocab = if (mtp.draft_vocab_size > 0) mtp.draft_vocab_size else cfg.vocab_size;
+-        if (mtp.draft_lm_u2_q != 0) {
++        if (self.draft_tap) |ring| try k.draftTap(last_h, ring.ptr, draft_tap_rows, D, 1, self.stream);
++        if (self.w.draft_pca) |head| {
++            try k.draftPca(head, last_h, self.w.lm_head, self.d_argmax.ptr, self.d_arg_margin.ptr, 1, D, self.stream);
++        } else if (mtp.draft_lm_u2_q != 0) {
+             try k.draftUint2G64RerankBf12(
+                 last_h, mtp.draft_lm_u2_q, mtp.draft_lm_u2_ms,
+                 self.w.lm_head, mtp.draft_vocab_ids_dev,
+@@ -2251,7 +2258,10 @@ pub const Engine = struct {
+         try k.addRmsNorm(self.d_mtp_res.ptr, self.d_routed_out.ptr, self.d_shared_out.ptr, mtp.final_norm, 0, self.d_mtp_h_out.ptr, B, D, cfg.norm_eps, self.stream);
+ 
+         const d_vocab = if (mtp.draft_vocab_size > 0) mtp.draft_vocab_size else cfg.vocab_size;
+-        if (mtp.draft_lm_u2_q != 0) {
++        if (self.draft_tap) |ring| try k.draftTap(self.d_mtp_h_out.ptr, ring.ptr, draft_tap_rows, D, B, self.stream);
++        if (self.w.draft_pca) |head| {
++            try k.draftPca(head, self.d_mtp_h_out.ptr, self.w.lm_head, self.d_argmax.ptr, 0, B, D, self.stream);
++        } else if (mtp.draft_lm_u2_q != 0) {
+             try k.draftUint2G64RerankBf12Batched(
+                 self.d_mtp_h_out.ptr, mtp.draft_lm_u2_q, mtp.draft_lm_u2_ms,
+                 self.w.lm_head, mtp.draft_vocab_ids_dev,
+diff --git a/zig/src/families/mistral5/kernels.zig b/zig/src/families/mistral5/kernels.zig
+index bdb9c5cf..6576adb3 100644
+--- a/zig/src/families/mistral5/kernels.zig
++++ b/zig/src/families/mistral5/kernels.zig
+@@ -104,6 +104,8 @@ pub const Kernels = struct {
+     f_s9_ix_score: [7]cuda.Function,
+     f_s9_draft_attn: cuda.Function,
+     f_s9_draft_merge: cuda.Function,
++    f_s10_pca: [5]cuda.Function,
++    f_s10_tap: cuda.Function,
+     s9_index: bool,
+     s9_draft: bool,
+     s8_experts: bool,
+@@ -330,6 +332,8 @@ pub const Kernels = struct {
+             },
+             .f_s9_draft_attn = try module.function("s9_draft_attn"),
+             .f_s9_draft_merge = try module.function("s9_draft_merge"),
++            .f_s10_pca = .{ try module.function("s10_pca_project"), try module.function("s10_pca_scan_256"), try module.function("s10_pca_rerank"), try module.function("s10_pca_pick"), try module.function("s10_pca_scan_128") },
++            .f_s10_tap = try module.function("s10_tap"),
+             .s9_index = std.c.getenv("TF_NANO_INDEX_SHARED") != null,
+             .s9_draft = std.c.getenv("TF_NANO_DRAFT_TILES") != null,
+             .s8_experts = std.c.getenv("TF_NANO_L2_EXPERTS") != null,
+@@ -1291,6 +1295,31 @@ pub const Kernels = struct {
+         }
+     }
+ 
++    /// Draft tokens over the full vocabulary: a low-rank scan, then exact scores for the best token of each group.
++    /// `margin` also asks for the second token in `argmax[1]`; then `rows` must be 1.
++    pub fn draftPca(self: *const Kernels, head: @import("draft_pca.zig").Head, x: abi.DevicePtr, lm: LinearWeight, argmax: abi.DevicePtr, margin: abi.DevicePtr, rows: usize, dim: usize, stream: cuda.Stream) !void {
++        const n = head.groups;
++        const y: u32 = @intCast(rows);
++        var project: cuda.Args = .{};
++        inline for (.{ x, head.basis, head.projected, @as(i32, @intCast(head.rank)), @as(i32, @intCast(dim)) }) |v| project.add(v);
++        try launch(self.f_s10_pca[0], .{ .x = @intCast(head.rank / 8), .y = y }, .{ .x = 256 }, &project, stream);
++        var scan: cuda.Args = .{};
++        inline for (.{ head.projected, head.codes, head.scales, head.ids, @as(i32, @intCast(rows)), @as(i32, @intCast(n)) }) |v| scan.add(v);
++        try launch(self.f_s10_pca[if (head.rank == 128) 4 else 1], .{ .x = @intCast(n / 8) }, .{ .x = 256 }, &scan, stream);
++        var rerank: cuda.Args = .{};
++        inline for (.{ x, lm.data, lm.bf12_ec, lm.bf12_esc_off, lm.bf12_esc_kv, lm.bf12_base_exp, head.ids, head.scores, @as(i32, @intCast(n)), @as(i32, @intCast(dim)) }) |v| rerank.add(v);
++        try launch(self.f_s10_pca[2], .{ .x = @intCast(n / 8), .y = y }, .{ .x = 256 }, &rerank, stream);
++        var pick: cuda.Args = .{};
++        inline for (.{ head.ids, head.scores, argmax, margin, @as(i32, @intCast(n)) }) |v| pick.add(v);
++        try launch(self.f_s10_pca[3], .{ .x = y }, .{ .x = 256 }, &pick, stream);
++    }
++
++    pub fn draftTap(self: *const Kernels, x: abi.DevicePtr, ring: abi.DevicePtr, rows: usize, dim: usize, batch: usize, stream: cuda.Stream) !void {
++        var args: cuda.Args = .{};
++        inline for (.{ x, ring + 256, ring, @as(i32, @intCast(rows)), @as(i32, @intCast(dim)), @as(i32, @intCast(batch)) }) |v| args.add(v);
++        try launch(self.f_s10_tap, .{ .x = 1 }, .{ .x = 256 }, &args, stream);
++    }
++
+     pub fn draftUint2G64RerankBf12Batched(
+         self: *const Kernels,
+         x: abi.DevicePtr,
+diff --git a/zig/src/families/mistral5/native.zig b/zig/src/families/mistral5/native.zig
+index d4954375..ce92155d 100644
+--- a/zig/src/families/mistral5/native.zig
++++ b/zig/src/families/mistral5/native.zig
+@@ -165,6 +165,7 @@ const Host = struct {
+             std.log.err("cannot activate context for cleanup: {s}", .{@errorName(err)});
+             return;
+         };
++        if (h.engine.draft_tap) |ring| saveTap(h.gpa, ring) catch |err| std.log.err("draft tap: {s}", .{@errorName(err)});
+         h.engine.deinit();
+         if (h.tower) |*tower| tower.deinit();
+         h.weights.deinit();
+@@ -178,6 +179,22 @@ const Host = struct {
+     const vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory };
+ };
+ 
++/// With TF_NANO_DRAFT_TAP, a clean stop saves the last draft states for draft-pca.py.
++fn saveTap(gpa: Allocator, ring: cuda.DeviceBuffer) !void {
++    const data = try gpa.alloc(u8, ring.len);
++    defer gpa.free(data);
++    try ring.download(0, data);
++    const fd = std.c.open("/states/draft-states.bin", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
++    if (fd < 0) return error.OpenFailed;
++    defer _ = std.c.close(fd);
++    var at: usize = 0;
++    while (at < data.len) {
++        const n = std.c.write(fd, data[at..].ptr, data.len - at);
++        if (n <= 0) return error.WriteFailed;
++        at += @intCast(n);
++    }
++}
++
+ pub fn open(gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+     const window = o.context orelse 16384;
+     const lanes = if (o.lanes_fixed) o.lanes else @min(o.lanes, 4);
+@@ -208,18 +225,26 @@ pub fn open(gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api
+     h.tower = if (o.vision != null) try vision.Tower.init(&h.kernels, &index) else null;
+     errdefer if (h.tower) |*tower| tower.deinit();
+     const depth = try server.option("TF_NANO_MTP_DEPTH", 3, 1, 7);
+-    const shortlist = try server.option("TF_NANO_DRAFT_VOCAB", 98304, 32768, 98304);
++    const pca = o.drafts and std.c.getenv("TF_NANO_DRAFT_PCA") != null;
++    // The low-rank head replaces the shortlist head, so the shortlist stays at its minimum size.
++    const shortlist: usize = if (pca) 2048 else try server.option("TF_NANO_DRAFT_VOCAB", 98304, 32768, 262144);
+     if (shortlist % 1024 != 0) return error.InvalidDraftVocabulary;
+     const dsl = if (o.drafts) try h.tok.buildDraftShortlist(gpa, shortlist) else null;
+     defer if (dsl) |sl| gpa.free(sl);
+     h.weights = try @import("weights.zig").ModelWeights.load(gpa, &h.driver, h.ctx.handle, &h.kernels, &h.cfg, &index, .lossless, true, o.drafts, 12, null, dsl);
+     errdefer h.weights.deinit();
++    if (pca) h.weights.draft_pca = try @import("draft_pca.zig").load(gpa, &h.driver, "/nano/draft-pca.bin", h.cfg.vocab_size, h.cfg.dim, h.weights.lm_head.bf12_ec != 0);
+     const chunk: usize = if (std.c.getenv("TF_NANO_PREFILL_8192") != null) 8192 else if (std.c.getenv("TF_NANO_PREFILL_6144") != null) 6144 else if (std.c.getenv("TF_NANO_PREFILL_4096") != null) 4096 else 1024;
+     h.engine = try @import("engine.zig").Engine.initWithSlots(gpa, &h.driver, &h.cfg, &h.kernels, &h.weights, @intCast(window), chunk, true, lanes);
+     errdefer h.engine.deinit();
++    if (std.c.getenv("TF_NANO_DRAFT_TAP") != null) {
++        h.engine.draft_tap = try cuda.DeviceBuffer.alloc(&h.driver, 256 + @import("engine.zig").draft_tap_rows * h.cfg.dim * 2);
++        const zero: [256]u8 = @splat(0);
++        try h.engine.draft_tap.?.upload(0, &zero);
++    }
+     h.worker = .{ .gpa = gpa, .driver = &h.driver, .ctx_handle = h.ctx.handle, .tower = if (h.tower) |*t| t else null,
+         .model_id = "mistral5", .tok = &h.tok, .eng = &h.engine, .mtp_depth = if (o.drafts) depth else 0 };
+-    std.log.info("Nano MTP depth limit {d}, draft vocabulary {d}", .{ h.worker.mtp_depth, shortlist });
++    std.log.info("Nano MTP depth limit {d}, draft vocabulary {d}", .{ h.worker.mtp_depth, if (pca) h.cfg.vocab_size else shortlist });
+     h.thread = try std.Thread.spawn(.{}, server.schedulerMain, .{&h.worker});
+     while (h.worker.ready.load(.acquire) == 0) std.Thread.yield() catch std.atomic.spinLoopHint();
+     if (h.worker.ready.load(.acquire) < 0) {
+diff --git a/zig/src/families/mistral5/vision.zig b/zig/src/families/mistral5/vision.zig
+index 178f04a6..98a724cc 100644
+--- a/zig/src/families/mistral5/vision.zig
++++ b/zig/src/families/mistral5/vision.zig
+@@ -67,6 +67,7 @@ pub const Tower = struct {
+     patch_fn: cuda.Function,
+     rope_fn: cuda.Function,
+     attention_fn: cuda.Function,
++    tiled: bool,
+     add_fn: cuda.Function,
+     gate_fn: cuda.Function,
+     merge_fn: cuda.Function,
+@@ -101,6 +102,7 @@ pub const Tower = struct {
+     /// Borrow kernels for tower lifetime; index may close after loading.
+     pub fn init(k: *const Kernels, index: *const Index) !Tower {
+         const mod = k.module;
++        const tiled = std.c.getenv("TF_NANO_VISION_TILES") != null;
+         const count = D * 588 + 2 * D + 30 * (2 * D + 4 * D * D + 3 * D * F) +
+             D * 8192 + D * L + L * L;
+         var weights = try Buffer.alloc(k.driver, count * 2);
+@@ -113,7 +115,8 @@ pub const Tower = struct {
+             .weights = weights,
+             .patch_fn = try mod.function("nano_patch"),
+             .rope_fn = try mod.function("nano_rope"),
+-            .attention_fn = try mod.function("nano_attention"),
++            .attention_fn = try mod.function(if (tiled) "nano_attention_tc" else "nano_attention"),
++            .tiled = tiled,
+             .add_fn = try mod.function("nano_add"),
+             .gate_fn = try mod.function("nano_gate"),
+             .merge_fn = try mod.function("nano_merge"),
+@@ -179,7 +182,11 @@ pub const Tower = struct {
+             try linear(k, norm, a.k, key, n, D, D, stream);
+             try linear(k, norm, a.v, v, n, D, D, stream);
+             try launch(self.rope_fn, n * 4, stream, .{ q, key, w });
+-            try launch(self.attention_fn, n * 2, stream, .{ q, key, v, ctx, rows });
++            if (self.tiled) {
++                var args: cuda.Args = .{};
++                inline for (.{ q, key, v, ctx, rows }) |p| args.add(p);
++                try cuda.launch.launch(self.attention_fn, .{ .grid = .{ .x = (rows + 63) / 64, .y = 16 }, .block = .{ .x = 128 } }, stream, &args);
++            } else try launch(self.attention_fn, n * 2, stream, .{ q, key, v, ctx, rows });
+             try linear(k, ctx, a.o, norm, n, D, D, stream);
+             try launch(self.add_fn, n * 8, stream, .{ x, norm });
+             try k.rmsNorm(x, a.ffn_norm, norm, n, D, 1e-5, stream);
+diff --git a/zig/src/families/mistral5/weights.zig b/zig/src/families/mistral5/weights.zig
+index 15d32577..3625fe5d 100644
+--- a/zig/src/families/mistral5/weights.zig
++++ b/zig/src/families/mistral5/weights.zig
+@@ -184,6 +184,7 @@ pub const ModelWeights = struct {
+     lm_int5: km.LmInt5Weight = .{},
+     blocks: []BlockWeights,
+     mtp: MtpWeights = .{},
++    draft_pca: ?@import("draft_pca.zig").Head = null,
+ 
+     experts_h2: bool = false,
+     experts_h3: bool = false,
+@@ -200,6 +201,7 @@ pub const ModelWeights = struct {
+         if (self.w2_col_buf) |*wc| wc.free();
+         if (self.draft_lm_buf) |*db| db.free();
+         if (self.draft_ids_buf) |*dib| dib.free();
++        if (self.draft_pca) |*head| head.buf.free();
+         if (self.mtp_mxfp4_buf) |*mm| mm.free();
+         self.gpa.free(self.blocks);
+         self.* = undefined;

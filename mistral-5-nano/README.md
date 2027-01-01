@@ -1,7 +1,7 @@
 # Mistral 5 Nano Preview
 
 Use the original NemoChonk 95B-A7B MXFP4 weights. The server has four
-slots. Each request can contain up to 262,144 tokens and 16 images.
+slots. Each request can contain up to 262,144 tokens and 32 images.
 The image limit includes the chat history.
 
 ## Build
@@ -23,6 +23,7 @@ for patch in nano speed reuse fair fast stream prefill reply chat answer images;
   git apply --index --whitespace=error "$recipe/$patch.patch"
 done
 git apply --index "$recipe/../cache-metrics.patch" "$recipe/cache-metrics.patch"
+git apply --index --whitespace=error "$recipe/vision-draft.patch"
 cp "$recipe/speed-policy.zig" zig/src/families/mistral5/
 cp "$recipe/s8.cuh" "$recipe/s8-decode.cuh" zig/kernels/cuda/
 zig build native -Dsm=121 -Dnvcc="$(command -v nvcc)" -Doptimize=ReleaseSmall -Dstrip=true -j1
@@ -57,6 +58,30 @@ python3 reuse-test.py
 python3 stream-test.py
 python3 fast-probe.py
 ```
+
+### Draft head
+
+Build the draft head once. It needs Python 3 with NumPy and about 12 GB of free
+memory while the server is stopped. Without it, the server drafts from a list
+of 49,152 tokens.
+
+```bash
+DRAFT_TAP=1 bash serve.sh
+```
+
+When the server is ready, run these commands in a second shell with the same
+`ROOT`:
+
+```bash
+python3 draft-states.py
+docker stop -t 60 nano-states
+python3 draft-pca.py "$ROOT/weights" "$ROOT/draft-pca.bin" --states "$ROOT/states/draft-states.bin"
+rm "$ROOT/states/draft-states.bin"
+bash serve.sh
+```
+
+`draft-states.py` generates 52 texts in about 9 minutes. The states come from these
+texts. Do not send private chats to this server while it records.
 
 ## Tool streams
 
@@ -103,7 +128,29 @@ empty thought that the next turn does not have. It continues from the last
 
 `images.patch` lets a chat with images continue from the last prompt. The cache
 compares images by content. With `--vision-image-share ordered`, a new image
-does not resize the older ones. A new 1680 × 1050 image takes 5 to 9 s.
+does not resize the older ones.
+
+## Image encoder and draft head
+
+`vision-draft.patch` adds two switches:
+
+- `TF_NANO_VISION_TILES`: image attention on Tensor Cores.
+- `TF_NANO_DRAFT_PCA`: the draft head reads a small copy of all 262,144 tokens and
+  then scores 2,048 candidates exactly. The target model verifies every draft,
+  so the output does not change.
+
+| One DGX Spark | Without | With |
+|---|---:|---:|
+| New 1680 × 1050 image in a chat | 5 to 9 s | 1.3 to 1.6 s |
+| Prompt with 17 images | 78 s | 13 s |
+| Accepted drafts | 45.0% | 47.5% |
+| Decode, German | 47.0 tok/s | 48.3 tok/s |
+| Decode, English | 51.9 tok/s | 53.9 tok/s |
+| Decode, code | 69.9 tok/s | 71.8 tok/s |
+| Decode, four German requests | 112.1 tok/s | 116.2 tok/s |
+
+All 77 text outputs of the test matched the older kernels. The image attention differs
+by 0.17% because of BF16 rounding.
 
 ## Kernel switches
 
@@ -132,8 +179,8 @@ They keep extra weight copies in memory and gave no clear gain here.
 concurrent requests. Single-request decode excludes this latency.
 The 128K prompt was measured separately on the same build.
 
-The [sampling probe](benchmarks/sampling.json) measured **81.00 tokens/s**
-with two requests and **133.66 tokens/s** with four. Each rate is the median
+The [sampling probe](benchmarks/sampling.json) measured **84.89 tokens/s**
+with two requests and **141.11 tokens/s** with four. Each rate is the median
 total throughput of three batches. Each request generated 192 tokens
 at temperature 0.7 with `top_k=20`.
 
@@ -146,4 +193,6 @@ The prefill and decode kernels also adapt work from
 and [gunjoh001](https://github.com/gunjoh001/mistral5-nano-dgx-spark-lossless/tree/e97f9bbcc988147011b337fe4562fc11ade9bd65)
 (both Apache-2.0). The idea to run both expert paths together in decode is from
 [spark.cu](https://github.com/andginja/spark.cu/tree/b4737c7ad3d8869e161af2c52c21572cb661f121).
+The image attention and the idea for the two-stage draft head are from MiaAI-Lab's
+[NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine/tree/d791b4d) (Apache-2.0).
 Keep the [license](LICENSE) and [notices](NOTICE).

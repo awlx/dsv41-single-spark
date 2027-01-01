@@ -16,5 +16,9 @@ in the file headers.
 The shared index read follows an idea from MiaAI-Lab (Apache-2.0). The code is new.
 - https://github.com/MiaAI-Lab/NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark
 
+The image attention kernel adapts Apache-2.0 code from MiaAI-Lab. The two-stage
+draft head follows an idea from the same project. Its code is new.
+- https://github.com/MiaAI-Lab/NemoChonk-Engine
+
 The prompt cache follows ideas from spark.cu (MIT). The code is new.
 - https://github.com/andginja/spark.cu
