@@ -12,9 +12,9 @@ Each model has its own engine build.
 | Experts | All in RAM | RAM cache, the rest streams from NVMe |
 | Engram | Streams from NVMe | Streams from NVMe |
 | Context | 4 slots share 1M tokens, up to 1M per request | 4 slots share 1M tokens, up to 262K per request |
-| Code / prose | **75.9 / 37.8 tok/s** | 27.7 / 17.4 tok/s |
+| Code / prose | **76.4 / 37.8 tok/s** | 27.7 / 17.4 tok/s |
 | Four requests | **84.3 tok/s** | 35.4 tok/s |
-| Prefill, about 59K tokens | **2,627 tok/s** | 1,269 tok/s |
+| Prefill, about 59K tokens | **2,740 tok/s** | 1,269 tok/s |
 | BenchLoop 0.2.3 quality | 85.8 | 84.5 to 86.1 |
 | Disk space | About 300 GiB | About 600 GiB |
 | `spark-attic` | Required | Optional |
@@ -47,7 +47,7 @@ Read this first:
 - One NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory) with a fast PCIe Gen4/Gen5 NVMe SSD (~5+ GB/s read).
 - Disk space for 2.92 bpw: ~600 GiB free (~199 GiB EXL3 checkpoint + ~184 GiB packed `experts.nvme` + ~189 GiB packed Engram shards; raw Engram safetensors can be deleted after packing).
 - Disk space for 1.55 bpw: ~300 GiB (~109 GiB checkpoint + ~189 GiB packed Engram shards). Packing needs ~189 GiB more for the raw Engram shards.
-- For 1.55 bpw: no desktop session and no other GPU process. About 3.4 GiB of memory stays free with a prompt of 856K tokens. Sessions use up to 32 GiB more disk space.
+- For 1.55 bpw: no desktop session and no other GPU process. About 3.3 GiB of memory stays free with a prompt of 856K tokens. Sessions use up to 32 GiB more disk space.
 - Build tools: Zig **0.17.0** (aarch64 Linux), CUDA 13 toolkit (`nvcc`), NCCL 2 (`libnccl.so.2`), `git`, `python3` with `torch` and `triton` (for the one-time `rope.bin` / Triton AOT asset step).
 - Optional: xgrammar **v0.2.8** (`libtfgrammar.so`) for structured output and required tool calls; libjpeg-turbo `3.1.4.1` and libwebp `1.6.0` for JPEG/WebP vision inputs; `spark-attic` display carveout daemon (+2,044 MiB device memory for the 1.75 GiB KV pool).
 
@@ -238,20 +238,20 @@ Decode uses the mean of three 512-token runs at temperature 0 with thinking off.
 
 | Target | Actual tokens | First token | Prefill (tok/s) |
 |---|---:|---:|---:|
-| 2K | 1,862 | 1.5 s | 1,284 |
-| 8K | 7,421 | 4.4 s | 1,686 |
-| 16K | 14,623 | 6.9 s | 2,130 |
-| 32K | 29,602 | 11.8 s | 2,517 |
-| 64K | 58,987 | 22.5 s | 2,627 |
+| 2K | 1,857 | 1.1 s | 1,669 |
+| 8K | 7,372 | 3.7 s | 1,985 |
+| 16K | 14,841 | 6.2 s | 2,389 |
+| 32K | 29,434 | 11.0 s | 2,672 |
+| 64K | 58,996 | 21.5 s | 2,740 |
 
 | Streams | Total tok/s | Mean tok/s per request |
 |---|---:|---:|
-| 1 | 36.6 | 36.6 |
-| 2 | 56.3 | 28.9 |
-| 4 | 84.3 | 21.6 |
+| 1 | 35.2 | 35.2 |
+| 2 | 56.6 | 28.5 |
+| 4 | 84.3 | 21.3 |
 
-The reliability test passed. A prompt of 855,762 tokens took 516 s and gave the correct answer.
-The lowest free memory was 3.4 GiB. One request near 1M tokens uses the full KV pool. Other requests then wait.
+The reliability test passed. A prompt of 855,762 tokens took 365 s and gave the correct answer.
+The lowest free memory was 3.3 GiB. One request near 1M tokens uses the full KV pool. Other requests then wait.
 BenchLoop 0.2.3 quality was 85.8 in two runs.
 
 ### 2.92 bpw, 262K context
@@ -285,6 +285,7 @@ Concurrent 512-token essays, including time to first token:
 | Setting | Default | Purpose |
 |---|---|---|
 | `TF_DSV41_PREFILL_ROWS` | `2048` | Prompt rows in each segment. Generate the assets again after a change |
+| `TF_DSV41_STREAM_RB`, `TF_DSV41_PF_IX` | `2`, `1` | Faster long prompts. They need the `_stream_rb2` kernels. Generate the assets again after a change |
 | `TF_DSV41_GRAPHS_MAX`, `TF_DSV41_DRAFT_GRAPHS_MAX` | `12`, `8` | CUDA graphs that stay in memory. Lower values use less memory |
 | `TF_DSV41_ENGRAM_CACHE` | `131072` | Engram rows for each layer that stay in RAM |
 | `TF_DSV41_SESSION_DISK`, `TF_DSV41_SESSION_DISK_GIB` | `$ROOT/sessions-155`, `32` | NVMe storage for prompt sessions. The directory contains prompt data. Keep it private |

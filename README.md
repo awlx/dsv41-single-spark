@@ -100,7 +100,7 @@ TensorFold requires an API key for other addresses.
 
 | Model | Code / prose decode (T=0, tok/s) | Cold prefill | Four streams (total tok/s) |
 |---|---:|---:|---:|
-| DeepSeek V4.1 Flash 1214, 1.55 bpw (v1.5.2) | 75.9 / 37.8 | 2,627 tok/s at 58,987 tokens | 84.3 |
+| DeepSeek V4.1 Flash 1214, 1.55 bpw (v1.5.2) | 76.4 / 37.8 | 2,740 tok/s at 58,996 tokens | 84.3 |
 | DeepSeek V4.1 Flash 1214, 2.92 bpw (v1.4.7) | 27.7 / 17.4 | 1,269 tok/s at 58,875 tokens | 35.4 |
 | GLM 5.3 Flash (v1.4.5 baseline) | 45.9 / 30.5 | 1,333 tok/s at 133,247 tokens | 58.5 |
 
@@ -108,7 +108,7 @@ TensorFold requires an API key for other addresses.
 
 | Directory | Model & Quant | Base TensorFold | Decode (code / prose, T=0) | Cold Prefill | Context & Slots | Quality (BenchLoop) |
 |---|---|---|---|---|---|---|
-| [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (Mia-AiLab EXL3 1.55 bpw, 109 GiB + 189 GiB Engram). All experts in RAM. **NVMe streaming** for Engram. A 2.92 bpw option is in the guide. | `v1.5.2` + TP=1 patch | **75.9 / 37.8 tok/s** | **2,627 tok/s** at 58,987 tokens | 4 slots, 1M window (1M KV pool) | **85.8** quality |
+| [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (Mia-AiLab EXL3 1.55 bpw, 109 GiB + 189 GiB Engram). All experts in RAM. **NVMe streaming** for Engram. A 2.92 bpw option is in the guide. | `v1.5.2` + TP=1 patch | **76.4 / 37.8 tok/s** | **2,740 tok/s** at 58,996 tokens | 4 slots, 1M window (1M KV pool) | **85.8** quality |
 | [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | v1.4.5 baseline; v1.4.7 recipe + 5 patches | Baseline: **45.9 / 30.5 tok/s** | Baseline: **1,333 tok/s** at 133,247 tokens | 6 slots in v1.4.7; optional display-memory KV loan | Baseline: **87.2** quality |
 | [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
 | [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4) | `8ee0dcfa1c48` + [Nano patches](./mistral-5-nano/#build) | **68.95 / 52.87 tok/s** | **3,727.58 / 3,260.03 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
