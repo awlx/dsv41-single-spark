@@ -1,0 +1,95 @@
+{
+ "when": "2026-12-31T12:50:06+0100",
+ "decode": {
+  "code": {
+   "ttft": 0.226,
+   "total": 11.036,
+   "ptoks": 34,
+   "ctoks": 512,
+   "cached": 0,
+   "tok_s": 47.3
+  },
+  "prose": {
+   "ttft": 0.215,
+   "total": 16.558,
+   "ptoks": 32,
+   "ctoks": 512,
+   "cached": 0,
+   "tok_s": 31.3
+  }
+ },
+ "prompt": {
+  "2K": {
+   "ttft": 1.331,
+   "total": 1.332,
+   "ptoks": 1872,
+   "ctoks": 1,
+   "cached": 0,
+   "prefill": 1406
+  },
+  "8K": {
+   "ttft": 5.301,
+   "total": 5.302,
+   "ptoks": 7383,
+   "ctoks": 1,
+   "cached": 0,
+   "prefill": 1393
+  },
+  "32K": {
+   "ttft": 21.466,
+   "total": 21.469,
+   "ptoks": 29885,
+   "ctoks": 1,
+   "cached": 0,
+   "prefill": 1392
+  }
+ },
+ "concurrent": {
+  "1": {
+   "total_tok_s": 29.6,
+   "each_tok_s": 29.6,
+   "wall": 17.3,
+   "peak_running": 1,
+   "errors": 0
+  },
+  "2": {
+   "total_tok_s": 45.2,
+   "each_tok_s": 22.6,
+   "wall": 22.7,
+   "peak_running": 2,
+   "errors": 0
+  },
+  "4": {
+   "total_tok_s": 61.2,
+   "each_tok_s": 15.6,
+   "wall": 33.5,
+   "peak_running": 4,
+   "errors": 0
+  },
+  "6": {
+   "total_tok_s": 72.4,
+   "each_tok_s": 12.4,
+   "wall": 42.4,
+   "peak_running": 6,
+   "errors": 0
+  }
+ },
+ "multi_fill": {
+  "ttft": [
+   1.503,
+   2.951
+  ],
+  "cached": [
+   4096,
+   4096
+  ],
+  "prompt": [
+   6076,
+   5940
+  ],
+  "answers": [
+   "2",
+   "2"
+  ]
+ }
+}

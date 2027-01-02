@@ -1,118 +1,48 @@
-# Single-DGX-Spark TensorFold Recipes
+# Single-Spark TensorFold recipes
 
-Native Zig/CUDA patches, build instructions, and launch scripts for serving four open-weight MoE models on a
-single **NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** with
-[ashhart/TensorFold](https://github.com/ashhart/TensorFold).
+Run large open-weight models on **one NVIDIA DGX Spark** (GB10, 128 GB) with
+[TensorFold](https://github.com/ashhart/TensorFold). Each recipe has patches, build steps and a start script.
 
-## Cache metrics
+## Single-Spark measurements
 
-The GLM, DeepSeek, Mistral Nano and Muse Glimmer recipes include
-[cache-metrics.patch](cache-metrics.patch). The patch adds aggregate counters
-to the existing `/metrics` response. It does not enable `/stats`, change
-authentication or change the cache policy. Keep the metrics listener private.
+| Model | Code (tok/s) | Prose (tok/s) | 4 requests, total (tok/s) | Prefill (tok/s) | Context | Quality |
+|---|---:|---:|---:|---:|---:|---:|
+| [**DeepSeek V4.1 Flash 1214**](deepseek-v4.1-flash/), 763B | **76.4** | **37.8** | **84.3** | **2,740** at 59K | 1M | 85.8 |
+| [**GLM 5.3 Flash**](glm-5.3-flash/), 321B | **47.3** | **31.3** | **61.2** | **1,392** at 30K | 524K | 87.2 |
+| [**Mistral 5 Nano Preview**](mistral-5-nano/), 95B | **69.0** | **52.9** | **122.9** | **3,525** at 64K | 262K | 84.0 |
+| [**Qwen3.8 Flash Next**](qwen3.8-flash-next/) (Swift 1.5) | **78.9** | **49.4** | **107.7** | **2,464** at 64K | 262K | 83.1 |
+| [**Muse Glimmer 1.5**](muse-glimmer-1.5/), 30B | not measured | not measured | 2 requests maximum | 1,745 at 60K, shared Spark | 131K | not measured |
 
-| TensorFold metric | Meaning |
-|---|---|
-| `tensorfold:prompt_cache_evictions_total` | Prompt states removed from memory under pressure |
-| `tensorfold:disk_cache_evictions_total` | States removed to meet the disk limit |
-| `tensorfold:disk_cache_held_bytes` | Bytes charged to the disk cache |
-| `tensorfold:disk_cache_capacity_bytes` | Disk cache limit |
-| `tensorfold:disk_cache_written_bytes_total` | Bytes written to the disk cache |
-| `tensorfold:disk_cache_read_bytes_total` | Bytes read from the disk cache |
+- **Code and prose:** one request, 512 tokens, temperature 0, thinking off. All models got the same two prompts.
+- **4 requests:** four essays at the same time. The rate includes the time to the first token.
+- **Prefill:** new text without a cache hit.
+- **Context:** maximum tokens for one request. Requests share the memory for the context.
+- **Quality:** [BenchLoop](https://github.com/outsourc-e/bench-loop) 0.2.3, 81 tasks. Small differences are not significant.
+- The Mistral and Qwen quality tests used an earlier build of the same recipe.
 
-GLM uses its native cache counts. Nano counts budget and slot evictions.
-Glimmer counts copied states and parked slots reclaimed for pages or slots.
-DeepSeek counts sessions that leave RAM, including successful transfers to
-disk. Disk metrics appear only when a disk tier reports them. A state can
-leave both tiers. Do not add the counters to count unique conversations.
-Bytes written are not bytes evicted.
+GLM can run six requests at the same time, with 72.4 tok/s in total.
+DeepSeek read a prompt of 855,762 tokens in 365 s.
 
-Use `increase(tensorfold:prompt_cache_evictions_total[1d])` for a rolling
-day. Compare it with `tensorfold:prompt_cache_lookups_total{reason="evicted"}`
-and `tensorfold:prompt_cache_lost_tokens_total{reason="evicted"}` where
-available. Those counters measure later reuse, not state removals.
+## Select a model
 
-To test the response without a GPU, run this in the patched TensorFold tree:
+| Model | Use it for | Weights | Engine | Memory |
+|---|---|---|---|---|
+| [DeepSeek](deepseek-v4.1-flash/) | Very long prompts, up to 32 images | EXL3 1.55 bpw, 109 GiB + 189 GiB on NVMe | TensorFold v1.5.2 | Full Spark and [spark-attic](https://github.com/bertholomus/spark-attic) |
+| [GLM](glm-5.3-flash/) | Highest quality score, six requests | EXL3 2.60 bpw, 101.5 GiB | TensorFold v1.4.7 | Full Spark |
+| [Mistral](mistral-5-nano/) | Fastest prompts and prose | MXFP4, original weights | TensorFold `8ee0dcfa` | 82 GiB container limit |
+| [Qwen](qwen3.8-flash-next/) | Fast code, a second small model on the same Spark | NVFP4 and MXFP8, 99 GiB | TensorFold v1.4.5 | 88 GB CUDA limit |
+| [Muse Glimmer](muse-glimmer-1.5/) | Small model beside a larger one | NVFP4, 19.9 GiB in use | TensorFold `40b2bb87` | 25.5 GiB and spark-attic |
 
-```sh
-zig test -lc -j1 --dep engine_api --dep sys -Mroot=zig/src/server/metrics.zig \
-  --dep lanes --dep sys -Mengine_api=zig/src/core/engine_api.zig \
-  -Mlanes=zig/src/core/lanes/lanes.zig -Msys=zig/src/platform/sys.zig \
-  --test-filter 'render exposes aggregate'
-```
+DeepSeek needs a fast local NVMe SSD during inference. The DeepSeek guide also has a 2.92 bpw option.
 
-Use [vllm-dashboard v0.2.4](https://github.com/awlx/vllm-dashboard/releases/tag/v0.2.4)
-or later on the agents and collector. Leave `tensorfold_stats` off.
-The exporter replaces `tensorfold:` with
-`vllm_dashboard_model_` for the six metrics above.
+## Start
 
-## DeepSeek V4.1 Flash 1214 with NVMe streaming (TensorFold v1.5.2)
+1. Open the guide of the model.
+2. Use a separate, clean TensorFold checkout for each model. Do not combine patch sets.
+3. Build with Zig 0.17.0 and CUDA 13 on the Spark.
+4. Run the checks in the guide before you use the server.
 
-**DeepSeek requires a fast local NVMe SSD during inference.** Engram data
-always streams from NVMe. The 1.55 bpw model keeps all experts in RAM.
-The 2.92 bpw model also streams uncached experts from NVMe.
-
-Follow the [DeepSeek guide](deepseek-v4.1-flash/) for the two engine
-builds, patches and TP=1 assets. Do not combine the patch sets.
-
-## GLM-5.3-Flash on TensorFold v1.4.7
-
-The [GLM guide](glm-5.3-flash/) includes a v1.4.7 patch set with six-stream
-support, multi-fill and optional KV pages in the `spark-attic` display-memory
-loan. The loan is off by default. The existing GLM benchmark values below are
-the v1.4.5 baseline; the guide describes how to build the newer recipe.
-
-## TensorFold v1.4.5 source ports
-
-Use a separate, clean TensorFold checkout for each model. Run these commands
-from the root of this repository. Select one model and apply only its patch set.
-
-```bash
-set -eu
-model=glm-5.3-flash  # or qwen3.8-flash-next
-tf="$HOME/tensorfold-145-$model"
-git clone --depth 1 --branch v1.4.5 https://github.com/ashhart/TensorFold.git "$tf"
-test "$(git -C "$tf" rev-parse HEAD)" = c922e1398255155c76f7ea2505e6ff5b188db2cb
-case "$model" in
-  glm-5.3-flash)
-    git -C "$tf" apply --index "$PWD/$model/patches-v145/"*.patch
-    git -C "$tf" apply --index "$PWD/cache-metrics.patch"
-    ;;
-  qwen3.8-flash-next)
-    git -C "$tf" apply --index "$PWD/$model/patches/0001-v1.4.5-swift-int8-mia.patch"
-    ;;
-  *) exit 1 ;;
-esac
-```
-
-Use Zig 0.17.0 and CUDA 13. Start at the build step in the model guide.
-Skip its checkout and patch commands. Keep the listener on loopback.
-TensorFold requires an API key for other addresses.
-
-- [GLM](glm-5.3-flash/): Build in `$tf` with `zig build -Dgpu=spark -Doptimize=fast -Dnvcc=/usr/local/cuda/bin/nvcc`.
-  Use a separate prompt cache directory. Leave `TF_KV_SHARE` unset.
-  Use the [GLM launcher](glm-5.3-flash/run-glm.sh) for the PDL and FP8 settings.
-- [Qwen](qwen3.8-flash-next/): Mount `$tf` instead of `$ROOT/src` at `/src`.
-  Use `-Dversion=1.4.5 -j1` and [Dockerfile.v145](qwen3.8-flash-next/Dockerfile.v145).
-  Use the same image tag for the build and the server, for example `qwen-flash-next:tf145`.
-
-### Single-Spark measurements
-
-| Model | Code / prose decode (T=0, tok/s) | Cold prefill | Four streams (total tok/s) |
-|---|---:|---:|---:|
-| DeepSeek V4.1 Flash 1214, 1.55 bpw (v1.5.2) | 76.4 / 37.8 | 2,740 tok/s at 58,996 tokens | 84.3 |
-| DeepSeek V4.1 Flash 1214, 2.92 bpw (v1.4.7) | 27.7 / 17.4 | 1,269 tok/s at 58,875 tokens | 35.4 |
-| GLM 5.3 Flash (v1.4.5 baseline) | 45.9 / 30.5 | 1,333 tok/s at 133,247 tokens | 58.5 |
-
-## Model recipes and measurements by base revision
-
-| Directory | Model & Quant | Base TensorFold | Decode (code / prose, T=0) | Cold Prefill | Context & Slots | Quality (BenchLoop) |
-|---|---|---|---|---|---|---|
-| [`deepseek-v4.1-flash/`](./deepseek-v4.1-flash/) | **DeepSeek-V4.1-Flash-1214** (Mia-AiLab EXL3 1.55 bpw, 109 GiB + 189 GiB Engram). All experts in RAM. **NVMe streaming** for Engram. A 2.92 bpw option is in the guide. | `v1.5.2` + TP=1 patch | **76.4 / 37.8 tok/s** | **2,740 tok/s** at 58,996 tokens | 4 slots, 1M window (1M KV pool) | **85.8** quality |
-| [`glm-5.3-flash/`](./glm-5.3-flash/) | **GLM-5.3-Flash** (`turboderp` EXL3 `sc_2.60bpw`, 101.5 GiB + DFlash2) | v1.4.5 baseline; v1.4.7 recipe + 5 patches | Baseline: **45.9 / 30.5 tok/s** | Baseline: **1,333 tok/s** at 133,247 tokens | 6 slots in v1.4.7; optional display-memory KV loan | Baseline: **87.2** quality |
-| [`qwen3.8-flash-next/`](./qwen3.8-flash-next/) | **Qwen3.8-Flash-Next Swift 1.5** (NVFP4/MXFP8 Mia layout, 99 GiB + MTP 6, 88 GB cap) | `v1.4.2` (`4781e2836f`) + 1 combined patch | **90.1 / 43.9 tok/s** (4-stream ~269–288) | **~2,380–2,450 tok/s** (100K in 40.8 s) | 4 × 262K (INT8 KV + 64 GiB disk cache) | **83.1–86.0** quality |
-| [`mistral-5-nano/`](./mistral-5-nano/) | **Mistral 5 Nano Preview** (95B-A7B, original MXFP4) | `8ee0dcfa1c48` + [Nano patches](./mistral-5-nano/#build) | **68.95 / 52.87 tok/s** | **3,727.58 / 3,260.03 tok/s** at 8K / 128K | 4 slots, 262,144-token window | — |
-| [`muse-glimmer-1.5/`](./muse-glimmer-1.5/) | **Muse Glimmer 1.5 30B** (NVFP4, DFlash-2, vision) | `40b2bb87bfd8` + Mia and Spark patches | — | — | 2 × 131,072 tokens, 4 images per request | — |
+All recipes except Qwen include [cache metrics](CACHE-METRICS.md) for `/metrics`.
 
 ## Security and licenses
 

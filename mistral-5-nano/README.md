@@ -4,6 +4,15 @@ Use the original NemoChonk 95B-A7B MXFP4 weights. The server has four
 slots. Each request can contain up to 262,144 tokens and 32 images.
 The image limit includes the chat history.
 
+| Item | Value |
+|---|---|
+| Decode | **69.0 tok/s** code, **52.9 tok/s** prose |
+| Total for 4 requests | **122.9 tok/s** |
+| Cold prefill | **3,728 tok/s** at 8K tokens, 3,525 at 64K, 3,260 at 128K |
+| BenchLoop 0.2.3 | **84.0** quality, 82.0 overall |
+
+See [measurements](#measurements) for the test conditions.
+
 ## Build
 
 Use the [Spark hardware](../README.md), Linux ARM64, Zig 0.17.0, CUDA 13,
@@ -177,7 +186,10 @@ They keep extra weight copies in memory and gave no clear gain here.
 
 [Card timings](benchmarks/results.json) include first-token latency for
 concurrent requests. Single-request decode excludes this latency.
-The 128K prompt was measured separately on the same build.
+The 128K prompt was measured separately on the same build. These values do not
+include the [draft head](#image-encoder-and-draft-head), which makes decode about 3% faster.
+
+The BenchLoop test used an earlier build without `prefill.patch`.
 
 The [sampling probe](benchmarks/sampling.json) measured **84.89 tokens/s**
 with two requests and **141.11 tokens/s** with four. Each rate is the median

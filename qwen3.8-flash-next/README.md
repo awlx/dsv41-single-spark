@@ -1,9 +1,20 @@
-# Qwen3.8-Flash-Next (Swift 1.5) on one DGX Spark: TensorFold v1.4.2 (native, INT8 KV)
+# Qwen3.8-Flash-Next (Swift 1.5) on one DGX Spark with TensorFold
 
 One NVIDIA **DGX Spark (GB10, 128 GB)** serves Swift 1.5 (Qwen3.8-Flash-Next fine-tune) with the native
-[ashhart/TensorFold](https://github.com/ashhart/TensorFold) **`v1.4.2`** server: 262,144 context, 4 parallel streams,
+[ashhart/TensorFold](https://github.com/ashhart/TensorFold) **`v1.4.5`** server: 262,144 context, 4 parallel streams,
 INT8 KV cache, 6-token MTP drafts, BF16 image input, and an NVMe disk prompt cache. The 88 GB CUDA memory cap leaves
 room for a second small model (such as Gemma 4 26B) on the same Spark.
+
+| Item | Value |
+|---|---|
+| Decode | **78.9 tok/s** code, **49.4 tok/s** prose |
+| Total for 4 requests | **107.7 tok/s** |
+| Cold prefill | **2,464 tok/s** at 64K tokens, 2,387 tok/s at 128K tokens |
+| BenchLoop 0.2.3 | **83.1** quality |
+
+![Qwen3.8 Flash Next single-Spark benchmark](card.png)
+
+See [measured results](#8-measured-results) for all numbers.
 
 Read this first:
 
@@ -16,11 +27,11 @@ Read this first:
 
 | Component | Pin |
 |---|---|
-| TensorFold | [`v1.4.2`](https://github.com/ashhart/TensorFold/tree/4781e2836f6fe6b01ac423480585fc4cad151317), commit `4781e2836f6fe6b01ac423480585fc4cad151317` |
-| Patch | `patches/0001-v1.4.2-swift-int8-mia.patch` ( 208 `sm_121` / `sm_121a` fatbins) |
+| TensorFold | [`v1.4.5`](https://github.com/ashhart/TensorFold/tree/c922e1398255155c76f7ea2505e6ff5b188db2cb), commit `c922e1398255155c76f7ea2505e6ff5b188db2cb` |
+| Patch | `patches/0001-v1.4.5-swift-int8-mia.patch` |
 | Zig | `0.17.0` |
 | Build and convert image | `nvcr.io/nvidia/pytorch:26.07-py3` |
-| Runtime image | `nvidia/cuda:13.0.2-runtime-ubuntu24.04` + signed `tensorfold-1.4.2-linux-aarch64.tar.gz` |
+| Runtime image | `nvidia/cuda:13.0.2-runtime-ubuntu24.04` + signed `tensorfold-1.4.5-linux-aarch64.tar.gz` |
 | Image decoders | libjpeg-turbo `3.1.4.1`, libwebp `1.6.0` (built from source) |
 | Swift weights (weight donor) | `ukisai/Swift-1.5-Qwen3.8-Flash-Next-NVFP4` @ `3ff0520224f264a2d0ac4ab56ece8f2f13aadb38` (174 GiB) |
 | Mia checkpoint (layout donor) | `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4` @ `925d7be6c14c6c9442ef83e8f05b5a3c39304f69` (99 GiB) |
@@ -74,9 +85,9 @@ Build on the Spark (`sm_121` / `sm_121a`). Keep host test builds bounded (`--mem
 
 ```bash
 git clone https://github.com/ashhart/TensorFold.git src
-git -C src checkout 4781e2836f6fe6b01ac423480585fc4cad151317
-git -C src apply --check ../patches/0001-v1.4.2-swift-int8-mia.patch
-git -C src apply ../patches/0001-v1.4.2-swift-int8-mia.patch
+git -C src checkout c922e1398255155c76f7ea2505e6ff5b188db2cb
+git -C src apply --check ../patches/0001-v1.4.5-swift-int8-mia.patch
+git -C src apply ../patches/0001-v1.4.5-swift-int8-mia.patch
 
 curl -fsSLO https://ziglang.org/download/0.17.0/zig-aarch64-linux-0.17.0.tar.xz
 tar -xJf zig-aarch64-linux-0.17.0.tar.xz
@@ -86,17 +97,17 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   -v "$ROOT/src:/src:ro" -v "$ROOT/zig-aarch64-linux-0.17.0:/zig:ro" \
   -v "$ROOT/zig-cache:/zc" -v "$ROOT/out:/out" \
   -w /src --entrypoint /zig/zig nvcr.io/nvidia/pytorch:26.07-py3 \
-  build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc -Dversion=1.4.2 \
+  build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc -Dversion=1.4.5 -j1 \
   --cache-dir /zc/local --prefix /out --summary all
 
-docker build -t qwen-flash-next:tf142 -f Dockerfile out   # context: only the build output
-docker run --rm qwen-flash-next:tf142 --version          # tensorfold-native 1.4.2
-docker run --rm qwen-flash-next:tf142 capabilities --json
+docker build -t qwen-flash-next:tf145 -f Dockerfile.v145 out   # context: only the build output
+docker run --rm qwen-flash-next:tf145 --version          # tensorfold-native 1.4.5
+docker run --rm qwen-flash-next:tf145 capabilities --json
 ```
 
-The `Dockerfile`:
+`Dockerfile.v145`:
 
-- checks the checksum and signature of the `1.4.2` release archive and takes its grammar runtime,
+- checks the checksum and signature of the `1.4.5` release archive and takes its grammar runtime,
 - builds the exact decoders the server accepts for images: libjpeg-turbo `3.1.4.1` and libwebp `1.6.0`,
 - uses the CUDA 13 runtime image for cuBLASLt (vision tower),
 - replaces only `bin/tensorfold-native` with your build.
@@ -152,7 +163,7 @@ docker run --rm --name tf-flash-next --gpus all --network host \
   -v "$ROOT/models/converted:/model:ro" \
   -v "$ROOT/vision/tower.safetensors:/vision/tower.safetensors:ro" \
   -v "$ROOT/cache:/cache" \
-  qwen-flash-next:tf142 serve /model --name qwen3.8-flash-next \
+  qwen-flash-next:tf145 serve /model --name qwen3.8-flash-next \
   --host 127.0.0.1 --port 8000 --parallel 4 --context 262144 \
   --kv-dtype int8 --max-tokens 65536 --metrics-open --vision \
   --prompt-cache-gib 4 --prompt-cache-disk /cache/prompt-disk \
@@ -165,7 +176,7 @@ docker run --rm --name tf-flash-next --gpus all --network host \
 | `TF_FLASHNEXT_DRAFTS=6`, `TF_FLASHNEXT_CONFIDENCE=0.70` | 6-token MTP speculative drafting |
 | `TF_PROMPT_INTERMEDIATE=1` | Resumes compacted prompts from the kept prefix |
 | `--prompt-cache-disk`, `--learn-*` | 64 GiB NVMe disk tier, max 256 GiB/day writes, stops below 50 GiB free disk |
-| `TF_FLASHNEXT_PROMPT_FP4_TC=1`, `TF_FLASHNEXT_MOE_B16=1` | Optional: add for max prefill (+21–23%, 100K in 37.0 s) at a small decode tradeoff |
+| `TF_FLASHNEXT_PROMPT_FP4_TC=1`, `TF_FLASHNEXT_MOE_B16=1` | Optional: faster prefill, slower decode. Not in the measurements below |
 
 Four streams share one KV pool; they do not each hold a full 262,144-token context simultaneously.
 
@@ -177,39 +188,40 @@ python3 verify.py
 ```
 
 `verify.py` checks the model ID and context, `tensorfold:` metrics, plain text, reasoning, image input, and tool calls
-(normal and streamed) using synthetic data. Host unit suites (`test-flashnext-int8-host` 79/79,
-`test-flashnext-lane-prices-host` 57/57, `test-flashnext-readout-fused-host` 45/45, `test-cuda-cache-budget-host` 28/28,
-`test-kv-safety-host` 82/82) and runtime numerics (36/36 INT8 + MTP INT8 & BF16, 10/10 HTTP) all pass.
+(normal and streamed) using synthetic data.
 
-## 8. Measured results (one DGX Spark, driver `580.196.07`, 88 GB CUDA, 4 GiB cache)
+## 8. Measured results
 
-| Metric | `v1.4.2` exact | **`v1.4.2` GDN+QSA (production)** | `v1.4.2` max prefill (`+FP4_TC/B16`) |
+[Raw results](results.json) for one DGX Spark, 88 GB CUDA limit and 4 GiB prompt cache.
+Decode is the median of three 512-token runs at temperature 0 with thinking off.
+
+| Prompt | Actual tokens | First token | Prefill (tok/s) |
 |---|---:|---:|---:|
-| Cold prefill 8K | 3.574 s | **3.441 s** (~2,380 tok/s) | **3.066 s** |
-| Cold prefill 32K | 14.208 s | **13.396 s** (~2,445 tok/s) | **12.057 s** |
-| Cold prefill 100K | 44.423 s | **40.794 s** (~2,450 tok/s) | **36.999 s** |
-| 58.6K needle (`long`) | 29.5 s | **29.0 s** | **25.1 s** |
-| One-stream decode, prose | 44.67 tok/s | **43.94 tok/s** | 41.82 tok/s |
-| One-stream decode, code | 88.65 tok/s | **90.07 tok/s** | 84.00 tok/s |
-| Four-stream sampled decode (median / peak) | 268.9 / 286.5 tok/s | **~269 / 288 tok/s** | **269.1 / 288.6 tok/s** |
-| Disk resume, 91K after restart | — | — | 5.9 s (91,319 cached) |
-| Compacted 107K prompt, ladder on | — | — | **29.6 s** (32,768 cached) |
-| Host `MemAvailable` (with Gemma co-resident) | 17 GiB | **17 GiB** | 16 GiB |
+| 2K | 2,048 | 0.9 s | 2,237 |
+| 8K | 8,192 | 3.4 s | 2,434 |
+| 16K | 16,384 | 6.5 s | 2,506 |
+| 32K | 32,770 | 13.0 s | 2,523 |
+| 64K | 65,538 | 26.6 s | 2,464 |
+| 128K | 131,073 | 54.9 s | 2,387 |
 
-BenchLoop 0.2.3 (81 tasks, `raw` harness, `temperature=0`, `max_tokens=2048`):
+| Requests | Total tok/s | Mean tok/s per request |
+|---|---:|---:|
+| 1 | 36.1 | 36.1 |
+| 2 | 73.9 | 37.1 |
+| 4 | 107.7 | 27.4 |
 
-| Mode | Overall | Quality | Speed | Gen tok/s | Runtime |
-|---|---:|---:|---:|---:|---:|
-| **`v1.4.2` GDN+QSA (production)** | 80.2* | 83.1* | **72.2** | **51.81** | 680.1 s |
-| `v1.4.2` all (`+FP4_TC/B16`) | 82.1 | 86.0 | 71.9 | 50.88 | **670.4 s** |
+- A prompt of 262,136 tokens took 109.5 s while three other requests ran.
+- After a restart, the server read 91,361 tokens from disk. The reply took 5.4 s.
+- BenchLoop 0.2.3 quality was 83.1 and overall 80.2. This test used the v1.4.2 build of the same recipe.
 
-\* Every coding, data-extraction, and reasoning/math miss on `GDN+QSA` hit BenchLoop's `max_tokens=2048` cap inside `<think>` (greedy thinking-length variance from the `0004` MXFP8 prompt tile), not wrong answers (`toolcall` 90.0, `instructfollow` 87.8).
+To build for TensorFold v1.4.2, use commit `4781e2836f6fe6b01ac423480585fc4cad151317`,
+`patches/0001-v1.4.2-swift-int8-mia.patch` and `Dockerfile`.
 
 ## 9. Problems
 
 | Symptom | Action |
 |---|---|
-| Patch does not apply | Check out commit `4781e2836f6fe6b01ac423480585fc4cad151317` (`v1.4.2`) exactly |
+| Patch does not apply | Check out commit `c922e1398255155c76f7ea2505e6ff5b188db2cb` (`v1.4.5`) exactly |
 | Host OOM kills co-resident model | Keep `TENSORFOLD_CUDA_MEMORY_LIMIT_GB=88` and `--prompt-cache-gib 4` |
 | Server refuses the GPU | Build with `-Dgpu=spark` |
 | No structured output or tool grammar | Include the release archive's `lib/` (`libtfgrammar.so`) in the runtime image |
