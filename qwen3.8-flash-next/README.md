@@ -2,8 +2,8 @@
 
 One NVIDIA **DGX Spark (GB10, 128 GB)** serves Swift 1.5 (Qwen3.8-Flash-Next fine-tune) with the native
 [ashhart/TensorFold](https://github.com/ashhart/TensorFold) **`v1.4.5`** server: 262,144 context, 4 parallel streams,
-INT8 KV cache, 6-token MTP drafts, BF16 image input, and an NVMe disk prompt cache. The 88 GB CUDA memory cap leaves
-room for a second small model (such as Gemma 4 26B) on the same Spark.
+INT8 KV cache, 6-token MTP drafts, BF16 image input, and an NVMe disk prompt cache. The server uses
+at most 88 GB of CUDA memory.
 
 | Item | Value |
 |---|---|
@@ -48,7 +48,7 @@ Read this first:
   - `TF_FLASHNEXT_MTP_WEIGHTS=mxfp8` (re-codes 135 MiB of BF16 MTP linears to MXFP8);
   - `TF_FLASHNEXT_PROMPT_EXPERT_TILE=2` (K32 W4A16 prompt tile);
   - `cuda_window_graph` QSA-cluster / draft-pg key fix (`0009`).
-- **Prefill-only opt-ins (on in production; decode stays bit-exact W4A16):**
+- **Prefill-only opt-ins (on in the start command below; decode stays bit-exact W4A16):**
   - `TF_FLASHNEXT_PROMPT_MX128` (Mia `0004`: 128×128 MXFP8 prompt tile for projections with `>= 1024` columns; requires every MXFP8 scale byte `< 135`, verified by `check-mx-scales.py`);
   - `TF_FLASHNEXT_GDN_WY=1` (Mia `0011`: 16-row chunkwise WY DeltaNet MMA prefill, `n >= 128`);
   - `TF_FLASHNEXT_QSA_TC=1` (Mia `0010`: BF16 MMA QSA indexer scores, context `> 2048`).
@@ -143,7 +143,7 @@ run python check-mx-scales.py /models/converted   # must exit 0
 
 ## 6. Serve
 
-Production settings (leaves ~17 GiB host `MemAvailable` even with Gemma 4 26B co-resident):
+Use the settings of the [measurements](#8-measured-results):
 
 ```bash
 docker run --rm --name tf-flash-next --gpus all --network host \
@@ -172,7 +172,7 @@ docker run --rm --name tf-flash-next --gpus all --network host \
 
 | Setting | Purpose |
 |---|---|
-| `TENSORFOLD_CUDA_MEMORY_LIMIT_GB=88`, `--prompt-cache-gib 4` | Prevents host OOM pressure when co-running a second model (raise only on a dedicated Spark) |
+| `TENSORFOLD_CUDA_MEMORY_LIMIT_GB=88`, `--prompt-cache-gib 4` | Limits the memory of the server. You can increase both if no other program uses the GPU |
 | `TF_FLASHNEXT_DRAFTS=6`, `TF_FLASHNEXT_CONFIDENCE=0.70` | 6-token MTP speculative drafting |
 | `TF_PROMPT_INTERMEDIATE=1` | Resumes compacted prompts from the kept prefix |
 | `--prompt-cache-disk`, `--learn-*` | 64 GiB NVMe disk tier, max 256 GiB/day writes, stops below 50 GiB free disk |
@@ -222,7 +222,7 @@ To build for TensorFold v1.4.2, use commit `4781e2836f6fe6b01ac423480585fc4cad15
 | Symptom | Action |
 |---|---|
 | Patch does not apply | Check out commit `c922e1398255155c76f7ea2505e6ff5b188db2cb` (`v1.4.5`) exactly |
-| Host OOM kills co-resident model | Keep `TENSORFOLD_CUDA_MEMORY_LIMIT_GB=88` and `--prompt-cache-gib 4` |
+| The Spark runs out of memory | Use `TENSORFOLD_CUDA_MEMORY_LIMIT_GB=88` and `--prompt-cache-gib 4`. Stop other GPU programs |
 | Server refuses the GPU | Build with `-Dgpu=spark` |
 | No structured output or tool grammar | Include the release archive's `lib/` (`libtfgrammar.so`) in the runtime image |
 | Conversion error | Check both model revisions and downloads |

@@ -28,13 +28,13 @@ DeepSeek read a prompt of 855,762 tokens in 365 s.
 
 ## Select a model
 
-| Model | Use it for | Weights | Engine | Memory |
+| Model | Best for | Weights | Engine | Memory |
 |---|---|---|---|---|
-| [DeepSeek](deepseek-v4.1-flash/) | Very long prompts, up to 32 images | EXL3 1.55 bpw, 109 GiB + 189 GiB on NVMe | TensorFold v1.5.2 | Full Spark and [spark-attic](https://github.com/bertholomus/spark-attic) |
-| [GLM](glm-5.3-flash/) | Highest quality score, six requests | EXL3 2.60 bpw, 101.5 GiB | TensorFold v1.4.7 | Full Spark |
-| [Mistral](mistral-5-nano/) | Fastest prompts and prose | MXFP4, original weights | TensorFold `8ee0dcfa` | 82 GiB container limit |
-| [Qwen](qwen3.8-flash-next/) | Fast code, a second small model on the same Spark | NVFP4 and MXFP8, 99 GiB | TensorFold v1.4.5 | 88 GB CUDA limit |
-| [Muse Glimmer](muse-glimmer-1.5/) | Small model beside a larger one | NVFP4, 19.9 GiB in use | TensorFold `40b2bb87` | 25.5 GiB and spark-attic |
+| [DeepSeek](deepseek-v4.1-flash/) | Very long prompts, up to 1M tokens | EXL3 1.55 bpw, 109 GiB + 189 GiB on NVMe | TensorFold v1.5.2 | Full Spark and [spark-attic](https://github.com/bertholomus/spark-attic) |
+| [GLM](glm-5.3-flash/) | Highest quality score, up to six requests at the same time | EXL3 2.60 bpw, 101.5 GiB | TensorFold v1.4.7 | Full Spark |
+| [Mistral](mistral-5-nano/) | Fastest prose, highest total speed for four requests | MXFP4, original weights | TensorFold `8ee0dcfa` | 82 GiB container limit |
+| [Qwen](qwen3.8-flash-next/) | Fastest code | NVFP4 and MXFP8, 99 GiB | TensorFold v1.4.5 | 88 GB CUDA limit |
+| [Muse Glimmer](muse-glimmer-1.5/) | Smallest memory use, fast short prompts | NVFP4, 19.9 GiB in use | TensorFold `40b2bb87` | 25.5 GiB and spark-attic |
 
 DeepSeek needs a fast local NVMe SSD during inference. The DeepSeek guide also has a 2.92 bpw option.
 
