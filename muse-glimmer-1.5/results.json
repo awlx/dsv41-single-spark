@@ -1,0 +1,409 @@
+{
+ "date": "2027-01-02",
+ "decode": {
+  "code": {
+   "tok_s": 55.43501844217835,
+   "runs": [
+    {
+     "ttft": 3.249760389328003,
+     "total": 9.287545919418335,
+     "ptoks": 180,
+     "ctoks": 512,
+     "cached": 178,
+     "words": 186,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.068,
+     "server_decode": 9.218
+    },
+    {
+     "ttft": 3.254073143005371,
+     "total": 9.299768209457397,
+     "ptoks": 180,
+     "ctoks": 512,
+     "cached": 178,
+     "words": 186,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.067,
+     "server_decode": 9.231
+    },
+    {
+     "ttft": 3.2496726512908936,
+     "total": 9.285907745361328,
+     "ptoks": 180,
+     "ctoks": 512,
+     "cached": 178,
+     "words": 186,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.067,
+     "server_decode": 9.218
+    }
+   ]
+  },
+  "prose": {
+   "tok_s": 27.92349726775956,
+   "runs": [
+    {
+     "ttft": 1.2103922367095947,
+     "total": 18.333691835403442,
+     "ptoks": 178,
+     "ctoks": 512,
+     "cached": 176,
+     "words": 397,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.068,
+     "server_decode": 18.264
+    },
+    {
+     "ttft": 1.222095012664795,
+     "total": 18.401859521865845,
+     "ptoks": 178,
+     "ctoks": 512,
+     "cached": 176,
+     "words": 397,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.068,
+     "server_decode": 18.333
+    },
+    {
+     "ttft": 1.211845874786377,
+     "total": 18.36910581588745,
+     "ptoks": 178,
+     "ctoks": 512,
+     "cached": 176,
+     "words": 397,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.068,
+     "server_decode": 18.3
+    }
+   ]
+  }
+ },
+ "prompt": {
+  "2K": {
+   "ttft": 0.423,
+   "prefill": 4456.2647754137115,
+   "ptoks": 2038,
+   "runs": [
+    {
+     "ttft": 0.42,
+     "total": 0.42094898223876953,
+     "ptoks": 2038,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 0.42,
+     "server_decode": 0.0,
+     "prefill": 4500.0
+    },
+    {
+     "ttft": 0.423,
+     "total": 0.42415833473205566,
+     "ptoks": 2033,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 0.423,
+     "server_decode": 0.0,
+     "prefill": 4456.2647754137115
+    },
+    {
+     "ttft": 0.433,
+     "total": 0.43393826484680176,
+     "ptoks": 2042,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 0.433,
+     "server_decode": 0.0,
+     "prefill": 4374.133949191686
+    }
+   ]
+  },
+  "8K": {
+   "ttft": 1.821,
+   "prefill": 4411.8616144975285,
+   "ptoks": 8194,
+   "runs": [
+    {
+     "ttft": 1.84,
+     "total": 1.840381145477295,
+     "ptoks": 8194,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 1.84,
+     "server_decode": 0.0,
+     "prefill": 4372.826086956522
+    },
+    {
+     "ttft": 1.773,
+     "total": 1.773789405822754,
+     "ptoks": 8201,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 1.773,
+     "server_decode": 0.0,
+     "prefill": 4542.019176536944
+    },
+    {
+     "ttft": 1.821,
+     "total": 1.8222830295562744,
+     "ptoks": 8182,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 1.821,
+     "server_decode": 0.0,
+     "prefill": 4411.8616144975285
+    }
+   ]
+  },
+  "16K": {
+   "ttft": 3.783,
+   "prefill": 4293.058656204454,
+   "ptoks": 16384.5,
+   "runs": [
+    {
+     "ttft": 3.723,
+     "total": 3.7238357067108154,
+     "ptoks": 16388,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 3.723,
+     "server_decode": 0.0,
+     "prefill": 4362.073596561912
+    },
+    {
+     "ttft": 3.843,
+     "total": 3.8441667556762695,
+     "ptoks": 16381,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 3.843,
+     "server_decode": 0.0,
+     "prefill": 4224.043715846995
+    }
+   ]
+  },
+  "32K": {
+   "ttft": 8.035499999999999,
+   "prefill": 4059.118066718219,
+   "ptoks": 32765.0,
+   "runs": [
+    {
+     "ttft": 8.026,
+     "total": 8.027206659317017,
+     "ptoks": 32763,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 8.026,
+     "server_decode": 0.0,
+     "prefill": 4063.668078744082
+    },
+    {
+     "ttft": 8.045,
+     "total": 8.046987533569336,
+     "ptoks": 32767,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 8.045,
+     "server_decode": 0.0,
+     "prefill": 4054.5680546923554
+    }
+   ]
+  },
+  "64K": {
+   "ttft": 18.8645,
+   "prefill": 3465.6800111088523,
+   "ptoks": 65526.0,
+   "runs": [
+    {
+     "ttft": 18.822,
+     "total": 18.82410979270935,
+     "ptoks": 65521,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 18.822,
+     "server_decode": 0.0,
+     "prefill": 3473.222824354479
+    },
+    {
+     "ttft": 18.907,
+     "total": 18.909520149230957,
+     "ptoks": 65531,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 18.907,
+     "server_decode": 0.0,
+     "prefill": 3458.137197863225
+    }
+   ]
+  },
+  "120K": {
+   "ttft": 44.217,
+   "prefill": 2775.697130063098,
+   "ptoks": 122881,
+   "runs": [
+    {
+     "ttft": 44.217,
+     "total": 44.220417499542236,
+     "ptoks": 122881,
+     "ctoks": 1,
+     "cached": 148,
+     "words": 1,
+     "thinking_words": 0,
+     "server_tokens": 1,
+     "server_ttft": 44.217,
+     "server_decode": 0.0,
+     "prefill": 2775.697130063098
+    }
+   ]
+  }
+ },
+ "concurrent": {
+  "1": {
+   "total": 30.204070068462705,
+   "each": 30.26079036487971,
+   "wall": 16.9513578414917,
+   "runs": [
+    {
+     "ttft": 0.8407368659973145,
+     "total": 16.91958451271057,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 382,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.144,
+     "server_decode": 16.774
+    }
+   ]
+  },
+  "2": {
+   "total": 58.39598424006151,
+   "each": 29.89990527555386,
+   "wall": 17.535452365875244,
+   "runs": [
+    {
+     "ttft": 1.5347919464111328,
+     "total": 16.76157855987549,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 373,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.208,
+     "server_decode": 16.551
+    },
+    {
+     "ttft": 1.0771214962005615,
+     "total": 17.502022743225098,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 376,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.361,
+     "server_decode": 17.141
+    }
+   ]
+  },
+  "4": {
+   "total": 55.91949421988206,
+   "each": 20.91823149842739,
+   "wall": 36.62407946586609,
+   "runs": [
+    {
+     "ttft": 1.558542251586914,
+     "total": 18.305673360824585,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 373,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.144,
+     "server_decode": 18.159
+    },
+    {
+     "ttft": 1.0186781883239746,
+     "total": 18.76823925971985,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 381,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 0.295,
+     "server_decode": 18.471
+    },
+    {
+     "ttft": 19.766240119934082,
+     "total": 36.60135364532471,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 369,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 18.451,
+     "server_decode": 18.149
+    },
+    {
+     "ttft": 19.999094486236572,
+     "total": 35.46990633010864,
+     "ptoks": 190,
+     "ctoks": 512,
+     "cached": 148,
+     "words": 368,
+     "thinking_words": 0,
+     "server_tokens": 512,
+     "server_ttft": 18.909,
+     "server_decode": 16.559
+    }
+   ]
+  }
+ },
+ "lowest_available_gib": 2.61,
+ "repeated_runs": 1
+}

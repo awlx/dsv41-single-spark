@@ -4,6 +4,17 @@ Serve text and images on one headless DGX Spark. Use Meta NVFP4 weights,
 the DFlash-2 assistant and FP8 KV pages. Each of the two requests can use
 131,072 tokens, including the reply.
 
+| Item | Value |
+|---|---|
+| Decode | **55.4 tok/s** code, **27.9 tok/s** prose |
+| Total for 2 requests | **58.4 tok/s** |
+| Cold prefill | **3,466 tok/s** at 64K tokens, 2,776 tok/s at 120K tokens |
+| BenchLoop 0.2.3 | **78.8** quality, 77.0 overall |
+
+![Muse Glimmer 1.5 single-Spark benchmark](card.png)
+
+See [measurements](#measurements) for the test conditions.
+
 ![Verified memory and image limits on one GB10](card.svg)
 
 ## Requirements
@@ -99,17 +110,43 @@ Check for 514 pages of 512 rows and two full windows at startup. The model
 used 19.88 GiB. The two KV arenas used 2,121,826,304 bytes of the loan.
 Keep the prompt cache at 256 MiB.
 
-These results are from a Spark that also served two other models. They are not
-a throughput benchmark.
+These results are from a Spark that also served two other models.
 
 | Check | Result |
 |---|---|
 | Dense host tests | 60 passed, 1 skipped |
-| First token, 60,219-token prompt | 34.5 s for a full read, 0.24 s for a follow-up turn |
+| First token, follow-up turn of a 60,219-token prompt | 0.24 s |
 | Follow-up reply at temperature 0 | Same text as after a full read |
 | Requests that need a tool | 72 of 72 returned calls (`none` and `low`) |
 | Four PNG images in one request | Correct order. A fifth image gives HTTP 400. |
 | Lowest available memory | 4,684 MiB |
+
+## Measurements
+
+[Raw results](results.json) for one DGX Spark. Two other models were loaded on the same Spark.
+They were idle during each run. Decode is the median of three 512-token runs at temperature 0
+with `reasoning_effort` set to `none`. The model can write hidden reasoning first. Thus the decode
+rate uses the server timing.
+
+| Prompt | Actual tokens | First token | Prefill (tok/s) |
+|---|---:|---:|---:|
+| 2K | 2,038 | 0.4 s | 4,456 |
+| 8K | 8,194 | 1.8 s | 4,412 |
+| 16K | 16,384 | 3.8 s | 4,293 |
+| 32K | 32,765 | 8.0 s | 4,059 |
+| 64K | 65,526 | 18.9 s | 3,466 |
+| 120K | 122,881 | 44.2 s | 2,776 |
+
+| Requests | Total tok/s | Mean tok/s per request |
+|---|---:|---:|
+| 1 | 30.2 | 30.3 |
+| 2 | 58.4 | 29.9 |
+| 4 | 55.9 | 20.9 |
+
+The server runs two requests at the same time. With four requests, two wait.
+
+The BenchLoop test used the default reasoning effort. In 9 of the 16 failed tasks, the model reached
+the limit of 2,048 output tokens. Set a higher limit for long reasoning.
 
 ## Licenses
 

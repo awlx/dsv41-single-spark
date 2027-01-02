@@ -11,14 +11,17 @@ Run large open-weight models on **one NVIDIA DGX Spark** (GB10, 128 GB) with
 | [**GLM 5.3 Flash**](glm-5.3-flash/), 321B | **47.3** | **31.3** | **61.2** | **1,392** at 30K | 524K | 87.2 |
 | [**Mistral 5 Nano Preview**](mistral-5-nano/), 95B | **69.0** | **52.9** | **122.9** | **3,525** at 64K | 262K | 84.0 |
 | [**Qwen3.8 Flash Next**](qwen3.8-flash-next/) (Swift 1.5) | **78.9** | **49.4** | **107.7** | **2,464** at 64K | 262K | 83.1 |
-| [**Muse Glimmer 1.5**](muse-glimmer-1.5/), 30B | not measured | not measured | 2 requests maximum | 1,745 at 60K, shared Spark | 131K | not measured |
+| [**Muse Glimmer 1.5**](muse-glimmer-1.5/), 30B | **55.4** | **27.9** | **55.9** | **3,466** at 64K | 131K | 78.8 |
 
 - **Code and prose:** one request, 512 tokens, temperature 0, thinking off. All models got the same two prompts.
 - **4 requests:** four essays at the same time. The rate includes the time to the first token.
+  Muse Glimmer runs two requests at the same time, so two of the four wait.
 - **Prefill:** new text without a cache hit.
 - **Context:** maximum tokens for one request. Requests share the memory for the context.
 - **Quality:** [BenchLoop](https://github.com/outsourc-e/bench-loop) 0.2.3, 81 tasks. Small differences are not significant.
 - The Mistral and Qwen quality tests used an earlier build of the same recipe.
+- Muse Glimmer shared the Spark with two idle models. In the quality test, 9 of its 16 failed tasks
+  reached the limit of 2,048 output tokens.
 
 GLM can run six requests at the same time, with 72.4 tok/s in total.
 DeepSeek read a prompt of 855,762 tokens in 365 s.
